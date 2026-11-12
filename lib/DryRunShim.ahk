@@ -36,8 +36,14 @@
 ;  Paste-like keys (^v, ^+v, +{Insert}, {Ctrl down}v -- also a v
 ;  sent while an earlier call's {Ctrl down} is still held) also
 ;  record the clipboard as it stands -- length and its first 200
-;  characters -- because that is what a real run would have pasted.
+;  characters -- because that is what a real run would have pasted
+;  (a password the engine holds is hidden before both are taken).
 ;  {Text}/{Raw} keys type the characters, so they never count.
+;
+;  Passwords: every record goes through TestShim's _VkTestLog, which puts
+;  "(hidden)" in place of a password the workflow engine is holding --
+;  typed text, keys, a clipboard excerpt alike. (The engine also hands
+;  this shim the hidden form itself, lib\Workflow.ahk WfDryRunSafe.)
 ;
 ;  Library actions that go through COM rather than a built-in
 ;  (lib\UIA.ahk: UiaSetValue, UiaInvoke's InvokePattern, UiaFocus)
@@ -329,6 +335,12 @@ _VkDryKeys(fn, keys) {
     if paste {
         clip := ""
         try clip := A_Clipboard
+        ; Hidden before it is measured and cut: a password crossing the
+        ; 200th character must leave no first part behind, and the length
+        ; of a clipboard holding only the password must not give away its
+        ; length (both are those of the hidden text).
+        if hide := _VkTestHider()
+            clip := hide(clip)
         rec["clipboard_len"] := StrLen(clip)
         rec["clipboard"] := SubStr(clip, 1, 200)
     }

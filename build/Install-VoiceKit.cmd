@@ -31,6 +31,22 @@ rem "taskkill /im AutoHotkey64.exe" would kill those too.
 powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-Process -Name AutoHotkey64 -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -like ($env:VK_T + '\*') } catch { $false } } | Stop-Process -Force -ErrorAction SilentlyContinue" >nul 2>&1
 
 if not exist "%TARGET%" mkdir "%TARGET%" 2>nul
+rem VoiceKit's editable tools (Split Pages, Sort Files) are scripts the user
+rem may have changed, and the copy below replaces them with the shipped
+rem version. So when the installed copy differs from the shipped one, it is
+rem kept first as the tool's previous version - for Sort Files that is
+rem logs\macro-backups\SortFiles.prev.ahk, the file read_macro_source
+rem (previous=True) shows - and an edited tool, or the user's own macro of
+rem that name, can be put back. If that copy fails, nothing is installed.
+set "KEEPFAIL="
+for %%N in (SplitPages SortFiles) do if exist "%TARGET%\macros\%%N.ahk" if exist "%SRC%\macros\%%N.ahk" (
+    fc /b "%SRC%\macros\%%N.ahk" "%TARGET%\macros\%%N.ahk" >nul 2>&1 || (
+        if not exist "%TARGET%\logs\macro-backups" mkdir "%TARGET%\logs\macro-backups" 2>nul
+        copy /y "%TARGET%\macros\%%N.ahk" "%TARGET%\logs\macro-backups\%%N.prev.ahk" >nul 2>&1 || set "KEEPFAIL=1"
+    )
+)
+if defined KEEPFAIL goto :keepfail
+
 rem Additive copy (keeps any automations the user already made); never copies
 rem this installer or the legacy Setup.bat into the install.
 rem USER STATE: the snippet file, the hotkey include manifest and the
@@ -92,6 +108,12 @@ exit /b 0
 
 :copyfail
 echo   Install FAILED while copying files.
+pause
+exit /b 1
+
+:keepfail
+echo   Install FAILED: your copy of a VoiceKit tool you may have changed
+echo   could not be saved to logs\macro-backups, so nothing was replaced.
 pause
 exit /b 1
 

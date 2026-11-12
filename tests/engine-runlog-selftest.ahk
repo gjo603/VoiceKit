@@ -179,7 +179,10 @@ Check("other workflows' sections are untouched", Rec(failName, "outcome") = "fai
 seeded := Map("Preset", "x")
 wfRunName := "VKRunLogTestVars"
 threw := false
-try RunWorkflowSteps([["set", "Later", "{{Preset}}-y", ""]], , , seeded)
+; An empty askVals, not an omitted one: {{Preset}} is defined by no step, so
+; since the input rule (2026-11-10) it is an INPUT, and an omitted askVals
+; would open its dialog. The value must come from the seeded Map.
+try RunWorkflowSteps([["set", "Later", "{{Preset}}-y", ""]], Map(), , seeded)
 catch
     threw := true
 Check("a non-empty varsOut Map is accepted", !threw)

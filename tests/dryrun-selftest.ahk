@@ -137,4 +137,134 @@ Check("target edit never disabled, hidden or resized",
 TargetStop()
 for f in [logFile, outFile, errFile]
     try FileDelete(f)
+
+; ---------- 3. a password never reaches either shim's log -----------------
+; dryrun-selftest-secret-target.ahk runs a workflow whose input is a
+; password (answered by the engine's test seam) and, while the run holds it,
+; writes every kind of record with the password in it. No file the run
+; leaves -- the shim's log, stdout, stderr, the engine's run log and record
+; -- may hold it, in UTF-8 or UTF-16; each record must still be there, with
+; "(hidden)" in its place.
+secret := "Zanzibarquokka77"
+runDir := A_Temp "\vk-dryrun-selftest-" DllCall("GetCurrentProcessId")
+
+; Run script under shim (A_Args after it: args); stdout and stderr to files
+; in runDir, the shim's log is runDir\test-log.txt. A run still going after
+; 60 s is killed with everything it started (and fails its checks).
+RunUnder(shimName, script, args) {
+    global runDir
+    EnvSet("VOICEKIT_TEST_LOG", runDir "\test-log.txt")
+    cmd := '"' ComSpecPath() '" /c ""' A_AhkPath '" /ErrorStdOut=UTF-8 /include "'
+        . A_ScriptDir '\..\lib\' shimName '.ahk" "' A_ScriptDir '\' script '"'
+    for a in args
+        cmd .= ' "' a '"'
+    cmd .= ' > "' runDir '\stdout.txt" 2> "' runDir '\stderr.txt""'
+    Run(cmd, A_ScriptDir, "Hide", &pid)
+    if ProcessWaitClose(pid, 60)
+        RunWait('taskkill /T /F /PID ' pid, , "Hide")
+    EnvSet("VOICEKIT_TEST_LOG")
+}
+
+; Every file under runDir that holds needle, UTF-8 or UTF-16 ("" = none).
+FilesHolding(needle) {
+    global runDir
+    hits := ""
+    u8 := Buffer(StrPut(needle, "UTF-8") - 1), StrPut(needle, u8, "UTF-8")
+    u16 := Buffer(StrLen(needle) * 2), StrPut(needle, u16, "UTF-16")
+    loop files runDir "\*", "FR" {
+        raw := FileRead(A_LoopFileFullPath, "RAW")
+        for b in [u8, u16]
+            if BufHas(raw, b) {
+                hits .= (hits != "" ? ", " : "") StrReplace(A_LoopFileFullPath, runDir "\")
+                break
+            }
+    }
+    return hits
+}
+BufHas(hay, needle) {
+    n := needle.Size, last := hay.Size - n
+    loop last + 1 {
+        if DllCall("msvcrt\memcmp", "Ptr", hay.Ptr + A_Index - 1, "Ptr", needle.Ptr, "UPtr", n, "Int") = 0
+            return true
+    }
+    return false
+}
+FreshRunDir() {
+    global runDir
+    try DirDelete(runDir, true)
+    DirCreate(runDir "\logs")
+}
+ReadIn(name) {
+    global runDir
+    txt := ""
+    try txt := FileRead(runDir "\" name, "UTF-8")
+    return txt
+}
+
+for shimName in ["TestShim", "DryRunShim"] {
+    FreshRunDir()
+    Say("about to: the password run under " shimName)
+    RunUnder(shimName, "dryrun-selftest-secret-target.ahk", [secret, runDir "\out.txt", runDir "\logs"])
+    out := ReadIn("out.txt"), lg := ReadIn("test-log.txt")
+    Check(shimName ": the password run ran to the end, its input answered by the seam",
+        InStr(out, "asked=Portal password") && InStr(out, "emitted=1") && InStr(out, "done=1"),
+        out ReadIn("stderr.txt"))
+    Check(shimName ": no file the run left holds the password", FilesHolding(secret) = "",
+        FilesHolding(secret))
+    Check(shimName ": no load or run warning (the engine is found by name)",
+        Trim(ReadIn("stdout.txt"), " `r`n") = "" && Trim(ReadIn("stderr.txt"), " `r`n") = "",
+        ReadIn("stdout.txt") ReadIn("stderr.txt"))
+    want := ['"text":"Popup with (hidden)","title":"Title (hidden)"', '"text":"Tip (hidden)"',
+        '"text":"Tray (hidden)"', '"default":"default (hidden)"', '"text":"Prompt (hidden)","title":"Box (hidden)"',
+        '"clipboard":"clip (hidden)"', '"text":"Workflow stopped at step ']
+    if (shimName = "DryRunShim")
+        for w in ['"text":"forgot (hidden)"', '"keys":"{Text}(hidden)"', '"text":"uia (hidden)"',
+            '"text":"Signed in (hidden)"']
+            want.Push(w)
+    for w in want
+        Check(shimName ": the record is kept, the password hidden: " w, InStr(lg, w, true) ? true : (Say("      log: " lg), false))
+    if (shimName = "DryRunShim") {
+        ; The excerpt is hidden before it is cut and measured: no first part
+        ; of a password crossing the cut, and a clipboard holding only the
+        ; password is logged with the length of "(hidden)", not its own.
+        Check("DryRunShim: a paste whose password crosses the 200-character cut keeps no part of it",
+            InStr(lg, '"clipboard":"' StrReplace(Format("{:195}", ""), " ", "a") '(hidd","clipboard_len":203,', true)
+            && FilesHolding(SubStr(secret, 1, 5)) = "" ? true : (Say("      log: " lg), false))
+        Check("DryRunShim: a paste of the password alone logs (hidden) and its length, not the password's",
+            InStr(lg, '"clipboard":"(hidden)","clipboard_len":8,', true) ? true : (Say("      log: " lg), false))
+    }
+}
+
+FreshRunDir()
+Say("about to: the password run that ends in an uncaught error")
+RunUnder("TestShim", "dryrun-selftest-secret-target.ahk", [secret, runDir "\out.txt", runDir "\logs", "throw"])
+lg := ReadIn("test-log.txt")
+Check("an uncaught error's record is written with the password hidden",
+    InStr(lg, '"kind":"error"') && InStr(lg, '"message":"Stopped with (hidden)"', true) ? true
+        : (Say("      log: " lg), false))
+Check("...and no file that run left holds the password", FilesHolding(secret) = "", FilesHolding(secret))
+
+; ---------- 4. a macro without the engine logs exactly what it did --------
+; Nothing to hide there: the word stays in every field, and each record is
+; byte for byte what the shims wrote before they learned to hide passwords.
+plainWant := Map(
+    "TestShim", '{"kind":"MsgBox","options":"","returned":"OK","text":"Zebra Holdings ' secret '","title":"Smith ' secret '"}`n'
+        . '{"kind":"TrayTip","options":"","text":"Tray ' secret '","title":"James"}`n'
+        . '{"clipboard":"clip ' secret '","fn":"Send","keys":"^v","kind":"input"}`n',
+    "DryRunShim", '{"kind":"MsgBox","options":"","returned":"OK","text":"Zebra Holdings ' secret '","title":"Smith ' secret '"}`n'
+        . '{"kind":"TrayTip","options":"","text":"Tray ' secret '","title":"James"}`n'
+        . '{"fn":"SendText","kind":"input","text":"typed ' secret '"}`n'
+        . '{"fn":"Send","keys":"{Text}' secret '","kind":"input"}`n'
+        . '{"clipboard":"clip ' secret '","fn":"Send","keys":"^v","kind":"input"}`n')
+for shimName, want in plainWant {
+    FreshRunDir()
+    Say("about to: the plain macro under " shimName)
+    RunUnder(shimName, "dryrun-selftest-plain-target.ahk", [secret])
+    got := ReadIn("test-log.txt")
+    Check(shimName ": a macro without the engine logs exactly what it always did", got == want,
+        got == want ? "" : got)
+    Check(shimName ": ...with no warning", Trim(ReadIn("stdout.txt") ReadIn("stderr.txt"), " `r`n") = "",
+        ReadIn("stdout.txt") ReadIn("stderr.txt"))
+}
+try DirDelete(runDir, true)
 TestEnd()

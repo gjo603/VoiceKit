@@ -24,16 +24,12 @@ root := RegExReplace(A_ScriptDir, "\\[^\\]+$")   ; parent of \macros
 choice := ChooseType()
 switch choice {
     case 1: NewOpenSomething(root)
-    ; Record My Steps hands off to Workflow Studio WITHOUT killing a session
-    ; that's already open (#SingleInstance Force would silently discard
-    ; unsaved recorded steps) — lib\_Common.ahk OpenStudioSafely, which also
-    ; sees a Studio that's hidden because it's recording or testing.
-    case 2: OpenStudioSafely(root, , "Workflow Studio is busy recording or testing right now."
-                . " Finish that first (Ctrl+Alt+Shift+X stops a recording), then try again.")
+    case 2: NewRecordMySteps(root)
     case 3: NewSnippet(root)
     case 4: NewAIAction(root)
     case 5: NewAIDraft(root)
     case 6: NewHotkeyModule(root)
+    case 7: NewRenameFiles(root)
 }
 ExitApp()
 
@@ -44,29 +40,32 @@ ChooseType() {
     state := {choice: 0}
     g := Gui("+AlwaysOnTop", "New Automation")
     g.SetFont("s11", "Segoe UI")
-    g.MarginX := 20, g.MarginY := 18
+    g.MarginX := 20, g.MarginY := 16
     g.SetFont("s13 bold")
     g.AddText("xm", "What should happen when you speak?")
     g.SetFont("s9 norm")
     subtitle := g.AddText("xm y+3 w480", "Every button is voice-clickable — say “click” plus its name.")
 
+    ; Seven cards: spaced so the chooser still fits a 1080-pixel-high screen
+    ; at 150% scaling, with the taskbar showing.
     descs := [subtitle]
     MakeCard(title, desc, choiceNum, opts := "") {
         g.SetFont("s10 bold")
-        b := g.AddButton("xm y+14 w480 h38 " opts, title)
+        b := g.AddButton("xm y+10 w480 h34 " opts, title)
         b.OnEvent("Click", (*) => (state.choice := choiceNum, g.Destroy()))
         g.SetFont("s9 norm")
         descs.Push(g.AddText("xm y+3 w480", desc))
     }
     MakeCard("Open Something", "An app, file, folder, or website — ready instantly, no code. Say “open <name>”.", 1)
     MakeCard("Record My Steps", "Do the thing once while VoiceKit watches, then replay it any time by voice.", 2, "Default")
+    MakeCard("Rename Selected Files", "Give the files you select in File Explorer a new name — the date, a client name, the old name. No recording.", 7)
     MakeCard("Type Text For Me", "A short abbreviation (like /sig) that expands into full text wherever you type.", 3)
     MakeCard("AI Text Action", "Your own AI command: select text anywhere, speak the phrase, the answer replaces it. Optional — needs an AI key.", 4)
     MakeCard("Draft With AI", "Describe the automation in plain words — AI drafts the steps, you review and save. Optional — needs an AI key.", 5)
     MakeCard("Always-On Hotkey", "Advanced: a Ctrl+Alt+Shift key that's always live; pair a voice phrase to it once.", 6)
 
     g.SetFont("s10")
-    bCancel := g.AddButton("xm y+20 w120 h32", "Cancel")
+    bCancel := g.AddButton("xm y+16 w120 h32", "Cancel")
     bCancel.OnEvent("Click", (*) => g.Destroy())
     g.OnEvent("Close", (*) => g.Destroy())
     g.OnEvent("Escape", (*) => g.Destroy())
@@ -184,8 +183,393 @@ NewOpenSomething(root) {
     ThemeShowModal(d, 0, [exName, exTarget])
 }
 
-; (2) Record My Steps is lib\_Common.ahk OpenStudioSafely — see the switch
-; at the top.
+; ------------------------------------------------------------
+;  2) Record My Steps — start recording now, exactly like saying
+;     "open record my steps" or pressing its hotkey: that macro
+;     opens Workflow Studio already recording, presses Record in a
+;     Studio that's open and idle, and says in a tray note when a
+;     Studio is busy recording or testing (it never relaunches one,
+;     which would throw away unsaved recorded steps). runFn starts
+;     the macro (RunAhk); the self-test passes its own, so the
+;     Studio is never launched there.
+; ------------------------------------------------------------
+NewRecordMySteps(root, runFn := "") {
+    launch := IsObject(runFn) ? runFn : RunAhk
+    launch(root "\macros\RecordMySteps.ahk")
+}
+
+; ------------------------------------------------------------
+;  7) Rename Selected Files — the most common filing job with
+;     nothing to record: a ONE-STEP workflow
+;         renamefile|{{selected_file}}|<new name>|
+;     "open <name>" renames the file selected in File Explorer,
+;     or several selected files one by one.
+; ------------------------------------------------------------
+NewRenameFiles(root) {
+    d := Gui("+AlwaysOnTop", "New Automation — Rename Selected Files")
+    d.SetFont("s10", "Segoe UI")
+    d.MarginX := 20, d.MarginY := 16
+    d.SetFont("s12 bold")
+    d.AddText("xm", "Rename the files you select")
+    d.SetFont("s10 norm")
+    how := d.AddText("xm y+4 w520", "Select the files in File Explorer, say the phrase, and each file gets this name. Its file type (.pdf, .docx) stays the same.")
+    d.AddText("xm y+14", "New name:")
+    edPat := d.AddEdit("xm y+4 w520", "{{date}} {{Client}} {{file_name}}")
+    btnDate := d.AddButton("xm y+8 w150 h32", "Add Date")
+    btnOld := d.AddButton("x+8 w150 h32", "Add Old Name")
+    btnAsk := d.AddButton("x+8 w170 h32", "Add a Question")
+    example := d.AddText("xm y+10 w520 r3", RenameExample(edPat.Value))
+    d.AddText("xm y+8", "Name it:")
+    edName := d.AddEdit("xm y+4 w520")
+    sayLine := d.AddText("xm y+3 w520", "")
+    problem := d.AddText("xm y+8 w520 r2", "")
+    btnOK := d.AddButton("xm y+10 w150 h36 Default", "Create")
+    btnCancel := d.AddButton("x+8 w110 h36", "Cancel")
+    hwnd := d.Hwnd, patHwnd := edPat.Hwnd      ; read now: the handlers can outlive the Gui
+
+    Refresh(*) {
+        try example.Text := RenameExample(edPat.Value)
+    }
+    NameChanged(*) {
+        try sayLine.Text := RenameSayLine(edName.Value)
+    }
+    ; Put `token` into the box at the caret read in `sel`, then give the box
+    ; the focus back with the caret after what went in. The focus first, the
+    ; caret second: a box that gets the focus can have all its text selected,
+    ; and a voice user's next "click Add Date" would then replace it all.
+    InsertAt(sel, token) {
+        if !WinExist("ahk_id " hwnd)
+            return
+        r := RenameInsert(edPat.Value, sel.start, sel.end, token)
+        edPat.Value := r.text
+        Refresh()
+        try ControlFocus(patHwnd)
+        SendMessage(0xB1, r.caret, r.caret, patHwnd)        ; EM_SETSEL: just the caret
+    }
+    btnDate.OnEvent("Click", (*) => InsertAt(RenameGetSel(patHwnd), "{{date}}"))
+    btnOld.OnEvent("Click", (*) => InsertAt(RenameGetSel(patHwnd), "{{file_name}}"))
+    AskIt(*) {
+        sel := RenameGetSel(patHwnd)          ; before the question dialog moves the focus
+        nm := RenameQuestionDialog(hwnd)
+        if (nm != "")
+            InsertAt(sel, "{{" nm "}}")
+        else if WinExist("ahk_id " hwnd) {
+            try ControlFocus(patHwnd)
+            SendMessage(0xB1, sel.start, sel.end, patHwnd)
+        }
+    }
+    btnAsk.OnEvent("Click", AskIt)
+    edPat.OnEvent("Change", Refresh)
+    edName.OnEvent("Change", NameChanged)
+
+    OK(*) {
+        pattern := Trim(edPat.Value)
+        ; The same check and sentence the example line shows.
+        if ((why := RenamePatternProblem(pattern)) != "") {
+            MsgBox(why, "New Automation", "Icon! Owner" hwnd)
+            return
+        }
+        nm := ValidNewName(edName.Value, hwnd)
+        if !IsObject(nm)
+            return
+        disp := SpaceOut(nm.fileBase)
+        if VkDeleteProtected(nm.fileBase) {
+            MsgBox("'" nm.phrase "' is the name of one of VoiceKit's own tools. Pick another name.",
+                "New Automation", "Icon! Owner" hwnd)
+            return
+        }
+        ; An existing name is refused, as on every other card: to change a
+        ; workflow, open it in Workflow Studio. (NTFS matches any case.)
+        if FileExist(root "\workflows\" nm.fileBase ".steps.txt") {
+            MsgBox("A workflow named '" disp "' already exists. Pick another name.",
+                "New Automation", "Icon! Owner" hwnd)
+            return
+        }
+        if (ClaimNewMacroName(root, nm.fileBase, hwnd) = "")
+            return
+        ; Its "open loop <name>" entry must be free too: making it would
+        ; silently take that phrase from another automation.
+        if FileExist(VoiceMacrosDir() "\loop " disp ".lnk") {
+            MsgBox("The voice phrase `"open loop " disp "`" is already taken by another entry. Pick another name.",
+                "New Automation", "Icon! Owner" hwnd)
+            return
+        }
+        steps := [["renamefile", "{{selected_file}}", pattern, ""]]
+        if !NewWorkflowFiles(root, nm.fileBase, nm.phrase, steps, &err) {
+            try problem.Text := StrSplit(err, "`n")[1]      ; the card may have been closed meanwhile
+            return
+        }
+        d.Destroy()
+        DoneDialog("open " disp, RenameDoneNote(disp, steps))
+    }
+    btnOK.OnEvent("Click", OK)
+    btnCancel.OnEvent("Click", (*) => d.Destroy())
+    d.OnEvent("Close", (*) => d.Destroy())
+    d.OnEvent("Escape", (*) => d.Destroy())
+    ; Shown with the caret at the END of the prefilled name and nothing
+    ; selected (a box that gets the focus as a dialog opens has all its
+    ; text selected, and "click Add Date" would then replace the pattern).
+    ShowWithCaretAtEnd(dlg) {
+        dlg.Show()
+        try {
+            ControlFocus(patHwnd)
+            n := StrLen(ControlGetText(patHwnd))
+            SendMessage(0xB1, n, n, patHwnd)
+        }
+    }
+    ThemeShowModal(d, 0, [how, example, sayLine], 0, ShowWithCaretAtEnd)
+}
+
+; The selection of an Edit (EM_GETSEL) -> {start, end}, character offsets.
+RenameGetSel(editHwnd) {
+    s := Buffer(4, 0), e := Buffer(4, 0)
+    try SendMessage(0xB0, s.Ptr, e.Ptr, editHwnd)
+    return {start: NumGet(s, "uint"), end: NumGet(e, "uint")}
+}
+
+; Insert `token` into `text` at the END of the selection selStart..selEnd
+; (offsets from EM_GETSEL; the order doesn't matter; out of range is
+; clamped). The selection is never replaced. One space goes before the
+; token unless it lands at the start or after a space, and one after it
+; unless it lands at the end or before a space. -> {text, caret}, caret =
+; the offset just after everything inserted.
+RenameInsert(text, selStart, selEnd, token) {
+    n := StrLen(text)
+    at := (selStart > selEnd) ? selStart : selEnd
+    at := (!IsInteger(at) || at > n) ? n : (at < 0 ? 0 : at)
+    before := SubStr(text, 1, at), after := SubStr(text, at + 1)
+    lead := (before != "" && SubStr(before, -1) != " ") ? " " : ""
+    trail := (after != "" && SubStr(after, 1, 1) != " ") ? " " : ""
+    ins := lead token trail
+    return {text: before ins after, caret: at + StrLen(ins)}
+}
+
+; "" when `pattern` can be the card's new name, else the one plain sentence
+; the example line and Create show. First the engine's own authoring check
+; for a rename (WfFileStepProblem — the same rules the Studio, Draft With AI
+; and the MCP writer apply: an empty {{ }}, a name Windows reserves, a name
+; too long...). Then the card's own rule: none of VoiceKit's values other
+; than the date (clipboard, selected_file, downloads...) goes in the name.
+; The card never offers them, and its workflow defines no value of its own,
+; so each would put the clipboard text or a path into the name. (In the
+; Studio a workflow may define a value of that name, which then wins — so
+; the engine's check can't refuse them.)
+RenamePatternProblem(pattern) {
+    if ((why := WfFileStepProblem("renamefile", "{{selected_file}}", pattern, "")) != "")
+        return why
+    pos := 1
+    while (at := RegExMatch(pattern, "\{\{\s*([^{}]+?)\s*\}\}", &m, pos)) {
+        nm := Trim(m[1], " `t"), low := StrLower(nm)
+        if (WfIsBuiltinName(nm) && low != "date" && SubStr(low, 1, 5) != "date:")
+            return '"' nm '" is one of VoiceKit`'s own values — it can`'t go in a new name. '
+                . "Use Add a Question to ask for a name instead."
+        pos := at + StrLen(m[0])
+    }
+    return ""
+}
+
+; The live example under the new-name box: what a file called scan0001.pdf
+; would be renamed to today — "Example: 2026-11-11 Client scan0001.pdf".
+; {{date}} and {{date:FORMAT}} are today's date (WfDateFormat, the engine's
+; own formatter); {{file_name}} is scan0001; every other {{Name}} is a
+; question and shows as its name, spelled the way it is first written (the
+; engine asks "Client" and "client" once, as one question). The rename
+; keeps the file's type, so ".pdf" is added unless the name already ends
+; with it (WfRenameFile's rule). A long example is cut short with "…" so
+; it always fits its three lines. Nothing is read from the clipboard
+; or the disk (WfSubst would). While RenamePatternProblem has a sentence
+; for the pattern, that sentence is shown instead. when: the date to show
+; (yyyyMMdd...), default today.
+RenameExample(pattern, when := "") {
+    if ((why := RenamePatternProblem(pattern)) != "")
+        return why
+    out := "", pos := 1
+    first := Map(), first.CaseSense := false
+    while (at := RegExMatch(pattern, "\{\{\s*([^{}]+?)\s*\}\}", &m, pos)) {
+        out .= SubStr(pattern, pos, at - pos)
+        nm := m[1], low := StrLower(nm)
+        if (low == "date")
+            out .= WfDateFormat("", , when)
+        else if (SubStr(low, 1, 5) == "date:")
+            out .= WfDateFormat(SubStr(nm, 6), , when)
+        else if (low == "file_name")
+            out .= "scan0001"
+        else {
+            if !first.Has(nm)
+                first[nm] := nm
+            out .= first[nm]
+        }
+        pos := at + StrLen(m[0])
+    }
+    out := Trim(out . SubStr(pattern, pos))
+    if !(StrLen(out) > 4 && SubStr(out, -4) = ".pdf")
+        out .= ".pdf"
+    ; A run of characters with no space can't be wrapped, so one longer than
+    ; a line is cut first; then the whole example is held to three lines.
+    out := RegExReplace(out, "(\S{32})\S+", "$1" Chr(0x2026))
+    if (StrLen(out) > 80)
+        out := SubStr(out, 1, 79) Chr(0x2026)
+    return "Example: " out
+}
+
+; "You'll say: open <entry>" under the name box — the name of its Start
+; Menu entry, as the Studio's Saved message shows it — or "" while the
+; name isn't one ValidNewName would take.
+RenameSayLine(raw) {
+    base := StrReplace(CleanPhrase(raw), " ")
+    if (base = "" || IsReservedName(base))
+        return ""
+    return "You'll say: open " SpaceOut(base)
+}
+
+; The closing note: one phrase for one file or several. With several files
+; selected the run asks once to go ahead, then renames them one by one,
+; asking the questions for each file, filled in with the last answers.
+RenameDoneNote(disp, steps) {
+    note := 'Select the file or files in File Explorer, then say "open ' disp '". '
+        . 'With several files selected it asks once to go ahead, then renames them one by one'
+    qs := WfAskLabels(steps)
+    if qs.Length {
+        list := ""
+        for q in qs
+            list .= (A_Index = 1 ? "" : A_Index = qs.Length ? " and " : ", ") q
+        note .= ", asking for " list " for each file (your last answers are filled in)"
+    }
+    return note "."
+}
+
+; "Add a Question": a short plain name in a second small dialog owned by the
+; card, so nobody has to say braces. Returns the name, trimmed, or "" when
+; cancelled. A name is refused inline, in the sentence the Studio's own
+; "a new value I'll type each time..." gives (WfNewValueNameProblem — the
+; one rule): empty, braces or "|", a control character, or one of
+; VoiceKit's own value names (date, clipboard, downloads, selected_file,
+; date:..., file_name), which the engine would quietly fill in itself.
+RenameQuestionDialog(ownerHwnd) {
+    state := {name: ""}
+    q := Gui("+AlwaysOnTop +Owner" ownerHwnd, "Add a Question")
+    q.SetFont("s10", "Segoe UI")
+    q.MarginX := 20, q.MarginY := 16
+    lead := q.AddText("xm w400", "What should it ask for each file? A short name, like Client or Tax Year:")
+    ed := q.AddEdit("xm y+6 w400")
+    msg := q.AddText("xm y+6 w400 r2", "")
+    bAdd := q.AddButton("xm y+8 w120 h34 Default", "Add It")
+    bCancel := q.AddButton("x+8 w110 h34", "Cancel")
+    AddIt(*) {
+        if ((why := WfNewValueNameProblem(ed.Value)) != "") {
+            try msg.Text := why
+            return
+        }
+        state.name := Trim(ed.Value, " `t")
+        q.Destroy()
+    }
+    bAdd.OnEvent("Click", AddIt)
+    bCancel.OnEvent("Click", (*) => q.Destroy())
+    q.OnEvent("Close", (*) => q.Destroy())
+    q.OnEvent("Escape", (*) => q.Destroy())
+    ThemeShowModal(q, ownerHwnd, [lead], ed)
+    return state.name
+}
+
+; Write a NEW workflow exactly the way mcp\voicekit_writer.create_workflow
+; does (test_new_workflow_files_match_the_writer compares the bytes): the
+; steps file (header line, UTF-8 with BOM, LF, every field through
+; WfEncode), the stub from WfStubContent written through AhkWriteChecked
+; (load-checked), then the "open <name>" and "open loop <name>" Start Menu
+; entries and the created.log line. Every step is checked first — a type
+; that is one plain word, and the engine's file-step check
+; (WfFileStepProblem) — so nothing typed can break the file or smuggle in a
+; second step. A new workflow whose "open loop <name>" entry already exists
+; is refused. Anything that fails puts both files back as they were (or
+; removes them when they were new) and makes no entry. Returns true, or
+; false with err set. date: the stub's date (yyyy-MM-dd), default today.
+; It lives here, not in lib\_Common.ahk: it needs the engine, which the
+; resident master never includes.
+NewWorkflowFiles(root, base, phrase, steps, &err, date := "") {
+    err := ""
+    if (base = "" || CleanPhrase(phrase) !== phrase || StrReplace(phrase, " ") !== base) {
+        err := "That name can't be used for a workflow — nothing was written."
+        return false
+    }
+    if !steps.Length {
+        err := "A workflow needs at least one step — nothing was written."
+        return false
+    }
+    content := "; " phrase " — VoiceKit workflow. Edit it by saying: open workflow studio`n"
+    for i, s in steps {
+        t := s[1]
+        a := s.Length >= 2 ? s[2] : "", b := s.Length >= 3 ? s[3] : "", c := s.Length >= 4 ? s[4] : ""
+        if !RegExMatch(t, "^[a-z]+$") {
+            err := "Step " i " has no valid type — nothing was written."
+            return false
+        }
+        if ((why := WfFileStepProblem(t, a, b, c)) != "") {
+            err := "Step " i ": " why
+            return false
+        }
+        content .= t "|" WfEncode(a) "|" WfEncode(b) "|" WfEncode(c) "`n"
+    }
+    stepsFile := root "\workflows\" base ".steps.txt"
+    macroFile := root "\macros\" base ".ahk"
+    if (FileExist(macroFile) && !IsWorkflowStub(macroFile)) {
+        err := "Another automation named '" base "' already exists — nothing was written."
+        return false
+    }
+    ; A brand-new workflow must not take an "open loop <name>" entry that
+    ; already answers for something else (its own, from an earlier save,
+    ; comes with its steps file or its stub).
+    if (!FileExist(stepsFile) && !FileExist(macroFile) && FileExist(VoiceMacrosDir() "\loop " SpaceOut(base) ".lnk")) {
+        err := "The voice phrase `"open loop " SpaceOut(base) "`" is already taken by another entry — nothing was written."
+        return false
+    }
+    old := Map()
+    for f in [stepsFile, macroFile]
+        old[f] := FileExist(f) ? FileRead(f, "RAW") : ""
+    PutBack() {
+        for f, raw in old {
+            if IsObject(raw) {
+                try {
+                    h := FileOpen(f, "w")            ; no encoding = no BOM added: the old bytes exactly
+                    h.RawWrite(raw)
+                    h.Close()
+                }
+            } else
+                try FileDelete(f)
+        }
+    }
+    try {
+        EnsureDir(root "\workflows")
+        h := FileOpen(stepsFile, "w", "UTF-8")
+        h.Write(content)
+        h.Close()
+    } catch {
+        PutBack()
+        err := "The workflow's steps file couldn't be written — nothing was changed."
+        return false
+    }
+    if !AhkWriteChecked(macroFile, WfStubContent(phrase, base, date), &err) {
+        PutBack()
+        return false
+    }
+    disp := SpaceOut(base)
+    vm := VoiceMacrosDir()
+    made := []
+    try {
+        for lnk in [vm "\" disp ".lnk", vm "\loop " disp ".lnk"]
+            if !FileExist(lnk)
+                made.Push(lnk)
+        EnsureVoiceShortcut(disp, macroFile)
+        MakeLoopShortcut(root, base, disp)
+    } catch {
+        for lnk in made
+            try FileDelete(lnk)
+        PutBack()
+        err := "The Start Menu entry couldn't be made — nothing was changed."
+        return false
+    }
+    Log(root, "workflow | " phrase " | workflows\" base ".steps.txt")
+    return true
+}
 
 ; ------------------------------------------------------------
 ;  3) Type Text For Me — a snippet, one dialog, fully automated.
@@ -413,7 +797,7 @@ DraftSystemPrompt() {
         . '- waitfor: waits until something is actually true, then continues at once. a = window; b = the element name or on-screen text to wait for (empty for the window/clipboard conditions); c = one of winexists, winnotexists, elementexists, elementnotexists, textvisible, textnotvisible, clipboardchanged - optionally followed by ",<seconds>" (default 10), e.g. "textvisible,30". Use it after anything slow: a page loading, a save, a search. clipboardchanged needs no window and waits for a copy to land.' "`n"
         . "- text: a = text to type into the focused window.`n"
         . "- fill: a = window; b = the EXACT on-screen label of an input box (its accessible name - for a web form, the field's label), with #2, #3... appended when several boxes share that label (Amount#2 = the second; write ## for a # that is part of the label itself, e.g. Line ##4); c = the value to put in it (may use {{Name}}; an empty c clears the box). It clicks the box, types the value and checks the box took it. Prefer fill over click + text for form fields. When every box shares one name, b can name the visible TEXT just before the box instead, in double quotes: after `"Insurance`" (the first box after that text), after `"Deductions`" > `"Insurance`" (Insurance within the Deductions section), after `"Insurance`"#2 (the 2nd box after it); as a step: {`"type`":`"fill`",`"a`":`"Chrome`",`"b`":`"after \`"Deductions\`" > \`"Insurance\`"`",`"c`":`"{{Insurance}}`"}. No double quote inside the text.`n"
-        . "- ask: a = a short label for a value the USER should supply when the workflow runs (e.g. 'Customer name'); b = suggested answer (optional). All ask inputs are collected in dialogs before the run starts, and the answer is typed into the focused window at this step's position. Use ask instead of text whenever the description implies the value changes each run.`n"
+        . "- ask: a = a short label for a value the USER should supply when the workflow runs (e.g. 'Customer name'); b = suggested answer (optional). All ask inputs are collected in dialogs before the run starts, and the answer is typed into the focused window at this step's position. Use ask instead of text whenever the description implies the value changes each run. A password (or passcode, PIN) is always an ask step named Password with b empty, never typed as text.`n"
         . "- collect: a = a short label for a value the workflow should GRAB from the screen and save (it becomes a column in the workflow's results sheet); b = the exact on-screen name of the box to read (optional — leave empty to copy whatever text the previous steps left SELECTED, e.g. after a select-all or a double-click on a word). Use collect when the description implies reading or saving something the app shows.`n"
         . "- set: a = a name (no braces) for a value; b = the value, which may itself contain {{other}} references. Use it to build a value once and reuse it.`n"
         . "- keys: a = keys in AutoHotkey v2 Send syntax, e.g. {Enter}, {Tab 2}, ^s.`n"
@@ -424,14 +808,17 @@ DraftSystemPrompt() {
         . "- close: a = window to close.`n"
         . '- if: a = window; b = element name or on-screen text ("" for the window conditions); c = one of winexists, winnotexists, elementexists, elementnotexists, textvisible, textnotvisible. Use textvisible/textnotvisible to react to what the app says, e.g. "No results found".' "`n"
         . "- else: no fields. endif: no fields.`n"
+        . "- waitfile: waits for a NEW file to arrive (a download finishing) and saves its full path as a value. a = a short name for it, no braces (e.g. Download) - later steps use it as {{Download}}; b = where: empty = any new file in the Downloads folder, *.pdf = only PDFs there, or a full folder path (add \*.pdf for only PDFs in it); c = seconds to wait (optional, default 120, at most 3600). Use it right after the click that starts a download, instead of a guessed wait.`n"
+        . "- renamefile: renames one file. a = the file, normally {{Download}} (a waitfile name) or {{selected_file}}; b = the new NAME only - no folder and no extension (the file keeps its type, e.g. .pdf, by itself); it may use values, e.g. {{date}} {{Client}} W-2, and {{file_name}} = the file's current name. Never {{time}} or {{datetime}} in b (a file name can't hold a colon); for a date in another order write {{date:MM-DD-YYYY}} (built from YYYY, YY, MMMM, MMM, MM, M, DD, D). No \ / : * ? `" < > | in b. c is empty. It never replaces another file (a number is added instead).`n"
         . "- NEVER use a capture step (running a command and saving its output): drafts can't contain commands. If the task needs one, draft the other steps; the user adds the command in Workflow Studio.`n"
-        . "- NEVER use a module step (running one of the user's hotkey modules): you can't know their names. If the task needs one, draft the other steps; the user adds it in Workflow Studio.`n`n"
+        . "- NEVER use a module step (running one of the user's hotkey modules): you can't know their names. If the task needs one, draft the other steps; the user adds it in Workflow Studio.`n"
+        . "- NEVER use a movefile step (moving a file into a folder): you can't know the user's folders. If the task needs one, draft the other steps; the user adds it in Workflow Studio.`n`n"
         . "Named values:`n"
-        . "- Every ask label, collect label and set name becomes a value you can reuse ANYWHERE later by writing {{Name}} — in text, keys, run targets, window criteria and element names.`n"
+        . "- Every ask label, collect label, set name and waitfile name becomes a value you can reuse ANYWHERE later by writing {{Name}} — in text, keys, run targets, window criteria and element names.`n"
         . "- That is how one answer reaches two places: ask once for 'Customer', then write {{Customer}} in every step that needs it. Never ask for the same thing twice.`n"
-        . "- {{clipboard}}, {{date}}, {{time}} and {{datetime}} are always available.`n"
+        . "- {{clipboard}}, {{date}}, {{time}}, {{datetime}}, {{date:MM-DD-YYYY}} (any order of YYYY, YY, MMMM, MMM, MM, M, DD, D) and the folders {{downloads}}, {{documents}} and {{desktop}} are always available.`n"
         . "- {{selected_file}} is the one file the user selected in File Explorer before starting (full path; put it in double quotes inside a command line) - the run refuses to start unless exactly one is selected. {{selected_files}} is every selected file, each already in double quotes, space-joined. Use them only when the description is about the selected file(s).`n"
-        . "- Only reference a name something defines; an unknown name is typed out literally. The one exception is a fill value: an undefined {{Name}} there becomes an input the user supplies when the workflow runs (no ask step needed).`n`n"
+        . "- A {{Name}} that nothing defines becomes an INPUT the user supplies when the workflow runs (a column of its sheet) - in text, a fill value, a new file name, anywhere - so add an ask step only where the answer should be typed at that very spot. Two exceptions, where an unknown name is NOT asked for: a keys step, and a renamefile's a (that must be a waitfile name or {{selected_file}}).`n`n"
         . "Rules:`n"
         . "- Every if needs a matching endif (else is optional). Only branch when the description clearly needs it.`n"
         . "- After a run/focus that launches an app, add waitwin. After anything else slow (a search, a save, a page load), add a waitfor for the thing that proves it finished — not a guessed wait.`n"
@@ -471,7 +858,8 @@ ParseDraftInner(raw, &perr) {
         return ""
     }
     validTypes := Map("run",1, "focus",1, "waitwin",1, "wait",1, "waitfor",1, "text",1, "fill",1, "ask",1, "collect",1, "set",1, "keys",1,
-        "click",1, "dblclick",1, "rclick",1, "hover",1, "drag",1, "move",1, "close",1, "if",1, "else",1, "endif",1)
+        "click",1, "dblclick",1, "rclick",1, "hover",1, "drag",1, "move",1, "close",1, "if",1, "else",1, "endif",1,
+        "waitfile",1, "renamefile",1)
     ; Types that store nothing in paramC (the Studio's generic path agrees).
     ; if/waitfor/drag and the pointer steps keep theirs, checked below.
     paramCless := Map("run",1, "focus",1, "waitwin",1, "wait",1, "text",1, "ask",1, "collect",1,
@@ -504,6 +892,15 @@ ParseDraftInner(raw, &perr) {
                 . "(Add → Run a hotkey module and wait for it to finish)"
             return ""
         }
+        ; movefile files a document into a folder the drafter can't know (a
+        ; guessed client folder would quietly start a new tree, or put a
+        ; return in the wrong client's folder). Refused by name, like module
+        ; (2026-11-10).
+        if (t = "movefile") {
+            perr := "Draft step " i " moves a file ('movefile') — Draft With AI can't know your folders. "
+                . "Draft it without that step, then add it in Workflow Studio (Add → Move a file to a folder)."
+            return ""
+        }
         if !validTypes.Has(t) {
             perr := "Draft step " i " has an unknown type ('" t "')"
             return ""
@@ -519,6 +916,12 @@ ParseDraftInner(raw, &perr) {
             perr := "Draft step " i " is an 'ask' with no label"
             return ""
         }
+        ; A password (the engine's one secret rule, WfIsSecretInput) is asked
+        ; on screen each run and never saved, so it has no suggested answer:
+        ; a drafted one is dropped, the way renamefile's stray paramC is (the
+        ; draft is machine-written; the Studio's Add Step refuses one typed).
+        if (t = "ask" && WfIsSecretInput(a))
+            b := ""
         if (t = "collect" && Trim(a) = "") {
             perr := "Draft step " i " is a 'collect' with no label"
             return ""
@@ -567,6 +970,19 @@ ParseDraftInner(raw, &perr) {
             }
             if RegExMatch(c, "[\r\n]") {
                 perr := "Draft step " i " fills a box with a line break — a fill types one line"
+                return ""
+            }
+        } else if (t = "waitfile" || t = "renamefile") {
+            ; The file steps (2026-11-10): waitfile keeps paramC (its seconds);
+            ; renamefile stores nothing there, so model noise is dropped BEFORE
+            ; the check. Then the engine's one authoring validator — the same
+            ; WfFileStepProblem the Studio's OK and the MCP writer use — and
+            ; its sentence as the reason. (It lives in lib\Workflow.ahk: the
+            ; self-test lifts this parser with only Json.ahk + Workflow.ahk.)
+            if (t = "renamefile")
+                c := ""
+            if ((ferr := WfFileStepProblem(t, a, b, c)) != "") {
+                perr := "Draft step " i ": " ferr
                 return ""
             }
         } else if paramCless.Has(t)

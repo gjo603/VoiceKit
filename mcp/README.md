@@ -17,22 +17,22 @@ names each one, so a new tool can't ship undocumented.
 | Tool | Creates / does |
 |------|----------------|
 | `create_launch_macro` | A `macros\<Name>.ahk` + Start Menu shortcut → say "open \<name\>". `opens` (no-code: app/file/folder/URL) or `ahk_body` (custom code; `lib\_Common.ahk` is pre-included). Returns `source_sha256` for a first `edit_macro`'s `expected_sha256`. |
-| `read_macro_source`, `update_macro`, `edit_macro` | Read any `macros\` script's full source (with its `kind`, header description and `source_sha256`), replace it in full, or splice exact-match changes — one (`old_string`/`new_string`) or several in one call (`edits=[...]`, one load check, one write). The new text is load-checked as a copy and only then moved over the file; the overwritten source is banked one step deep (`previous=True` reads it back). Pass `expected_sha256` to have an edit/update refused if someone else changed the file since you read it. Generated workflow stubs and VoiceKit's own tools are refused (Split Pages stays editable). |
+| `read_macro_source`, `update_macro`, `edit_macro` | Read any `macros\` script's full source (with its `kind`, header description and `source_sha256`), replace it in full, or splice exact-match changes — one (`old_string`/`new_string`) or several in one call (`edits=[...]`, one load check, one write). The new text is load-checked as a copy and only then moved over the file; the overwritten source is banked one step deep (`previous=True` reads it back). Pass `expected_sha256` to have an edit/update refused if someone else changed the file since you read it. Generated workflow stubs and VoiceKit's own tools are refused (Split Pages and Sort Files stay editable). |
 | `create_ai_action` | A saved AI prompt with its own voice phrase (select text → say it → the answer replaces the selection). Opt-in OpenRouter layer; creating it makes no network calls. |
 | `read_ai_prompt`, `update_ai_prompt` | Read an AI action's full prompt; rewrite it (returns the previous prompt for undo). |
 | `create_hotkey_module` | A hotkey module on a `Ctrl+Alt+Shift+<key>` (auto-allocated, or pick one with `key=`); by default an isolated body in `hotkeys\bodies\` that runs in its own process. On an existing name it **replaces in place** (checked as copies, then swapped in) and keeps the registered key. Returns `body_sha256` (the first edit's `expected_sha256`) and the one-time Voice Access pairing steps — the last one says how to change the spoken phrase later (in Voice Access: *show voice shortcuts* → edit the phrase, or add a second shortcut on the same keys, e.g. when "Karbon" keeps being heard as "Carbon"; the key and the module stay). |
 | `read_hotkey_module`, `edit_hotkey_module`, `update_hotkey_module` | Read a module's current code (the body, for an isolated module) and its `body_sha256`, splice exact-match changes — one, or several that only load together (`edits=[...]`: applied in order, one load check, one write; a miss names the edit, *Edit 3 of 5*, and changes nothing; a batch's reply carries `undo_edits`) — or replace the file in full (verbatim — what `read` returns is what `update` writes). The new text is load-checked as a copy beside the file (not `.ahk`) and moved into place only once it passes, so a press never runs a half-edited file; the overwritten text is banked for undo (`previous=True`), and the module's assigned key — with its hand-made Voice Access pairing — is always kept. `expected_sha256` refuses the write if the file changed since you read it (another session's edit). |
 | `create_snippet` | A hotstring in `hotkeys\Snippets.ahk` (e.g. `/addr` → your address). |
-| `create_workflow` | The recorder's output, **authored** instead of recorded: `workflows\<Name>.steps.txt` + generated stub + shortcut + `loop <name>` companion. Replacing an existing workflow is rolled back to the previous version if the new one fails its check; a replace keeps the companion hotkey and returns it as `hotkey`. |
-| `delete_automation` | Remove an automation and all its artifacts (companion hotkey, sheets, backups included). VoiceKit's own tools, Split Pages and `Snippets` are protected. |
+| `create_workflow` | The recorder's output, **authored** instead of recorded: `workflows\<Name>.steps.txt` + generated stub + shortcut + `loop <name>` companion. Replacing an existing workflow is rolled back to the previous version if the new one fails its check; a replace keeps the companion hotkey and returns it as `hotkey`. An `ask` step for a password (a label with password, passcode, passphrase or the word PIN) can't have a suggested answer: it is asked on the user's screen each run and never saved. |
+| `delete_automation` | Remove an automation and all its artifacts (companion hotkey, sheets, backups included). VoiceKit's own tools, Split Pages, Sort Files and `Snippets` are protected. |
 
 **Inspect (read-only)**
 
 | Tool | Returns |
 |------|---------|
 | `list_automations` | Everything sayable/typable, with exact voice phrases: workflows (+ loop phrase), launch macros (`kind` = `opens` / `raw_script`), AI actions, hotkey modules (+ combo, latest body `status`), snippets, tools. |
-| `read_workflow`, `get_bridge_map` | A workflow's steps; the hotkey registry with free and reserved keys. |
-| `read_workflow_sheet` | A workflow's inputs sheet and results overflow as columns/rows, plus `last_run` — how collected values come back after a batch. |
+| `read_workflow`, `get_bridge_map` | A workflow's steps and its `inputs` (what a run asks for and a batch row must answer: the ask labels, then every `{{Name}}` no step sets), and `secret_inputs` — the inputs that are passwords, asked masked on the user's screen and never passed in, read back or saved (a password's stored suggestion reads `(hidden)`); the hotkey registry with free and reserved keys. |
+| `read_workflow_sheet` | A workflow's inputs sheet and results overflow as columns/rows, plus `last_run` — how collected values come back after a batch. A password column (its header names one) keeps its place, but a filled cell reads `(hidden)` and an empty one stays empty; each file lists them as `hidden_columns`. A collected value named like a password (an `IP PIN` collect step) is hidden the same way: it stays in the sheet for the user only. |
 | `read_log` | The tail of `activity` (created.log), `errors` (errors.log — uncaught errors from any VoiceKit script) or `runs` (workflow-runs.log), optionally filtered. |
 | `read_reference` | Worked example code to copy (`web-scrape`, a complete scraper body), or a library's function reference (`uia`, `browser`) — every signature and its comment, generated from the source on each read. |
 | `inspect_focus`, `dump_uia_tree` | What has keyboard focus, and a window's UI Automation tree as an outline — the real on-screen names to use in a workflow or a module's `UiaFind`. The dump says when its walk was cut (`cut_at_depth`, `budget_hit`, a plain-words `note`) and carries a `fingerprint` that changes when the page does, even under the same title. `root_id` / `root_name` start the dump at one element (a panel, a list) instead of the window — `root` names it; `positions=True` ends each line with ` @x,y wxh` (or ` @none`); `visible_only=True` lists only elements with a visible part — a rectangle, not offscreen, not clipped away by a scrolling panel or their window, on a monitor (a line filter: the walk and fingerprint are unchanged, and an empty visible-only dump says the element may just be scrolled away). Out-of-process probes; nothing is clicked. |
@@ -46,9 +46,9 @@ names each one, so a new tool can't ship undocumented.
 
 | Tool | Does |
 |------|------|
-| `run_automation` | **Trigger** any spoken automation now — the MCP equivalent of "open \<name\>". `loop <name>` starts a workflow's loop companion. Optional `wait_seconds` to wait and report the outcome (read from the run record, never guessed from an exit code). Optional `args` are the script's command-line arguments (an argv list, no shell); for a workflow they must be existing files and stand in for the File Explorer selection, so a selected-file workflow can be tested on a fixture. Runs in the macro's folder, like the voice shortcut. Any run it waits on returns `result` — the values the macro passed to `VkResult(value)` — and its `stdout` / `stderr` (the launched macro's alone: a program it starts inherits the variables, but `VkResult`/`VkTestMode` ignore them there). **`test=True`** is a quiet test run: MsgBox / TrayTip / InputBox / ToolTip / file pickers are returned in `dialogs` instead of shown — MsgBox answers its default button (what Enter would), InputBox, FileSelect and DirSelect are **cancelled**, ToolTip returns a real but invisible window; the macro's own `OnError` handlers run, an error none of them handles comes back as `uncaught_error` with no dialog (exit 3; its `OnExit` callbacks are skipped), `VkTestMode()` is true in the macro, and a timeout kills the run and every process it started. Quiet, not sandboxed: Gui windows still appear and real side effects still happen. **`dry_run=True`** (implies `test=True`) also replaces the input built-ins (`lib\DryRunShim.ahk`): keystrokes, clicks, mouse moves, control writes and `lib\UIA.ahk`'s `UiaSetValue` / `UiaInvoke` / `UiaFocus` are logged instead of performed and returned in order as `actions` (a workflow's typed text as lengths only); menus (`MenuSelect`) likewise; not covered (every dry-run reply says so): what the script `Run()`s, file and clipboard writes, window commands, `PostMessage`/`SendMessage`, its own COM/`DllCall` — `VkDryRun()` lets it skip those. With `test`/`dry_run`, `name` may also be an **isolated hotkey module**: its body runs directly under the shim (refused while that body is running). |
-| `run_workflow_batch` | **Run a workflow once per row of inputs**, no dialogs. Pass `rows` (one object per run, keys = the workflow's ask labels) **or `source`** — a CSV or an Excel range (see below); the loop runs headlessly with the floating Stop bar still up, and `collect` steps save each pass's values to the workflow's sheet. `dry_run=True` previews the mapped rows and launches nothing. Refused while another loop is running. |
-| `press_hotkey` | **Trigger** a hotkey module (or a companion hotkey) by synthesizing its registered combo — bridge-map entries only, never arbitrary keys; needs the resident VoiceKit running. |
+| `run_automation` | **Trigger** any spoken automation now — the MCP equivalent of "open \<name\>". `loop <name>` starts a workflow's loop companion. A workflow that uses the File Explorer selection and renames or moves files is refused without `args` (a plain or test run), and so is `press_hotkey` on its companion hotkey, and `loop <name>` is refused for it altogether: from here it would act on whatever is selected; a fixture in `args` is fine, and so is `dry_run=True` when it has no inputs. Optional `wait_seconds` to wait and report the outcome (read from the run record, never guessed from an exit code). Optional `args` are the script's command-line arguments (an argv list, no shell); for a workflow they must be existing files and stand in for the File Explorer selection, so a selected-file workflow can be tested on a fixture. Runs in the macro's folder, like the voice shortcut. Any run it waits on returns `result` — the values the macro passed to `VkResult(value)` — and its `stdout` / `stderr` (the launched macro's alone: a program it starts inherits the variables, but `VkResult`/`VkTestMode` ignore them there). **`test=True`** is a quiet test run: MsgBox / TrayTip / InputBox / ToolTip / file pickers are returned in `dialogs` instead of shown — MsgBox answers its default button (what Enter would), InputBox, FileSelect and DirSelect are **cancelled**, ToolTip returns a real but invisible window; the macro's own `OnError` handlers run, an error none of them handles comes back as `uncaught_error` with no dialog (exit 3; its `OnExit` callbacks are skipped), `VkTestMode()` is true in the macro, and a timeout kills the run and every process it started. Quiet, not sandboxed: Gui windows still appear and real side effects still happen — a workflow's `waitfile` really waits (within the call cap) and `renamefile` / `movefile` really act, so give them a fixture in `args`. Refused for a workflow with inputs (ask steps or a `{{Name}}` no step sets — its input dialog is a Gui), for a workflow that uses the selection and renames or moves files when no fixture is in `args`, and for a workflow that renames or moves the file a Wait for a new file step finds in Downloads or any folder outside `%TEMP%` (a file arriving there would really be renamed — use `dry_run=True`, or a copy watching a folder under `%TEMP%`). Under a test run the engine's failure popup carries only the record-safe reason and the step as written (no resolved paths, no filled-in values), and its text is withheld anyway. A password the run holds (a macro that runs a workflow with a password input — a workflow with inputs is itself refused, above) comes back as `(hidden)` in every record — `dialogs`, `actions` (the clipboard excerpt and `clipboard_len` included), `uncaught_error`; a test run still sends real keystrokes, so only `dry_run=True` keeps typing from happening. **`dry_run=True`** (implies `test=True`) also replaces the input built-ins (`lib\DryRunShim.ahk`): keystrokes, clicks, mouse moves, control writes and `lib\UIA.ahk`'s `UiaSetValue` / `UiaInvoke` / `UiaFocus` are logged instead of performed and returned in order as `actions` (a workflow's typed text as lengths only); menus (`MenuSelect`) likewise; not covered (every dry-run reply says so): what the script `Run()`s, file and clipboard writes, window commands, `PostMessage`/`SendMessage`, its own COM/`DllCall` — `VkDryRun()` lets it skip those. A workflow's own file steps *are* covered: each comes back as `{"fn": "renamefile", "step": 2}` (the step number only, never a path) and nothing is waited for, renamed or moved; its `capture` commands still run. With `test`/`dry_run`, `name` may also be an **isolated hotkey module**: its body runs directly under the shim (refused while that body is running). |
+| `run_workflow_batch` | **Run a workflow once per row of inputs**, no dialogs. Pass `rows` (one object per run, keys = the workflow's inputs — its ask labels plus every `{{Name}}` no step sets, as `read_workflow` lists them) **or `source`** — a CSV or an Excel range (see below); the loop runs headlessly with the floating Stop bar still up, and `collect` steps save each pass's values to the workflow's sheet. `dry_run=True` previews the mapped rows and launches nothing. A password input (`read_workflow`'s `secret_inputs`) never goes through a batch: a row that gives one a value is refused, a source file's password column is never read, and the loop asks the user for it once, on their screen, before the first row (the reply's `asks_on_screen` says so). Refused while another loop is running, and for a workflow that takes the File Explorer selection and renames or moves files (every pass would act on whatever is selected; a source `dry_run` preview is still allowed; test it on a fixture: `run_automation(name, args=[fixture], test=True)`, or for a workflow with inputs a copy whose inputs are set steps; when it also waits for a new file in Downloads or outside `%TEMP%`, the copy watches a folder under `%TEMP%` and the original gets only `run_automation(name, dry_run=True)`). |
+| `press_hotkey` | **Trigger** a hotkey module (or a companion hotkey) by synthesizing its registered combo — bridge-map entries only, never arbitrary keys; needs the resident VoiceKit running. Refused for the companion hotkey of a workflow that uses the File Explorer selection and renames or moves files. |
 | `run_ahk_snippet` | Run one-off AutoHotkey v2 code in a throwaway process (`_Common.ahk` + `Browser.ahk` + `UIA.ahk` + `ExplorerSel.ahk` pre-included, `Out(value)` to report) — for probes and experiments. Uncaught errors come back as text instead of a hidden dialog. A timeout (or a cancelled call) ends the snippet **and every process it started** (`killed` lists them; a COM server it drove, e.g. `ComObject("Excel.Application")`, is started by Windows outside its tree — after a timeout `possibly_left_running` names it). A masked path inside a quoted string is expanded locally; `unmask=['<file#..>']` shows just those tokens in clear (audited). **`include_module='<module>'`** also includes a hotkey module's functions and classes (its isolated body, or an in-process module's file) so you can call them **without its startup statements running**: every top-level statement, hotkey, hotstring, label and directive becomes a blank line (an error in it names the real file and line), its `#Include`s are made absolute (one the prelude already has is dropped), and `included_module` lists the functions, classes and the globals its top-level code would have set (`unset_globals` — assign them in your snippet). Class static initializers still run at load (`static_initializers`). `A_ScriptDir` / `A_ScriptFullPath` / `A_ScriptName` / `A_LineFile` in its code are the **real body's** (`script_vars_replaced`), so a path built from them points — and a write lands — where the body's would; `A_WorkingDir` is a temp folder. There is deliberately no whole-file mode. |
 | `ensure_python_env` | **Python packages for a module** without touching VoiceKit's own Python: makes (or reuses) a virtual environment at `tools\python\<env>\` from the base interpreter the server runs on and pip-installs plain requirement specs (`pypdf`, `pypdf>=5`, `requests[socks]==2.32.3` — URLs, paths, archive file names like `x.whl`, VCS links, markers and options are refused). Returns `python`, `installed` (`name==version` of each requested package), `state` and `how_to_use` — a body runs it through `VkPythonExe("<env>")` (`lib\_Common.ahk`). Read-only when everything is already satisfied. The install runs as a background job: one that outlasts the wait comes back with its `job_id` (`read_job` / `stop_job`) instead of being killed half-done. |
 | `run_process` | **Run a program directly** — `exe` + an `args` list, no shell, no AHK quoting — and get `exit_code`, `stdout`, `stderr` (decoded, 100 KB each, head + tail kept), `timed_out`, `killed`, `duration_s`. Runs hidden in a Windows job object: a timeout or a cancelled call ends its whole process tree — but not a COM server it drives (Excel.Application through win32com or `New-Object -ComObject`) or an app it hands work to through the shell: Windows starts those outside the tree, so after a timeout check `possibly_left_running` / `list_processes` before re-running on the same file. Arguments may span lines (`python -c` with several lines works; only `cmd.exe` refuses them). `timeout_s=0` = up to the cap. Python children get `PYTHONUNBUFFERED=1` (output shows up in `read_job` as printed). `.bat`/`.cmd`/`.ps1` are refused with the explicit form. `background=True` starts a **job** instead and returns its `job_id` at once. Takes the same scoped `unmask` as `run_ahk_snippet` (so does `read_job`). |
@@ -111,7 +111,7 @@ line N, the snippet's `Out()`) and how to fix it.
 **Batches from a spreadsheet.** `run_workflow_batch(source=...)` reads a
 `.csv`/`.tsv`/`.txt` or `.xlsx`/`.xlsm` directly — pick the tab (`sheet`) and
 cells (`cell_range`: `A2:C40`, `A2:C` to the last used row, `A:C`), map the
-workflow's ask labels to headers or columns (`columns={'Amount': 'col:A'}`; a
+workflow's inputs to headers or columns (`columns={'Amount': 'col:A'}`; a
 label left out matches a header of its own name, case-insensitively), and skip
 rows (`skip_blank`, `require=['Amount']`, `skip_if_filled=['col:B']` for a
 "done" column). All skipping happens before launch, so the reply can say
@@ -145,11 +145,29 @@ calculated reads as blank, and an open workbook is read as last saved.
 `.xlsx` needs `openpyxl` (in `requirements.txt`; imported only when an xlsx
 is read — a CSV never needs it).
 
+**Passwords never go through a batch.** An input whose name contains
+"password", "passcode", "passphrase" or the word "PIN" is a password: the
+batch file is a file, so it never holds one. With `rows`, leave it out (a row
+that gives it a value is refused, naming the label and the row, never the
+value). From another file, its column is never mapped or read — `columns`,
+`require` or `skip_if_filled` naming one is refused. Before the first row the
+loop asks the user for it once, on their screen, in a masked box, and waits
+for the answer: the reply names it under `asks_on_screen` with one sentence
+(`asks_note`), so a `finished: false` then means it is waiting for the user.
+Only the workflow's own inputs sheet, which the user fills in by hand, can carry
+a different password per row; the loop reads that column itself, nothing is
+asked when every row has one, and a `dry_run` preview shows `(hidden)` for a
+filled cell. A workflow whose only input is a password has nothing a batch can
+feed — run its loop instead.
+
 **Paths are normalized.** Every response shows your profile folder as
 `%USERPROFILE%` and the temp folder as `%TEMP%` (so the Windows user name
 never reaches the model); tools that take a path (`opens`, a workflow `run`
-target or `focus` launch command, a batch `source` and `rows` values) accept
-that form back. Authored source
+target or `focus` launch command, a file step's file or folder, a batch
+`source` and `rows` values) accept that form back. A workflow file step's
+folder under your Downloads / Documents / Desktop is stored as `{{downloads}}`
+/ `{{documents}}` / `{{desktop}}`, so the step stays portable and the Windows
+user name stays out of it. Authored source
 (`read_macro_source`, `read_hotkey_module`, `read_workflow`, `read_ai_prompt`,
 `read_reference`) is returned byte-for-byte so it round-trips.
 
@@ -183,9 +201,11 @@ replaced by a stable token that keeps the extension:
   acts on a path or value — `run_automation` args, `run_workflow_batch`
   `rows` and `source` (a `read_workflow_sheet` row handed back as shown),
   `create_launch_macro(opens=)`, a workflow `run` target / `focus` launch /
-  `capture` command, and quoted strings in `run_ahk_snippet` code — and it is
+  `capture` command / `waitfile` folder / `renamefile` or `movefile` file /
+  `movefile` folder, and quoted strings in `run_ahk_snippet` code — and it is
   expanded to the real name on this PC. An unknown token is an error, never a
-  guess. A token in saved code, prompts, snippets or other step fields is
+  guess. A token in saved code, prompts, snippets or other step fields (a
+  `renamefile` new name included — it is a name, not a path) is
   refused (read tools return saved code verbatim, so a real name written there
   would come back unmasked later).
 - **Bare names too.** A name masked as part of a path is also masked where it
@@ -229,6 +249,15 @@ redirects *outside* the profile (to a server share or another drive — common
 on an office domain) are masked automatically, as if listed in `MaskRoots`.
 Any other place client files live (a mapped `Z:` drive, a shared folder) has
 to be listed. Restart the MCP server after changing folder redirection.
+
+A folder written **literally** into a workflow step (a `movefile` folder such
+as `D:\Clients\Zebra Holdings`, picked with Browse) is as-written step text.
+`read_workflow` returns a workflow's steps **verbatim — never normalised or
+masked** (the one exception: a password's stored suggested answer reads
+`(hidden)`), wherever the folder is (they are authored source a caller edits and
+sends back). In `read_log` answers it is masked like any path: under your
+profile, or outside it when `MaskRoots` names its root. Keep the client part a
+value instead (`D:\Clients\{{Client}}`).
 
 `strict` adds SSN (`123-45-6789`) and EIN (`12-3456789`) masking, plus nine
 bare digits only right after an SSN / TIN / EIN / Social Security / Tax ID
@@ -325,6 +354,9 @@ Claude calls `create_workflow` with typed steps; you then say **"open morning se
 { "type": "set",     "label": "Greeting", "value": "Hi {{Customer name}}" }
 { "type": "capture", "label": "Invoice Data", "command": "python invoice.py {{selected_file}}", "seconds": 120 }
 { "type": "module",  "module": "send number", "seconds": 120 }
+{ "type": "waitfile", "label": "Download", "pattern": "*.pdf", "seconds": 300 }
+{ "type": "renamefile", "file": "{{Download}}", "new_name": "{{date:MM-DD-YYYY}} {{Client}} Statement" }
+{ "type": "movefile", "file": "{{Download}}", "folder": "C:\\Clients\\{{Client}}", "create": true }
 { "type": "keys",    "keys": "^s" }
 { "type": "click",   "window": "Untitled - Notepad", "element": "File" }
 { "type": "hover",   "window": "Untitled - Notepad", "element": "Format" }
@@ -335,16 +367,51 @@ Claude calls `create_workflow` with typed steps; you then say **"open morning se
 ```
 
 Step types: `run`, `focus`, `waitwin`, `wait`, `waitfor`, `text`, `fill`, `ask`,
-`collect`, `set`, `capture`, `module`, `keys`, `click`, `dblclick`, `rclick`, `hover`,
-`drag`, `move`, `close`, and `if` / `else` / `endif`. Prefer `waitfor` to a fixed
+`collect`, `set`, `capture`, `module`, `waitfile`, `renamefile`, `movefile`, `keys`,
+`click`, `dblclick`, `rclick`, `hover`, `drag`, `move`, `close`, and `if` / `else` / `endif`. Prefer `waitfor` to a fixed
 `wait`: it continues the moment the thing is true and fails saying what never
-happened. Every ask label, collect label and set name can be reused later as
-`{{Name}}` (plus the built-ins `{{clipboard}}`, `{{date}}`, `{{time}}`,
-`{{datetime}}`, and the File Explorer selection: `{{selected_file}}` — one
-file; the run refuses to start unless exactly one is selected — and
+happened. Every ask label, collect label and set / capture / waitfile name can
+be reused later as `{{Name}}` (plus the built-ins `{{clipboard}}`, `{{date}}`,
+`{{date:FORMAT}}` — built from `YYYY YY MMMM MMM MM M DD D`, e.g.
+`{{date:MM-DD-YYYY}}` — `{{time}}`, `{{datetime}}`, `{{downloads}}`,
+`{{documents}}`, `{{desktop}}` (those folders' paths; quote them yourself in a
+command line), and the File Explorer selection: `{{selected_file}}` — one
+file; with none selected the run refuses to start; with several, a plain run
+(voice, a hotkey, or `run_automation` without `test` / `args` — refused, as
+the `run_automation` row says, when the workflow also renames or moves files) of a workflow that
+doesn't also use `{{selected_files}}` hands them to the loop, which asks first on the user's screen and then runs it once per
+file — that run records itself as `cancelled` ("Several files are selected -
+handed over to the loop, which asks first and then runs it once for each
+file."), which here means handed over, not that the user said no, and the
+loop's own record follows; `open loop <name>` does the same — and
 `{{selected_files}}` — every selected path, each quoted, space-joined). In a
 command line (a `capture` command, a `run` target) both arrive quoted whether
 or not you write quotes around them; any other value goes in as-is.
+
+**A `{{Name}}` no step sets is an input** of the workflow, exactly like an ask
+label: a run asks for it up front, it is a column of the inputs sheet and of a
+`run_workflow_batch` row, and `read_workflow` lists it under `inputs`. Except
+in a `keys` step, a `capture` command and a `renamefile` / `movefile` step's
+`file` (an unknown name there is almost always a typo), where it stays as
+written. To type literal braces: a set step whose value is just `{{`
+(`set|Open|{{`), then `{{Open}}x}}` types `{{x}}` (substitution is
+single-pass).
+
+**File steps.** `waitfile` waits for a NEW file to arrive and finish (no
+`.crdownload` / `.part`, nobody still writing it; files already there when the
+run started don't count) and saves its full path as `{{label}}`. `folder`
+blank = the Downloads folder; `pattern` narrows it (`*.pdf`; with a folder it
+must hold a `*` or `?`). `seconds` default 120, at most 3600. `renamefile`
+gives the file a new *name* (never a path): its type is always kept, an
+existing file is never replaced (` (2)` is added), `{{file_name}}` is its
+current name, and `{{time}}` / `{{datetime}}` are refused (a colon).
+`movefile` moves it into `folder`; a missing folder stops the run unless
+`create` is true. The value that named the file (`{{Download}}`,
+`{{selected_file}}`) follows it. A value can never steer a file elsewhere: a
+folder value with `..`, `/` or a wildcard is refused at run time. The run
+record holds fixed wording and the step as written only — never a resolved
+path. Every authoring rule is one check shared with Workflow Studio
+(`file_step_problem` = the engine's `WfFileStepProblem`, word for word).
 
 `capture` runs a cmd.exe command line hidden, from the VoiceKit folder, and
 saves its stdout (UTF-8, trailing whitespace trimmed) as `{{label}}` for later

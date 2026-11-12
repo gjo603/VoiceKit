@@ -741,7 +741,33 @@ VkBuiltinTools() {
 ; scripts someone may well need to fix in place (Split Pages is the case that
 ; prompted it). voicekit_writer._DELETE_PROTECTED_LOWER mirrors the union.
 VkEditableTools() {
-    return ["SplitPages"]
+    return ["SplitPages", "SortFiles"]
+}
+
+; The Start Menu entry ("open split pages", "open sort files") of each
+; editable tool, made ONCE per install. A fresh install already makes an
+; entry for every macro, but an upgrade does not (its first-run marker is
+; set), and a tool can't be started by voice before its entry exists. The
+; mark [Shortcuts] <name>=1 in logs\settings.ini is written after the entry
+; is made, so an entry the user deletes later stays deleted. A tool whose
+; macro isn't there is skipped (and gets its entry once it is). VoiceKit.ahk
+; calls this at every start.
+ToolShortcutsOnce(root) {
+    ini := root "\logs\settings.ini"
+    for name in VkEditableTools() {
+        file := root "\macros\" name ".ahk"
+        if !FileExist(file)
+            continue
+        done := ""
+        try done := IniRead(ini, "Shortcuts", name, "")
+        if (done = "1")
+            continue
+        try {
+            EnsureVoiceShortcut(VoiceShortcutName(name), file)
+            EnsureDir(root "\logs")
+            IniWrite("1", ini, "Shortcuts", name)
+        }
+    }
 }
 
 ; True for anything in either list (caseless).

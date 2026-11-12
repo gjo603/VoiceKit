@@ -1,4 +1,4 @@
-#Requires AutoHotkey v2.0
+﻿#Requires AutoHotkey v2.0
 ; ============================================================
 ;  WorkflowLoop.ahk — run a saved workflow's steps over and over
 ;  until the user stops it. Powers the "loop <name>" shortcuts.
@@ -56,13 +56,38 @@ global wfLoopStop := false
 ; "cancelled" or "error" — so LoopRunner.ahk can exit with a code that
 ; means something. Before this it always exited 0, and a batch that died
 ; halfway was indistinguishable from one that worked.
-RunWorkflowLoop(stepsFile, phrase, delayMs := 1500, batchFile := "") {
-    global wfLoopStop, wfRunName, wfRunQuiet
+;
+; ONE PASS PER SELECTED FILE (2026-11-10, "open loop <name>"): a workflow
+; that uses {{selected_file}} — and not {{selected_files}} — started with
+; several files selected asks once (locally, naming the first few files),
+; then runs once per file with the selection pinned to that one file, in
+; selection order, and ends by itself. Its inputs are asked PER FILE, each
+; dialog saying which file it is for and prefilled with the previous
+; file's answers: asking once would rename the second client's W-2 under
+; the first client's name, hidden behind a " (2)". One file selected keeps
+; the old behaviour exactly (the chooser, sheet rows on that one file); a
+; headless batch never enters this mode.
+;
+; handOver: a plain "open <name>" with several files selected started this
+; loop (lib\Workflow.ahk WfSelectionHandOver, LoopRunner's third argument).
+; Such a loop runs one pass per file or nothing: the selection is read again
+; here, a moment after the run saw several files, and when it no longer
+; holds several (one, none, or the workflow was changed and no longer works
+; on one file) nothing runs — the ordinary loop would repeat until stopped,
+; with no question asked, and a plain "open <name>" must never become that.
+; It is recorded as cancelled and the user is told to select the files
+; again. "Only folders are selected" keeps its own error. Ignored for a
+; headless batch.
+RunWorkflowLoop(stepsFile, phrase, delayMs := 1500, batchFile := "", handOver := false) {
+    global wfLoopStop, wfRunName, wfRunQuiet, wfSelection, wfFileModeSeam
     wfLoopStop := false
     wfRunName := WfRunNameFromFile(stepsFile)
+    seam := wfFileModeSeam
     ; A headless batch has no one to dismiss a modal: failures are recorded
     ; and tray-notified instead, so the process can actually exit and report.
-    wfRunQuiet := (batchFile != "")
+    ; The file-mode test seam is quiet for the same reason (a test has no
+    ; one to dismiss it either).
+    wfRunQuiet := (batchFile != "") || IsObject(seam)
 
     if !FileExist(stepsFile)
         return WfLoopEarlyError("Workflow file not found: " stepsFile
@@ -75,7 +100,18 @@ RunWorkflowLoop(stepsFile, phrase, delayMs := 1500, batchFile := "") {
     ; another Explorer window. The engine's per-pass check reuses it. (A
     ; loop is its own fresh process, so nothing has been snapshotted yet —
     ; unless the host pinned a selection on purpose, which is kept.)
-    if (serr := WfSelectionPrecheck(steps))
+    ; files: the snapshot when this is a one-pass-per-file loop, else "".
+    ; Decided BEFORE the precheck, which refuses several files for the
+    ; singular — the very case this mode exists for.
+    ; folders: how many selected FOLDERS file mode leaves out (a workflow
+    ; that renames or moves files must not stop at the first folder).
+    folders := 0, ferr := ""
+    files := (batchFile = "") ? WfLoopFileModeFiles(steps, &ferr, &folders) : ""
+    if (ferr != "")
+        return WfLoopEarlyError(ferr, , "Icon!")
+    if (handOver && batchFile = "" && !IsObject(files))
+        return WfLoopHandOverGone(phrase)
+    if (!IsObject(files) && (serr := WfSelectionPrecheck(steps)))
         return WfLoopEarlyError(serr, , "Icon!")
 
     ; Workflows that ask for input: batch the answers up front (the
@@ -88,7 +124,16 @@ RunWorkflowLoop(stepsFile, phrase, delayMs := 1500, batchFile := "") {
     base := RegExReplace(fname, "i)\.steps\.txt$")
     sheetPath := fdir "\" base ".inputs.csv"
     labels := WfAskLabels(steps)
-    if (batchFile != "") {
+    if IsObject(files) {
+        ; The files are the rows: no chooser. The pause is the workflow's
+        ; remembered one, as a batch uses.
+        if !WfLoopConfirmFiles(files, phrase, folders) {
+            WfRunRecordSimple(wfRunName, "cancelled", "Cancelled at the question about running it once for each selected file.")
+            return "cancelled"
+        }
+        delayMs := (IsObject(seam) && seam.HasProp("pauseMs")) ? seam.pauseMs
+            : Round(Number(WfLoopDelayLoad(base)) * 1000)
+    } else if (batchFile != "") {
         ; Headless batch: the CSV must name every input in its header, same
         ; validation as the chooser's import. No dialogs — this path is for
         ; programmatic callers (Claude via MCP); the Stop bar still shows.
@@ -101,7 +146,10 @@ RunWorkflowLoop(stepsFile, phrase, delayMs := 1500, batchFile := "") {
             return WfLoopEarlyError(err, "Can't run the batch.`n`n" err)
         rows := batchRows
         fromSheet := WfLoopIsOwnSheet(batchFile, sheetPath)
-        delayMs := Round(Number(WfLoopDelayLoad(base)) * 1000)   ; the remembered pause
+        ; The remembered pause — or the file-mode test seam's, so a self-test
+        ; never depends on logs\settings.ini (let alone writes it).
+        delayMs := (IsObject(seam) && seam.HasProp("pauseMs")) ? seam.pauseMs
+            : Round(Number(WfLoopDelayLoad(base)) * 1000)
     } else if labels.Length {
         plan := WfLoopInputPlan(labels, phrase, base, sheetPath)
         if !IsObject(plan) {
@@ -113,6 +161,14 @@ RunWorkflowLoop(stepsFile, phrase, delayMs := 1500, batchFile := "") {
             fromSheet := plan.fromSheet          ; sheet rows get results written back beside them
         }
         delayMs := plan.delayMs
+    }
+    ; A secret input (a password) the rows don't carry — no column for it,
+    ; or an empty cell — is asked for ONCE, here, before the first pass, and
+    ; kept in memory for this loop only: a looped sign-in never needs the
+    ; password in a file. A cell the user filled in by hand is used as is.
+    if (IsObject(rows) && !WfLoopFillSecrets(rows, labels, phrase)) {
+        WfRunRecordSimple(wfRunName, "cancelled", "Cancelled at the question for a password.")
+        return "cancelled"
     }
     colLabels := WfCollectLabels(steps)
     results := []                                ; {src, ins, out} per completed pass that collected
@@ -170,38 +226,65 @@ RunWorkflowLoop(stepsFile, phrase, delayMs := 1500, batchFile := "") {
     passes := 0                                  ; passes that actually completed
     cancelled := false
     loopStarted := A_Now                         ; the engine re-stamps per pass; this is the whole run
+    ; How many passes are planned: the batch's rows or the selected files
+    ; (limited); otherwise it runs until stopped.
+    limited := IsObject(rows) || IsObject(files)
+    planned := IsObject(rows) ? rows.Length : IsObject(files) ? files.Length : 0
+    prevVals := ""                               ; file mode: the previous file's answers
+    ; Every other loop shares ONE selection snapshot across its passes, and
+    ; each pass gets its own copy of it: a rename or move of
+    ; {{selected_file}} updates the pass's selection (the value follows the
+    ; file), and that must not reach the next pass — row 2 of a sheet would
+    ; rename or move the very file row 1 already did (2026-11-10). With a
+    ; copy, pass 2 finds the file gone and stops ("isn't there").
+    snapshot := (!IsObject(files) && IsObject(wfSelection)) ? wfSelection.Clone() : ""
     loop {
         if wfLoopStop
             break
-        if (IsObject(rows) && i >= rows.Length)
+        if (limited && i >= planned)
             break
         i += 1
-        barCount.Text := IsObject(rows) ? ("row " i "/" rows.Length) : ("run " i)
+        barCount.Text := IsObject(rows) ? ("row " i "/" planned)
+            : IsObject(files) ? ("file " i "/" planned) : ("run " i)
+        ; A fresh one-file array per pass: the engine's precheck reuses a
+        ; pinned selection, and a renamefile/movefile on {{selected_file}}
+        ; updates wfSelection[1] — which must never reach the shared list.
+        if IsObject(files)
+            wfSelection := [files[i]]
+        else if IsObject(snapshot)
+            wfSelection := snapshot.Clone()
         ; Ask-each-pass mode gathers HERE (not inside the engine) so the
         ; answers can be saved beside anything the pass collects.
         passVals := ""
         if (!IsObject(rows) && labels.Length) {
-            passVals := WfGatherInputs(steps)
+            if IsObject(files) {
+                SplitPath(files[i], &fileName)
+                passVals := WfGatherInputs(steps, "File " i " of " planned ": " fileName, prevVals)
+            } else
+                passVals := WfGatherInputs(steps)
             if !IsObject(passVals) {
                 cancelled := true
                 break                      ; cancelled an ask dialog — stop quietly
             }
+            prevVals := passVals
         }
         collected := Map()
         collected.CaseSense := false
         ok := RunWorkflowSteps(steps, IsObject(rows) ? rows[i] : passVals, collected)
         if ok
             passes += 1
+        ; ins never holds a secret input: the results, the journal and the
+        ; sheet only ever see the other inputs.
         if (ok && collected.Count) {
             results.Push({src: (fromSheet && rows[i].HasProp("srcRec")) ? rows[i].srcRec : 0
-                , ins: IsObject(rows) ? rows[i] : (IsObject(passVals) ? passVals : Map())
+                , ins: WfInputsWithoutSecrets(IsObject(rows) ? rows[i] : passVals)
                 , out: collected})
             WfLoopJournalAppend(journal, results[results.Length])
         }
         if !ok                             ; a step failed (its popup already showed) or Stop cut the pass short
             break
-        if (IsObject(rows) && i >= rows.Length)
-            break                          ; last row done — skip the trailing pause
+        if (limited && i >= planned)
+            break                          ; last row / file done — skip the trailing pause
         WfLoopSleep(delayMs)               ; interruptible pause; also returns at once if stop was requested
     }
     bar.Destroy()
@@ -221,7 +304,7 @@ RunWorkflowLoop(stepsFile, phrase, delayMs := 1500, batchFile := "") {
     else if (wfLoopStop && WfRunOutcome() != "failed")
         WfRunRecordUpdate(Map("outcome", "stopped"))
     WfRunRecordUpdate(Map("passes_done", passes
-        , "passes_total", IsObject(rows) ? rows.Length : passes
+        , "passes_total", limited ? planned : passes
         , "collected_rows", results.Length
         , "loop_started", loopStarted
         , "loop_started_text", FormatTime(loopStarted, "yyyy-MM-dd HH:mm:ss")))
@@ -233,9 +316,19 @@ RunWorkflowLoop(stepsFile, phrase, delayMs := 1500, batchFile := "") {
     ; saved, so a modal at the end said nothing new and had to be dismissed
     ; before the user could get on with anything. It was also the reason a
     ; headless batch could sit forever with its caller waiting on the process.
-    if (IsObject(rows) && ok && !wfLoopStop && i >= rows.Length) {
-        done := "Done — ran '" phrase "' for all " rows.Length " row" (rows.Length = 1 ? "" : "s") "."
+    if (limited && ok && !cancelled && !wfLoopStop && i >= planned) {
+        done := IsObject(files)                  ; a count only — never a file name
+            ? "Done — ran '" phrase "' for " planned " files."
+            : "Done — ran '" phrase "' for all " planned " row" (planned = 1 ? "" : "s") "."
         WfTray(done (resNote != "" ? "`n" resNote : ""), "VoiceKit", "Iconi")
+    } else if (IsObject(files) && !cancelled) {
+        ; One pass per file, cut short by a failure or a Stop: say how far
+        ; it got — counts only, never a file name — so the user knows which
+        ; files are done and which are untouched (2026-11-10).
+        far := (!ok && !wfLoopStop) ? "File " i " of " planned " didn't finish, so the loop stopped. " passes " "
+                . (passes = 1 ? "file was" : "files were") " done before it; the rest were left alone."
+            : "Stopped after " passes " of " planned " files; the rest were left alone."
+        WfTray(far (resNote != "" ? "`n" resNote : ""), "VoiceKit", "Icon!")
     } else if (resNote != "")
         WfTray(resNote, "VoiceKit", "Iconi")
     return outcome
@@ -255,6 +348,132 @@ WfLoopEarlyError(reason, popup := "", icon := "Iconx") {
     else
         MsgBox(msg, "VoiceKit loop", icon " 262144")      ; 262144 = always-on-top
     return "error"
+}
+
+; A handed-over loop that found no longer several files selected: nothing
+; runs. Recorded as cancelled with fixed words (no file name), then one
+; sentence for the user: on the tray when quiet (the file-mode test seam),
+; otherwise an always-on-top popup, as the loop's other refusals do.
+; Returns "cancelled" (LoopRunner exits 2, as for any cancel).
+WfLoopHandOverGone(phrase) {
+    global wfRunName, wfRunQuiet
+    WfRunRecordSimple(wfRunName, "cancelled", "Handed over for several selected files, but they were no "
+        . "longer selected when the loop started - nothing ran.")
+    msg := "The files were no longer selected when the loop started, so nothing ran "
+        . Chr(0x2014) " select them again in File Explorer and say `"open " phrase "`"."
+    if wfRunQuiet
+        WfTray(msg, "VoiceKit loop", "Icon!")
+    else
+        MsgBox(msg, "VoiceKit loop", "Icon! 262144")      ; 262144 = always-on-top
+    return "cancelled"
+}
+
+; The selection to run one pass per file over, or "" when this loop is not
+; that kind: the workflow uses {{selected_file}} and NOT {{selected_files}}
+; (in a pass the selection is one file, so the plural would silently shrink
+; to it), and more than one file is selected. Takes the snapshot if the
+; host hasn't pinned one. A copy, in selection order: each pass replaces
+; wfSelection with its own one-file array.
+;
+; Folders (2026-11-10): when the workflow renames or moves files, the
+; selected FOLDERS are left out — a stray Ctrl+A in a client folder with
+; subfolders would otherwise stop the loop at the first one ("That's a
+; folder"), after the confirmation promised every item. `folders` = how
+; many were left out; only folders selected sets `err` (the run can't
+; start). A workflow without such a step keeps every item: a folder may be
+; what it wants. File mode still needs MORE than one selected ITEM.
+WfLoopFileModeFiles(steps, &err := "", &folders := 0) {
+    global wfSelection
+    err := "", folders := 0
+    u := WfSelectionUsage(steps)
+    if (!u.single || u.plural)
+        return ""
+    if !IsObject(wfSelection)
+        wfSelection := ExplorerSelectedFiles()
+    if (wfSelection.Length <= 1)
+        return ""
+    if !WfLoopMovesFiles(steps)
+        return wfSelection.Clone()
+    files := []
+    for p in wfSelection
+        if DirExist(p)
+            folders += 1
+        else
+            files.Push(p)
+    if !files.Length {
+        err := "Only folders are selected — this workflow renames or moves files."
+        return ""
+    }
+    return files
+}
+
+; Before a loop that has its rows: every secret input (WfIsSecretInput) that
+; some row leaves empty — the sheet has no column for it, or the cell is
+; blank — is asked for once (a masked box, the workflow's name above it) and
+; the answer put into those rows, in memory only. Rows that have it keep
+; their own. False when the question was cancelled.
+WfLoopFillSecrets(rows, labels, phrase) {
+    for l in labels {
+        if !WfIsSecretInput(l)
+            continue
+        missing := false
+        for row in rows
+            if (row.Get(l, "") = "") {
+                missing := true
+                break
+            }
+        if !missing
+            continue
+        ans := WfAskInputDialog(l, "", "Used for every row of " phrase ". Not saved anywhere.")
+        if !IsObject(ans)
+            return false
+        for row in rows
+            if (row.Get(l, "") = "")
+                row[l] := ans.text
+    }
+    return true
+}
+
+; Does the workflow have a renamefile or movefile step?
+WfLoopMovesFiles(steps) {
+    for s in steps
+        if (s[1] = "renamefile" || s[1] = "movefile")
+            return true
+    return false
+}
+
+; "Run it once for each file?" — asked once, before anything runs, on THIS
+; machine only: it names the first five files, so it is never recorded or
+; logged. Default Yes; above 20 files default No, because a stray Ctrl+A in
+; a client folder should not start a hundred renames on one Enter. True to
+; go ahead. The test seam (wfFileModeSeam) answers instead and keeps what
+; would have been asked. folders: how many selected folders were left out
+; (WfLoopFileModeFiles) — then the question counts both and says so.
+WfLoopConfirmFiles(files, phrase, folders := 0) {
+    global wfFileModeSeam
+    n := files.Length
+    lot := n > 20
+    if folders
+        msg := (lot ? "That's a lot of files — " : "") (n + folders) " items are selected: "
+            . n (n = 1 ? " file" : " files") " and " folders (folders = 1 ? " folder" : " folders") ". "
+            . (n = 1 ? "Run `"" phrase "`" on that one file?"
+                : "Run `"" phrase "`" once for each of the " n " files, one after another?")
+            . (folders = 1 ? " (The folder is left alone.)`n" : " (The folders are left alone.)`n")
+    else
+        msg := (lot ? "That's a lot of files — " : "") n " files are selected. Run `"" phrase
+            . "`" once for each file, one after another?`n"
+    loop Min(5, n) {
+        SplitPath(files[A_Index], &nm)
+        msg .= "`n    " nm
+    }
+    if (n > 5)
+        msg .= "`n    …and " (n - 5) " more"
+    if IsObject(wfFileModeSeam) {
+        wfFileModeSeam.asked := msg
+        wfFileModeSeam.defaultNo := lot
+        return wfFileModeSeam.HasProp("confirm") && wfFileModeSeam.confirm
+    }
+    return MsgBox(msg, "VoiceKit loop", "YesNo Icon? 262144" (lot ? " Default2" : "")) = "Yes"   ; 262144 = always-on-top
 }
 
 ; ------------------------------------------------------------
@@ -434,7 +653,14 @@ WfLoopLabelUnion(labels, results, which) {
 
 ; Open a CSV in its default app (Excel if present), falling back to
 ; Notepad when .csv has no association.
+; Under a self-test, wfFileModeSeam.OpenFile (a Func(path)) stands in, so
+; "Edit my sheet" can be pressed without opening the user's own Excel.
 WfLoopOpenFile(path) {
+    global wfFileModeSeam
+    if (IsObject(wfFileModeSeam) && wfFileModeSeam.HasProp("OpenFile")) {
+        f := wfFileModeSeam.OpenFile
+        return f(path)
+    }
     try Run('"' path '"')
     catch
         try Run('notepad.exe "' path '"')
@@ -544,7 +770,9 @@ WfLoopInputPlan(labels, phrase, base, sheetPath) {
     }
     SheetEdit(*) {
         if !FileExist(sheetPath) {
-            try WfSheetWrite(sheetPath, [labels])   ; header row only: one column per input
+            ; header row only: one column per input — none for a secret one
+            ; (a password is asked when the loop starts, never kept in a file)
+            try WfSheetWrite(sheetPath, [WfLabelsWithoutSecrets(labels)])
             catch as e {
                 MsgBox("Couldn't create the sheet:`n" e.Message, "VoiceKit loop", "Iconx Owner" dh)
                 return
@@ -635,10 +863,12 @@ WfLoopIsOwnSheet(batchFile, sheetPath) {
 }
 
 ; Turn CSV text into loop rows. The header row must name every ask label
-; (case-insensitive; extra columns are ignored); each later non-empty
-; record becomes one Map(label->answer). Returns the rows array, or ""
-; with &err set to a user-facing explanation. Shared by the inputs-sheet
-; path and the import-a-CSV path so both validate identically.
+; (case-insensitive; extra columns are ignored) except a secret one (a
+; password: a missing column is asked for when the loop starts, see
+; WfLoopFillSecrets); each later non-empty record becomes one
+; Map(label->answer). Returns the rows array, or "" with &err set to a
+; user-facing explanation. Shared by the inputs-sheet path and the
+; import-a-CSV path so both validate identically.
 WfLoopCsvRows(labels, text, &err) {
     err := ""
     recs := ""
@@ -659,7 +889,7 @@ WfLoopCsvRows(labels, text, &err) {
             cols[Trim(h)] := j
     missing := ""
     for l in labels
-        if !cols.Has(l)
+        if (!cols.Has(l) && !WfIsSecretInput(l))
             missing .= (missing != "" ? ", " : "") l
     if (missing != "") {
         err := "It's missing a column for: " missing
@@ -684,8 +914,8 @@ WfLoopCsvRows(labels, text, &err) {
                                     ; be written back beside it when the batch
                                     ; came from the workflow's own sheet
         for l in labels {
-            j := cols[l]
-            row[l] := (j <= rec.Length) ? rec[j] : ""
+            j := cols.Get(l, 0)
+            row[l] := (j && j <= rec.Length) ? rec[j] : ""
         }
         rows.Push(row)
     }
@@ -697,7 +927,13 @@ WfLoopCsvRows(labels, text, &err) {
 }
 
 ; ---- the pause between runs, remembered per workflow ----
+; Self-tests point wfLoopSettingsOverride at a file in %TEMP%, so the
+; chooser never writes the install's own logs\settings.ini.
+global wfLoopSettingsOverride := ""
 WfLoopSettingsFile() {
+    global wfLoopSettingsOverride
+    if (wfLoopSettingsOverride != "")
+        return wfLoopSettingsOverride
     return RegExReplace(A_LineFile, "\\lib\\[^\\]+$") "\logs\settings.ini"
 }
 ; Stored ms -> the seconds string the dialog's box shows ("1.5", "2").
@@ -726,7 +962,7 @@ WfLoopTypeRows(labels) {
     edits := Map()
     for l in labels {
         d.AddText(A_Index = 1 ? "xm w400" : "xm y+8 w400", l ":")
-        edits[l] := d.AddEdit("xm y+2 w400")
+        edits[l] := d.AddEdit("xm y+2 w400" (WfIsSecretInput(l) ? " Password" : ""))   ; a password: masked
     }
     cnt := d.AddText("xm y+10 w400", "0 rows added")
     btnAdd := d.AddButton("xm y+8 w190 h32 Default", "＋  Add Row")

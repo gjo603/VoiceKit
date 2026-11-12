@@ -81,7 +81,17 @@ function Invoke-AhkSelfTest([string]$script) {
 
     Remove-Item -LiteralPath $result -ErrorAction SilentlyContinue
     $proc = Start-Process $ahk -ArgumentList "`"$script`"" -PassThru
-    $deadline = (Get-Date).AddSeconds(120)
+    # 120 s, unless one of the suite's first 12 lines asks for more with
+    #   ; test-timeout: 240
+    # (30 to 600 s). For a suite that drives a real window through a settle
+    # wait before every click and is slow by design, not hung.
+    $limitS = 120
+    foreach ($line in @(Get-Content -LiteralPath $script -TotalCount 12 -ErrorAction SilentlyContinue)) {
+        if ($line -match '^\s*;\s*test-timeout:\s*(\d{2,3})\b') {
+            $limitS = [Math]::Max(30, [Math]::Min(600, [int]$Matches[1]))
+        }
+    }
+    $deadline = (Get-Date).AddSeconds($limitS)
     $verdict = $null
     while ((Get-Date) -lt $deadline) {
         Start-Sleep -Milliseconds 500
@@ -112,7 +122,7 @@ function Invoke-AhkSelfTest([string]$script) {
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 
     if ($null -eq $verdict) {
-        Write-Host "FAIL  $name  (TIMED OUT - hang, crash, or a blocking dialog; partial log below)" -ForegroundColor Red
+        Write-Host "FAIL  $name  (TIMED OUT after $limitS s - hang, crash, or a blocking dialog; partial log below)" -ForegroundColor Red
         if (Test-Path -LiteralPath $result) { Get-Content -LiteralPath $result | ForEach-Object { "      $_" } | Write-Host }
         return $false
     }

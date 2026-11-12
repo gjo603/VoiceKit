@@ -9,6 +9,212 @@ starting points taken from CLAUDE.md — verify against current code before buil
 
 ## Open
 
+### 2026-11-11 — Recording made simple, names that replay, Sort Files, the Rename card
+
+What shipped: `docs\CHANGELOG.md`, 2026-11-11. Left open on purpose, or
+found and not fixed:
+
+1. **Form filling is not recorded as `fill` steps yet.** A recorded form is
+   still a click followed by a Type step per box. Turning a recorded
+   click-then-type into a label-based `fill` step (the label from the box the
+   click landed in) is the next increment of the recording work; until then
+   the user adds Fill steps by hand for a checked entry.
+2. **`{{time}}` / `{{datetime}}` in a new name are refused even when the
+   workflow sets its own value named `time`** (which would run: the
+   workflow's value wins). Refusing built-in names as ask / set / capture /
+   collect names, the way a waitfile name already is, would close it — but
+   "Date" and "Time" are natural labels for a question, so that is worse.
+   Noted in the comment above `WfFileStepProblem`; open until it is decided
+   which of the two is worse.
+3. **A plain `<name>.lnk` that points somewhere else is left alone** when a
+   new workflow of that name is created by `NewWorkflowFiles` (and the
+   Studio's Save) or Python `create_workflow`: they make the entry only when
+   it is missing, so "open \<name\>" keeps opening the older target. The
+   Rename card refuses the name before that (`ClaimNewMacroName`). Refusing
+   it in the writer pair too would close it; existing callers and tests may
+   rely on today's behaviour, so check them first.
+4. **The Python wait and position patterns (`WAIT_MS_RE`, `_XY_RE`,
+   `_DRAG_RE` in `mcp\voicekit_writer.py`) still use Python's `\s`**, which
+   matches more than AutoHotkey's (vertical tab, Unicode spaces). The
+   file-step checks were moved to the exact mirror `_WS`; these three are
+   older. A row such as `600\v-1400` in `test_wait_step_guard_matches_the_engine`
+   would show whether the verdicts differ; then use `_WS` there too.
+5. **New Automation's chooser has 19 px of headroom** at 1080 px / 150 %
+   with seven cards. An eighth card needs a scrolling or two-column layout.
+6. **Two suites each failed once without a found cause.**
+   `tests\sortfiles-selftest.ahk` stalled once in six whole-suite runs (every
+   click after file 4 did nothing; Close still worked); it now writes the
+   window's state at the first click with no effect, so the next occurrence
+   names the hang. `tests\studio-steps-selftest.ahk` once reported "the child
+   finished without an error" (no DONE line within 5 s), in a run that
+   touched none of what it covers; giving that wait more room, or a signal
+   instead of a time, would close it.
+7. **Where a typed password IS still recorded** — the recorder can't see a
+   password box there: Remote Desktop / Citrix windows, Java programs,
+   custom-drawn boxes, a password manager that types for the user, and an
+   app that moves the focus into the password box by itself in the middle of
+   a burst of typing (the burst is decided at its first character; a click,
+   Tab, Enter or 1.5 s without typing starts a new burst, which reads the
+   focus again, so only a move in the MIDDLE of typing is missed). The
+   Studio's Help and header name all five. Nothing short of reading the
+   remote or custom-drawn screen would close the first three; the last needs
+   the focus read again when it changes during a burst — open because
+   reading it on every character across processes was measured at 2.5-3.2 ms
+   and a focus-change hook would be new machinery.
+8. **The recorder's password check asks UIA with no time limit**
+   (`RecFocusRead`, at the start of a burst and after a pause inside a
+   password burst): a target app that hangs holds
+   typing up until it answers (characters are held by `Critical`, not lost).
+   UIA calls can't be bounded in-process; a watchdog thread or an
+   out-of-process probe would be needed.
+9. **An AltGr character typed outside a password box is recorded twice** (a
+   key step and the text). Older than 2026-11-11; only matters on keyboards
+   with AltGr. `RecKeyDown` could skip a Ctrl+Alt+character that `RecChar`
+   also receives.
+10. **A batch started from Claude Desktop for a workflow with a password**
+    shows the masked question on the user's screen and waits there before
+    the first row (`WfLoopFillSecrets`). That is the point — the password
+    never travels — and the reply says so (`asks_on_screen`), but an
+    unattended batch stays at `finished: false` until someone answers.
+11. **A password the user types into their own inputs sheet stays in that
+    plain-text file** and is used as it is; VoiceKit never puts one there
+    itself (a sheet it creates has no column for it). The Studio's Help says
+    the file is plain text. Not fixable without encrypting the sheet.
+12. **A value set by a `set` step may be named Password**; it is an ordinary
+    value (a typed `text` step could hold a password anyway). The promise is
+    about what is recorded and what is asked; decided, not a bug.
+13. **The loop's Stop Looping bar could step aside** when it covers a click
+    target. Today a named step behind it waits up to 10 s, then stops with
+    "another window is in front of it" in the local popup.
+14. **The fill step's own click (`WfFillAcc`, the box's full-rectangle
+    centre) and the steps that go to a recorded point with no name** (a
+    position-only click, double-click, right-click or hover, and a drag) do
+    not use the window rule of the named pointer steps (`WfSpotClear`) yet:
+    a window in front of the target takes the click. (2026-10-14 item 2 is the visible-part half of the same
+    work.)
+15. **A named step whose element is partly off the screen** fails after
+    10 s ("off the edge of the screen" in the local popup); it used to be
+    clicked at the screen's edge, often on the same element by luck. It
+    could click the element's visible part instead, like `UiaClickEl`.
+16. **A pop-up of the same program that has a title bar and no owner**
+    counts as another window in front of the target (`WfSpotReach`), so a
+    named step into it waits and stops. No recorded workflow is known to
+    need one; if one appears, the pop-up test needs a second signal.
+17. **Measure the named-step lookup on a real browser.** Each round of a long
+    wait is a UIA FindAll of up to 64 elements from the window root
+    (`WfFindElementNear`); its cost on a big Chromium page is unmeasured, and
+    two of its branches (an MSAA-only name at the spot, the 4-level ancestor
+    limit) only arise in a browser's page tree and have no test.
+18. **Small follow-ups.** Stop during the double-click Explorer lookup
+    leaves that double-click a `dblclick` step instead of an Open step
+    (nothing is lost). The loop chooser's **Edit my sheet** creating its
+    header without a password column is untested (driving it opens the
+    user's own Excel or Notepad).
+19. **A collected value named like a password is still written in plain
+    text.** A collect step whose name passes `WfIsSecretInput` (one named
+    "IP PIN", say) is hidden from Claude (`read_workflow_sheet` shows
+    `(hidden)`), but the engine writes the value into the workflow's own
+    sheet or results file like any collected value (`WfSheetApplyResults`).
+    Open until it is decided whether such a collect step should be refused
+    when it is written (the Studio, Draft With AI, `create_workflow`) or its
+    value simply not written; either closes it.
+20. **Two accepted limits of the recorder's same-box rule.** Two password
+    boxes WITHOUT an accessible name, shown one after the other at the same
+    place, are taken for one box (one question instead of two); and a box
+    rebuilt as a different element that moves more than half its height and
+    loses both the password mark and a password-like name is recorded as
+    typed text after the "show password" eye click (`RecPwSameSpot`). A
+    second signal beyond the name and the rectangle would close both; none
+    is known that a page can't also change.
+21. **A quiet test run sends real keystrokes.** `run_automation(test=True)`
+    quiets dialogs but types every keystroke a run sends into whatever has
+    the focus — a password the run holds included (its records show
+    `(hidden)`, the keys are real); only `dry_run=True` logs instead. Older
+    than 2026-11-11. A headless test mode for typing steps, or refusing
+    `test=True` for anything that types an asked value, would close it.
+22. **A download that re-uses a freed name can look older than the
+    recording.** Windows gives a file created under a name freed less than
+    about 15 s earlier the OLD file's creation time (NTFS "tunneling",
+    measured 2026-11-11; its last-write time is fresh). The recorder treats a
+    new file created over 2 s before the take began, never seen as a
+    browser's partial download, as "older than the recording"
+    (`RecFilesAccept`), so: delete a download, record again within about
+    15 s, and download a same-named file fast enough that no look sees its
+    partial file, and the take gets that note instead of a "Wait for a new
+    file" step. Conservative, not wrong. Accepting a file whose NAME was not
+    in the folder when the recording began AND whose last-write time lies
+    inside the recording would close it — open because a file a program
+    saves again must stay in doubt and a download's write time isn't fresh
+    in every browser, so the browser cases need measuring first. A replay is
+    unaffected: `WfWaitFile` never uses the creation time to decide what is
+    new (it only orders several finished files).
+23. **Which step judges the floor of a trimmed pause.** A pause after an
+    added wait for a file is trimmed against the floor of the next ACTION
+    (`RecFilesPauseFloor`). When a window coming up ended the pause and
+    typing follows, that is 700 ms, where the recorder used 1500 ms when it
+    wrote the pause — so slightly more pause can be kept, never less.
+    Judging by the step right after the pause would match the recorder
+    exactly; open until it is decided which reading is wanted.
+24. **Housekeeping.** `WfIsFullPath` and its mirror `is_full_path` are
+    reached only by their tests (the engine's comment and `mcp.md` still
+    list them as guards): remove both sides together or relabel both. The
+    constant `MSG_SEVEN` in `lib\RecReview.ahk` holds the message for a
+    limit that is now six. The Rename card and Workflow Studio word the
+    same two refusals (a tool's name, a taken "open loop" phrase)
+    differently; each wording is pinned by its own suite.
+
+### 2026-11-10 — File steps (wait for a download, rename, move)
+
+What shipped: `docs\CHANGELOG.md`, 2026-11-10. The hand-off of a plain
+"open \<name\>" with several files
+selected to the loop was built on 2026-11-11 (`WfSelectionHandOver`), and
+`WorkflowStep.seconds` now says "Whole seconds". Still open:
+
+1. **`run_workflow_batch(files=[...])`** — a batch that names the files, one
+   pass per file as `{{selected_file}}`. The engine now has a per-pass
+   selection (the loop's file mode pins `wfSelection` to one file per pass),
+   so this is mostly the MCP side: today a workflow that uses the selection
+   and renames or moves files is refused by `run_workflow_batch` and
+   `run_automation("loop …")` altogether.
+2. **Mask path fields in `read_workflow`.** `read_workflow` returns steps
+   verbatim (`NORMALIZE_EXEMPT`), so a folder written literally into a step
+   (`D:\Clients\Zebra Holdings`, picked with Browse) comes back as written
+   wherever it is, even under the profile or a `[Privacy] MaskRoots` root
+   (the docs said otherwise until the 2026-11-10 review). The README tells the user to keep the client part a value;
+   a step's path fields could be masked like any path, or the Studio could
+   offer to turn the client part into a `{{Client}}` input.
+3. **An interruptible cross-drive copy.** A move to another drive copies with
+   `CopyFileW`, which blocks the engine thread: a Stop click (or Esc in a
+   Studio test) isn't seen until the copy ends. `CopyFileExW` with a progress
+   callback that returns `PROGRESS_CANCEL` when `WfAborted()` would fix it
+   (`WfFileCopyMove`).
+4. **A voice-clickable "Stop Waiting" on the waiting note.** A plain run
+   ("open \<name\>") has no stop key, so a waitfile that will never see a file
+   can only time out (120 s by default). The note is a ToolTip with fixed
+   wording (`WfFileNote`); a small native window with a captioned button would
+   let the user say "click Stop Waiting".
+5. **The waiting note's position is fixed** (16 px from the left, 140 px
+   above the bottom of the primary screen, `WfFileNote`): not work-area
+   anchored like the loop's Stop bar, and not checked against a taskbar on
+   the left or a second monitor.
+6. **A folder newly created for a move that then fails is left behind.**
+   With *Create the folder if it's missing*, `WfMoveFile` creates the folder
+   first; if the move then fails (the file is open elsewhere, error 5, …) the
+   new, empty client folder stays. Removing it again (only when it is still
+   empty and this step made it) would undo the half-done step.
+7. **The Studio's folder picker is untested at run time.** `Browse for
+   Folder...`'s `DirSelect` was only load-checked: no test may launch the
+   Studio, and `tests\studio-steps-selftest.ahk` tests the text the picker
+   writes (`WfWhereWithFolder`, `WfKnownFolderShorten`), not the picker.
+   (`TestRun`'s Esc stop is now tested in a lifted child.) Also not seen on
+   screen: whether the rename row's long new-name label wraps or clips in its
+   one-line box.
+8. **The Insert Value drop-down can show the same caption twice** (nit). A Set step named `today's date` lists next to the built-in
+   "today's date", and a user value called `date` and the built-in item both
+   insert `{{date}}` (which then means the user's value). Voice Access clicks
+   by caption, so a duplicate is ambiguous: skip a user name equal to a
+   built-in's label or token, or caption user names as "value: <name>".
+
 ### 2026-10-14 — "Karbon File" feedback (a 1,500-line Chrome body built live over MCP)
 
 All twelve items are built on branch `feedback-karbon-file` (what shipped:
@@ -25,11 +231,16 @@ All twelve items are built on branch `feedback-karbon-file` (what shipped:
    - Does ScrollIntoView clear a pinned header?
    - Does a real mixed-scale three-monitor desk now line up?
    Try it with the Karbon body.
-2. **The engine's own click / dblclick / rclick steps and `WfFillAcc` still
-   click the full-rect centre** (`WfFindElement` -> `WfClickPoint`). The
-   UIA half could ask `UiaClickablePoint` inside
-   `UiaDpiPhysical`/`UiaDpiRestore`. This changes what a saved workflow's
-   click does, so measure it first on recorded workflows.
+2. **The engine's own clicks still aim at the full rectangle, not its
+   visible part.** Since 2026-11-11 a named click / dblclick / rclick / hover
+   acts only when the point reaches its own window and lies on a monitor
+   (`WfSpotClear`, `WfSpotOffScreen`), but it still aims at the recorded spot
+   or the full-rect centre (`WfClickPoint`), never the visible part that
+   `UiaVisibleRect` finds, and `WfFillAcc` (the fill step's own click) has
+   neither (see the 2026-11-11 items). The UIA half could ask
+   `UiaClickablePoint` inside `UiaDpiPhysical`/`UiaDpiRestore`. This changes
+   what a saved workflow's click does, so measure it first on recorded
+   workflows.
 3. **Smaller follow-ups:**
    - The lint checks only `base`; no other reserved property names were
      surveyed.
@@ -146,7 +357,9 @@ Priority order is the user's; WP numbers point into the roadmap.
    plus that pip step (see `docs\CHANGELOG.md`). Still open from it: rows
    hidden by an Excel filter are not detected, and
    `run_workflow_batch(files=[...])` (one pass per file as
-   `{{selected_file}}`) needs a per-pass selection in the engine.
+   `{{selected_file}}`) is not built — the engine's per-pass selection now
+   exists (2026-11-10, the loop's one-pass-per-file mode; see the 2026-11-10
+   items above).
 5. ~~**Fill-by-label step — MEDIUM (WP8).**~~ **BUILT 2026-09-30** —
    `fill|<window>|<label>[#N]|<value>`: find, click, focus gate, type, read
    back; `#N` for duplicate labels; fill-value `{{names}}` are workflow
@@ -160,10 +373,12 @@ Priority order is the user's; WP numbers point into the roadmap.
    voice-launch working directory, documented `/dry` convention, no generic
    flag (a generic one, which replaces the input built-ins rather than
    trusting the script, shipped 2026-10-12: `run_automation(dry_run=True)`,
-   see `docs\CHANGELOG.md`). Phase 2 (`run_workflow_batch(files=...)`) not built — the
-   selection is one snapshot per run (a whole loop shares it) and batch rows
-   only seed ask labels; meanwhile a workflow can take a path as an ask
-   label and batch over a CSV of paths.
+   see `docs\CHANGELOG.md`). Phase 2 (`run_workflow_batch(files=...)`) not built.
+   Since 2026-11-10 "open loop \<name\>" with several files selected runs
+   one pass per file (the selection pinned to that file each pass), but a
+   batch still shares one snapshot for all its rows; batch rows feed the
+   workflow's inputs (ask labels and any `{{Name}}` nothing sets) — so a
+   workflow can take a path as an input and batch over a CSV of paths.
 7. ~~**PII masking — MEDIUM (WP9).**~~ **BUILT 2026-09-30** (both phases) —
    always-on `%USERPROFILE%` / `%TEMP%` normalization, then `mcp\privacy.py`:
    `[Privacy] Mode=paths` by default (every name under the profile → a stable

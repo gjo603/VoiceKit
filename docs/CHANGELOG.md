@@ -8,6 +8,412 @@ names).
 
 ---
 
+### 2026-11-11 — Recording made simple, names that replay, Sort Files and the Rename card (unreleased)
+
+The second half of the recording redesign, for people who work by voice: Stop now ends in one review window instead of a raw step list,
+downloads made while recording become the file steps of 2026-11-10, a
+password typed while recording is never written down, recorded clicks find
+the same control again (and never click into a window in front of it), and
+two no-recording ways to file documents — Sort Files and the Rename Selected
+Files card.
+
+**Behaviour that changed — read this first:**
+
+*Recording*
+
+- **Stop opens Recording Finished.** Stop on the REC bar and Ctrl+Alt+Shift+X
+  bring the Studio back with a small window: how many steps, what was tidied
+  away (window switches you only passed through, Alt+Tab presses, typing
+  corrections, typing split by a pause, pauses at the start or end), notes,
+  the words you typed that may change each run (tick them and name them —
+  at most six), a name when the workflow has none, and **Save** / **Keep
+  Editing** / **Keep every step exactly as recorded**. Save saves at once,
+  with no second name prompt; a name you typed is offered again by the next
+  Save. Test, Save and closing the Studio still stop without the window, and
+  a take that captured nothing shows only the old hint.
+- **Save's name rules and Recording Finished's are one rule**, with the same
+  plain sentences. One order changed: a new name that matches a workflow
+  whose macro is hand-written is refused before the "replace it?" question
+  instead of after it. A new name whose "open loop \<name\>" phrase already
+  belongs to another automation is refused too (*The phrase "open loop
+  \<name\>" is already taken — pick another name.*); a re-save never is.
+- **A download made while recording becomes a "Wait for a new file" step**,
+  and renaming or moving it in File Explorer becomes Rename / Move steps
+  instead of a replay of your File Explorer clicks. When VoiceKit can't tell
+  which steps handled the file, it keeps them as recorded and says so. A
+  browser's Save As box gets a note; a Downloads folder on a network drive is
+  not watched (Recording Finished says so). The time you sat watching a
+  download is not replayed after that step: the pause recorded there keeps
+  only what came after the file was ready (counted from the last look at the
+  Downloads folder that didn't yet see it) and goes when that is too short to
+  keep, and Recording Finished says *The time you waited for it is left out —
+  that step waits as long as the download takes.* Raw-input recording, and
+  *Keep every step exactly as recorded*, do none of this.
+- **Typing into a password box is not recorded.** In a box Windows marks as
+  a password box the take gets an Ask step named *Password* (*Password 2*
+  for a second box) instead of the typing, and every run asks for it masked.
+  Pausing, Backspace / arrows / Home / End, Ctrl+A/C/V/X/Y/Z, a paste or an
+  AltGr character keep it one question. Clicking inside the same box — or
+  its "show password" eye — part-way through no longer makes a second
+  question, and a box whose password is shown is still left out when its
+  name says it is a password box. A different secret box a page shows in
+  the same place afterwards (a PIN or security code on the next page) gets
+  its own question. Not recognised (the password IS recorded):
+  Remote Desktop / Citrix windows, Java programs, custom-drawn boxes, a
+  password manager that types for you, and an app that moves the focus into
+  the password box by itself mid-typing.
+- **The five recording options moved behind an Options button**, and the
+  REC bar no longer lists the keys (Help does). **Record clicks by position
+  only** is no longer remembered: it starts unticked every time the Studio
+  opens, and a saved "on" is switched off once.
+- **Saying "record" or pressing F9 while Recording Finished (or another
+  Studio dialog) is up does nothing**, instead of starting a take that would
+  be overwritten. Stopping while an Ask or Collect dialog is opening no
+  longer leaves that dialog popping up afterwards.
+- **A click on a web page records a name from the first click**: recording
+  wakes the open browser windows when it starts (and a new one when it first
+  comes to the front). A click over something that can't be named usefully
+  (a pane, a list's label, the window's title) asks UI Automation once for
+  the element's or row's own name, else it is recorded by position.
+- **Record My Steps in New Automation starts recording straight away**
+  instead of opening Workflow Studio first.
+- **Three Add Step labels are shorter** (Wait, Fill, Module), so they fit at
+  150 % scaling. Insert Value lists a new built-in, *the Desktop folder*
+  (`{{desktop}}`).
+
+*Replaying clicks*
+
+- **A recorded click with a name and a position uses the thing with that
+  name at the recorded spot**, or the nearest one when several share the
+  name (the run log says so); it lands at the recorded point when the name is
+  found there, else at the element's centre.
+- **A named click, double-click, right-click or hover never clicks into a
+  window in front of the element**, with or without a recorded position:
+  another program, VoiceKit's own windows (the Stop Looping bar), a dialog of
+  the same program, or a second window of the same program (another File
+  Explorer, Chrome or Excel window). The program's own pop-ups (an owned
+  dialog, a menu, a drop-down) still count when the thing under the pointer
+  has the step's name. Covered, it waits up to 10 s, then stops with
+  *Couldn't find anything named "…" in that window.*; only the local popup
+  adds "It is on the screen, but another window is in front of it…".
+- **A named step never clicks a point off the edge of the screen**; it used
+  to click whatever sat at the edge. It waits, then stops; the local popup
+  says it is off the edge of the screen.
+- **A name that belongs to a whole window, panel, page, list, table or tree**
+  (a window title, or "Chrome Legacy Window" from an old recording) no longer
+  counts as found: such a step stops with the message instead of clicking
+  whatever is under the spot. Old recordings of a list's label need that
+  click re-recorded.
+- **When the name can't be found**: the same name under the spot clicks the
+  spot (logged *Used the recorded position (same name)*); anything else at
+  the spot means the step keeps looking for up to 10 s and then fails. A
+  dry run doesn't wait for a covered element — it logs "Another window is in
+  front of it. A real run would wait for it to be uncovered." and carries on.
+  With nothing in front, a named step clicks exactly as before.
+
+*Files and rename rules*
+
+- **A rename that can never work is refused when the step is written** — in
+  the Studio, Draft With AI, the Rename card and Claude Desktop's
+  `create_workflow`: an empty `{{ }}` (only spaces or invisible characters
+  between the braces) in any file-step field; a new name Windows reserves
+  ("The new name isn't a valid file name — Windows reserves that name." —
+  `CON`, `lpt1`, `NUL.txt`, `CON.{{Client}}`; `CON{{Client}}`, `console` or
+  `COM0` are fine); a new name whose own text is over 255 characters ("The
+  new name is too long — Windows allows at most 255 characters in a file
+  name."). A tab at either end of a new name is no longer refused (the
+  rename trims it).
+
+*Several files and loops*
+
+- **"open \<name\>" with several files selected now runs the workflow once
+  per file**, for a workflow that works on one selected file: it hands over
+  to the loop, which asks once and then runs it for each file — you no longer
+  say "open loop \<name\>" (which still works). The run's record says
+  *cancelled* — "Several files are selected - handed over to the loop, which
+  asks first and then runs it once for each file." — and the loop's own
+  record follows; no popup of its own. If a loop is already running, nothing
+  starts: "A loop is already running. Stop it first (the Stop Looping button,
+  or Ctrl+Alt+Shift+X), then say: open \<phrase\>". If the selection has
+  changed by the time the loop reads it, the loop starts nothing and asks you
+  to select the files again. A quiet run, a test or dry run, files passed on
+  the command line, the Studio's Test, a workflow that also uses
+  `{{selected_files}}`, and zero or one selected file behave as before.
+
+*Passwords everywhere*
+
+- **An input named with "password", "passcode", "passphrase" or the word
+  "PIN" is a secret** wherever it comes from: its box is masked, no suggested
+  answer is stored (the recorder keeps none, Add Step refuses one, a draft
+  drops one), and it is never written to a sheet, the results file, the
+  journal, the log or a run record — `(hidden)` appears instead, also in a
+  dry run's log. A loop asks for it once, before the first row ("Used for
+  every row of \<phrase\>. Not saved anywhere."); a value you put in your own
+  inputs sheet is used as it is.
+
+*Sort Files and the editable tools*
+
+- **"open sort files" works on an upgraded install**: VoiceKit makes the
+  Sort Files (and Split Pages) Start Menu entry once at its next start, tries
+  again later if it couldn't, and never remakes an entry you deleted.
+- **An edited Split Pages or Sort Files survives an upgrade**: the new
+  version is installed and yours is kept as its previous version
+  (`logs\macro-backups\<Name>.prev.ahk`); if that copy can't be saved, the
+  upgrade stops before replacing anything.
+- **Home describes the tools in a plain sentence** (Sort Files "files the
+  documents you select into folders, one click each"), not "runs its steps".
+  Sort Files can't be deleted from Home or over the MCP, but its script can
+  be opened and changed, like Split Pages.
+
+*Claude Desktop (MCP)*
+
+- **Tool names**: a new workflow, launch macro or AI action can't take the
+  name of one of VoiceKit's own tools (whether or not the tool's file is
+  there); a hotkey module you named Sort Files can be deleted; deleting a
+  workflow named like a tool removes only the workflow.
+- **The refusal for a workflow that renames or moves the File Explorer
+  selection** now ends with what to do on real files: select them in File
+  Explorer and say "open \<name\>". With inputs it no longer suggests a dry
+  run; when the workflow also waits for a new file in Downloads it suggests
+  only a dry run of the original, or a copy that watches a folder under
+  `%TEMP%`. The real-files test refusal tells a workflow with inputs to test
+  a copy that watches `%TEMP%` with its inputs turned into set steps.
+- **A plain `run_automation` (no `args`) of a workflow on one selected file,
+  with several selected**, hands over to the loop like a voice run: the
+  loop's question appears on the user's screen, the run records *cancelled*,
+  and the reply's `what_happened` says that means handed over, not "the user
+  said no". A workflow that renames or moves the selection is still refused
+  before anything starts.
+- **Passwords never go through Claude's tools.** `create_workflow` refuses
+  a suggested answer for a password input; `read_workflow` lists them as
+  `secret_inputs` and shows a stored suggestion as `(hidden)`;
+  `read_workflow_sheet` shows a filled password cell as `(hidden)` — a
+  collected value named like a password too, which stays in the sheet for
+  the user only. A batch never takes a password from Claude (a `rows` value
+  for one is refused, naming the label and row, before anything runs) or
+  from another spreadsheet (its password columns are never read and their
+  headers never quoted): the loop asks once on the user's screen before the
+  first row, and the reply says so (`asks_on_screen`). A batch from the
+  workflow's own inputs sheet uses the passwords the user typed there. A
+  workflow whose only input is a password can't be run as a batch. Quiet
+  test runs and dry runs show `(hidden)` wherever the password would appear,
+  a pasted clipboard excerpt and its length included.
+- The descriptions of `run_automation`, `run_workflow_batch`, `press_hotkey`,
+  `create_workflow`, `WorkflowStep.seconds` ("Whole seconds") and
+  `WorkflowStep.xy` say what is actually allowed.
+
+**New:**
+
+- **Recording Finished** (`lib\RecReview.ahk`, `RecReviewDialog`) and the
+  Stop flow in `macros\WorkflowStudio.ahk` (`StopRecording(review)`,
+  `RecFinishTake`, `RecStopHint`, `RecPositionNote`, `WorkflowNameProblem`,
+  `recPendingName`); take metadata (`recMeta`, `RecPush` / `RecRewrite`).
+- **`lib\RecTidy.ahk`** — `RecTidy`, pure: drops Alt+Tab presses a focus step
+  covers, folds typing corrections, joins split typing, drops pass-through
+  windows, merges pauses, trims edge pauses; one summary sentence.
+- **`lib\RecFiles.ahk`** — watches Downloads during a take
+  (`RecFilesBegin` / `RecFilesPoll` / `RecFilesFinish`, read-only, polled
+  about once a second and every ~10 s after a slow poll) and turns what
+  arrived into waitfile / renamefile / movefile steps (`RecFilesApply`);
+  the pause after an added wait is counted from when the file was ready
+  (`RecFilesTrimPauses`, `readyAfterTick`).
+- **Password boxes while recording**: `RecFocusRead` (classic class +
+  `ES_PASSWORD` first, UIA's password mark or a password-like name second,
+  under `Critical`), `RecPwBegin` / `RecPwStartKind` with the same-box rule
+  (`RecPwAfterOk`, `RecPwSameSpot`), `recPwBurst`,
+  `RecPwEditKey` / `RecPwStartKey`, `RecPasswordName`; the key observer is
+  `InputHook("V L0")` and the Studio runs `KeyHistory(0)`, so no copy of
+  typed keys is kept.
+- **Secret inputs in the engine** (`lib\Workflow.ahk`): `WfIsSecretInput`,
+  `WfHideSecrets` / `wfRunSecrets`, `WfDryRunSafe`; masked boxes in every
+  input dialog; `WfLoopFillSecrets` in the loop.
+- **The Options dialog** (`OptionsDialog`, `opt*` globals); a shorter Help
+  that lists the hotkeys and the password rule with its gaps.
+- **Names that replay**: `RecNameUsable` (recorder and Pick element),
+  `CaptureTarget` with one UIA lookup at most, browser warm-up
+  (`RecWarmAll`, `RecWarmBrowser`); on the engine side `WfFindElementNear`,
+  `WfSpotHasName`, the window rule `WfSpotClear` / `WfSpotReach` /
+  `WfSpotOffScreen`, and `AccNodesNear` / `AccIsContainer` in `lib\Acc.ahk`.
+- **The hand-over**: `WfSelectionHandOver` starts `lib\LoopRunner.ahk
+  "<Base>" "" "handover"`; `WfScriptRunning` refuses a second loop;
+  `WfLoopHandOverGone` ends a handed-over loop whose files are gone.
+- **Rename rules**: `WfEmptyToken` (Python `_empty_token`) and the reserved /
+  255-character checks in `WfFileStepProblem` / `file_step_problem`; the
+  writer's `_WS` mirrors AutoHotkey's `\s`.
+- **Sort Files** (`macros\SortFiles.ahk`, `lib\SortRules.ahk`,
+  `lib\pdf_match.py`) — files selected documents one at a time into the
+  subfolders of one folder, by voice ("click James"); optional rules in an
+  Excel sheet on the file name or the words inside a PDF, Sort All Matches,
+  rename as it files, New Folder, Skip, Undo; never replaces, never
+  deletes, never makes a missing folder again; a click right after the next
+  file (or the folder buttons) appears is ignored, and a click ignored while
+  it is still working says "Still working — try that again in a moment."
+  An editable tool (`VkEditableTools`), with `ToolShortcutsOnce` for its
+  Start Menu entry and an `; About:` line Home shows (`MacroDetail`).
+- **New Automation → Rename Selected Files** (`NewRenameFiles`,
+  `RenamePatternProblem`, `RenameExample`, `RenameDoneNote`): a one-step
+  rename workflow from a pattern with Add Date / Add Old Name / Add a
+  Question and a live example, written by `NewWorkflowFiles` — byte for
+  byte what `create_workflow` writes (`test_new_workflow_files_match_the_writer`);
+  both refuse a new workflow whose "open loop" entry is taken. Seven cards.
+- **The build and the installer**: the must-ship list adds the three
+  recorder libraries, Sort Files and its helpers and `lib\split_pdf.py`
+  (`test_build_must_list` also follows `#Include`s); `Install-VoiceKit.cmd`
+  keeps an edited editable tool (`test_installer_keeps_an_edited_tool`).
+- **Tests** (new): `studio-stop`, `studio-door`, `studio-recorder`,
+  `secret-inputs`, `recfiles`, `rectidy`, `recreview`, `engine-clickspot`
+  and `engine-clickspot2`, `engine-clickguard` and `engine-clickguard2`
+  (shared setup in `*-shared.ahk`), `engine-handover`,
+  `newautomation-cards`, `sortfiles`, `sortrules`; `engine-files`,
+  `studio-steps`, `engine-capture`, `dryrun` and `mcp\test_conformance.py`
+  follow the new rules. `tests\Run-Tests.ps1` takes a per-suite time limit
+  from a `; test-timeout: N` line among a suite's first 12 lines (30-600 s;
+  `sortfiles` uses 240).
+
+Not done (in `docs\backlog.md`, 2026-11-11): form filling recorded as
+`fill` steps, the gaps where a password is still recorded, the window rule
+for the fill step's own click, clicking the visible part of a partly
+off-screen element, a Stop Looping bar that steps aside, and the smaller
+items listed there.
+
+---
+
+### 2026-11-10 — File steps: wait for a download, rename, move (unreleased)
+
+Recording should handle the paperwork around a download — wait for the
+file, give it a proper name, file it into the client's folder — and
+"inputs are columns, runs are rows" should hold everywhere. This gives the engine and every authoring surface that
+vocabulary; the recorder does not emit these steps yet.
+
+**Behaviour that changed — read this first:**
+
+- **A `{{Name}}` that nothing sets is now an INPUT of the workflow wherever
+  it is written** — a Type step, a window or element name, a Set value, a
+  file name, a folder — not only in a fill value. A run asks for it up front
+  (one box per name, after the Ask questions), it is a column of the inputs
+  sheet and of a `run_workflow_batch` row, and `read_workflow` lists it under
+  `inputs`. Until now such a name was typed out literally, braces and all,
+  with a save-time warning. Three places keep the old behaviour (left as
+  written, warned about at save): a `keys` step, a `capture` step's command
+  line, and the file box of `renamefile` / `movefile`. **Typing literal
+  double braces** needs a small recipe now: a Set step whose value is just
+  `{{` (`set|Open|{{|`), then `{{Open}}x}}`, which types `{{x}}` and asks for
+  nothing. The old trick `set|Braces|{{x}}` now asks for `x`.
+- **A plain "open \<name\>" with several files selected** in File Explorer,
+  for a workflow that uses `{{selected_file}}` (and not `{{selected_files}}`),
+  still refuses — but now says `N files are selected, and "open <name>" works
+  on one file at a time. To run it once for each selected file, say:  open
+  loop <name>`. Files dropped on the shortcut (or passed as
+  `run_automation(args=...)`) keep the old "Select exactly one file…" text.
+  (Replaced on 2026-11-11: a plain run now hands over to the loop; this
+  refusal is only the fallback when the hand-over can't happen.)
+- **A value in a folder stands for one folder name** (2026-11-10 review).
+  `C:\Clients\{{Client}}` with a sheet cell `James\Smith` (or `N/A`) now
+  stops the step — *The value {{Client}} holds a "\", which would add a
+  folder level here.* — instead of filing into `James\Smith`. A value that is
+  the whole folder or its whole first part may still be a path. In a wait
+  step's pattern a value holding `*` or `?` is refused too.
+- **MCP refuses more runs that would touch real files** (2026-11-10 review):
+  a workflow that uses the File Explorer selection and renames or moves files
+  is refused by a plain `run_automation` without `args` (not only a test
+  run) and by `press_hotkey` on its companion; a test run (not a dry run) of
+  a workflow that renames or moves what a wait step finds in Downloads or a
+  folder outside `%TEMP%` is refused. `run_workflow_batch(source=…,
+  dry_run=True)` of such a workflow is now allowed (it launches nothing).
+- **A failure popup under an MCP test run or dry run** (`test=True`,
+  `dry_run=True`) shows only the recorded reason and the step as written: no
+  resolved detail (folders, a capture's stderr tail, a fill's typed-vs-held)
+  and no "with values filled in". The popup is written to the test log in
+  those runs, and that log travels; a normal run's popup is unchanged.
+
+**New:**
+
+- **Three step types** (all five lockstep places: engine, Studio, writer,
+  server schema, Draft With AI):
+  - `waitfile|<name>|<where>|<seconds>` — wait for a NEW, finished file and
+    keep its full path as `{{name}}`. `<where>` blank = the Downloads folder;
+    `*.pdf` = that pattern there; `C:\Scans` or `C:\Scans\*.pdf` elsewhere.
+    New = not in the folder's listing taken when the run started (or changed
+    since); finished = no partial name or partial sibling, nobody writing it,
+    size and time steady across two polls. Default 120 s, at most 3600.
+  - `renamefile|<file>|<new name>|` — the file type is always kept;
+    `{{file_name}}` there is the current name.
+  - `movefile|<file>|<to folder>|<create>` — a missing folder stops the run
+    unless the last field is `create`.
+  - Neither ever replaces a file (a clash adds " (2)"), a move between
+    drives deletes its copy again when the original can't be removed, and
+    when `<file>` is one `{{Name}}` that
+    value follows the file to its new place.
+- **"open loop \<name\>" runs once per selected file.** With several files
+  selected and a workflow that uses `{{selected_file}}` alone: one local
+  confirmation (the first five names; default No above 20 files), then one
+  pass per file, inputs asked per file (each dialog names its file and starts
+  with the previous answers), the bar counting `file i/N`. A failed pass
+  stops the rest. For a workflow that renames or moves files, selected
+  folders are left out (only folders selected = refused).
+- **A value can never redirect a file.** Folders built from values are
+  normalised (" Smith" and "Smith." mean the folder "Smith") and refused when
+  a part is empty, only dots, holds `/` or another character no folder name
+  may have, or is a reserved device name; the file to act on is checked as
+  text before the disk is asked. A sheet cell like `..` or `N/A` stops the
+  run instead of filing a document elsewhere. A blank or unset value in a
+  file step stops it too.
+- **New built-in values:** `{{downloads}}`, `{{documents}}`, `{{desktop}}`
+  (the real known folders) and `{{date:FORMAT}}` built from YYYY, YY, MMMM,
+  MMM, MM, M, DD, D (any case; any other letter leaves it as written).
+- **What travels:** a file step's reason in the run record, the log and the
+  MCP is fixed wording plus the step as written; the resolved folder or file
+  goes to the local popup only.
+- **Workflow Studio:** three Action rows (*Wait for a new file (a
+  download)*, *Rename a file*, *Move a file to a folder*); the file box
+  prefilled with the nearest wait step's name or `{{selected_file}}`; a
+  *Create the folder if it's missing* check box; *Browse for Folder...*
+  (writing `{{downloads}}` / `{{documents}}` / `{{desktop}}` for a folder in
+  one of those); an **Insert Value** drop-down and button for every step that
+  takes values, so no one has to say double braces; a save-time line *This
+  workflow asks for: … — each time it runs, or from your sheet.*; **Esc stops
+  a Studio test**. One authoring check (`WfFileStepProblem`) serves the
+  Studio, Draft With AI and — mirrored, compared character for character by
+  a conformance test — the MCP writer.
+- **Draft With AI** accepts `waitfile` and `renamefile` and refuses
+  `movefile` by name (it can't know your folders).
+- **MCP:** `create_workflow` takes the three types (`waitfile` with separate
+  `folder` and `pattern`); a literal Downloads / Documents / Desktop prefix in
+  a file step's path is stored as the built-in; `read_workflow` returns
+  `inputs`; `run_workflow_batch`, `run_automation("loop …")` and a test run
+  without `args` refuse a workflow that renames or moves the File Explorer
+  selection; a dry run logs file steps and changes nothing.
+- **Tests:** `tests\engine-files-selftest.ahk` and
+  `tests\studio-steps-selftest.ahk` (new); `engine-vars`, `engine-capture`,
+  `engine-runlog` and `mcp\test_conformance.py` follow the new rules.
+
+**Review fixes (2026-11-10, before release):** a rename keeps the file's
+real long name (a trailing dot or an 8.3 short name no longer loses the
+extension or arrives short); a waitfile ignores hidden and system files; a
+cross-drive move blocked by a same-named folder numbers " (2)" instead of
+failing; a batch over one selected file renames it once per row against a
+fresh copy of the selection, not the already-renamed file; a file loop cut
+short says how far it got; inputs whose name is only spaces are ignored; a
+Downloads/Documents/Desktop kept at a drive root is not shortened to the
+built-in. The authoring check refuses stray `{{`/`}}`, a file box that is
+not a full file path, a folder with values that starts nowhere, and a line
+break in a name — the MCP writer mirrors every rule, now with the engine's
+case folding (`StrLower` = `CharLowerBuffW`) and UTF-16 lengths, and checks
+a path before shortening it. The server refuses a field a file step doesn't
+take, by name. Workflow Studio: Insert Value with no box clicked goes to the
+end of the last box; every input of the workflow is listed, plus *a new
+value I'll type each time...* which asks for the name; a second Test press
+during a test is refused; a re-save's status line is one line; a name only
+in a rename/move's file box gets its own save warning. Draft With AI's
+movefile refusal reads "Add → Move a file to a folder".
+
+Not done (in `docs\backlog.md`): a plain run handing off to the loop by
+itself, `run_workflow_batch(files=[...])`, masking literal folders in
+`read_workflow`, an interruptible cross-drive copy, and a voice-clickable
+"Stop Waiting".
+
+---
+
 ### 2026-11-10 — Easier install, and a first run that doesn't dead-end
 
 A simplicity / user-experience pass with the install path as the first

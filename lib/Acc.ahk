@@ -151,6 +151,82 @@ AccNodeOnce(hwnd, name, deadline, requireValue, &foundEmpty) {
     return ""
 }
 
+; Every visible element named `name` in the window, for a click that knows
+; WHERE it was recorded (screen point px, py). The same walk as AccNodeOnce
+; (OBJID_CLIENT, depth under 14, 6000 nodes, the deadline) in the same
+; order. A container never counts as a match (AccIsContainer: a window,
+; client, dialog, pane or document — named after a window's or a page's
+; title — or a list, table or tree): "found" there would let a click land on
+; whatever control or row sits at the point inside it. A match whose rectangle contains the point ends the walk
+; at once and is the LAST entry. Otherwise up to maxItems matches that have
+; a location are kept, and a walk cut by a limit returns what it found so
+; far — a cut walk never turns matches into nothing.
+; Returns an array of {acc, child, loc}, empty when nothing of that name
+; (with a location) was met.
+AccNodesNear(hwnd, name, deadline, px, py, maxItems := 16) {
+    AccPin()
+    out := []
+    if DllCall("oleacc\AccessibleObjectFromWindow", "ptr", hwnd, "uint", 0xFFFFFFFC   ; OBJID_CLIENT
+        , "ptr", AccIID(), "ptr*", &p := 0) != 0 || !p
+        return out
+    name := Trim(name)
+    stack := [{acc: ComObjFromPtr(p), child: 0, depth: 0}]
+    visited := 0
+    while stack.Length {
+        if (A_TickCount > deadline || ++visited > 6000)
+            return out
+        node := stack.Pop()
+        if (AccName(node.acc, node.child) = name && !AccIsContainer(node.acc, node.child)) {
+            loc := AccLocation(node.acc, node.child)
+            if IsObject(loc) {
+                if (px >= loc.x && px < loc.x + loc.w && py >= loc.y && py < loc.y + loc.h) {
+                    out.Push({acc: node.acc, child: node.child, loc: loc})
+                    return out
+                }
+                if (out.Length < maxItems)
+                    out.Push({acc: node.acc, child: node.child, loc: loc})
+            }
+        }
+        if (node.child = 0 && node.depth < 14) {
+            for kid in AccChildren(node.acc)
+                stack.Push({acc: kid.acc, child: kid.child, depth: node.depth + 1})
+        }
+    }
+    return out
+}
+
+; Is this node a container rather than a thing to click: a whole window,
+; client area, dialog, pane or document (MSAA roles 0x09 / 0x0A / 0x12 /
+; 0x10 / 0x0F — named after a window's or a page's title), or a list, table
+; or tree that holds rows (0x21 / 0x18 / 0x23 — named after its label)? A
+; simple element (child != 0) never is one. The recorder never records such
+; a name (RecNameUsable in macros\WorkflowStudio.ahk refuses the same roles).
+; Returns true for those roles, false otherwise.
+AccIsContainer(acc, child := 0) {
+    if (child != 0)
+        return false
+    r := AccRole(acc)
+    return r = 0x09 || r = 0x0A || r = 0x12 || r = 0x10 || r = 0x0F
+        || r = 0x21 || r = 0x18 || r = 0x23
+}
+
+; The node one level up: a simple element ({acc, child != 0}) belongs to the
+; object that holds it; an object's parent is its accParent.
+; Returns {acc, child: 0}, or "" at the top of the tree or when the parent
+; can't be read.
+AccParent(node) {
+    if !IsObject(node)
+        return ""
+    if (node.child != 0)
+        return {acc: node.acc, child: 0}
+    try {
+        p := node.acc.accParent
+        if IsObject(p)
+            return {acc: p, child: 0}
+    }
+    return ""
+}
+
 ; Find a visible element by name (retrying like AccFindByName) and read its
 ; accessible VALUE. Prefers a match that HAS a value (see AccNodeOnce);
 ; if only empty-valued matches exist by the deadline, that's a legitimate

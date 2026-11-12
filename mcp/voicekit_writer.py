@@ -95,10 +95,12 @@ STEP_TYPES = ("run", "focus", "waitwin", "wait", "text", "keys",
               # reuse by writing {{name}}. The value may itself contain
               # {{...}}, so values compose. Every ask label and collect label
               # is a name too; {{clipboard}} / {{date}} / {{time}} /
-              # {{datetime}} / {{selected_file}} / {{selected_files}} (the
+              # {{datetime}} / {{date:FORMAT}} / {{downloads}} / {{documents}} /
+              # {{desktop}} / {{selected_file}} / {{selected_files}} (the
               # File Explorer selection when the run starts) are built-in
-              # fallbacks. An unknown name is left literal, so pre-existing
-              # workflows are unaffected.
+              # fallbacks (_is_builtin_value_name). A name nothing sets is an
+              # INPUT of the workflow (_input_labels) — asked up front, a sheet
+              # or batch column — except in the fields _INPUT_EXCEPT lists.
               "set",
               # capture|<name>|<command line>|<timeout seconds> — runs a cmd.exe
               # command line hidden (cwd = the VoiceKit root, UTF-8 output) and
@@ -136,6 +138,25 @@ STEP_TYPES = ("run", "focus", "waitwin", "wait", "text", "keys",
               # happened. Shares its condition vocabulary with `if`; seconds
               # default to 10 and ride in paramC beside the condType.
               "waitfor",
+              # The file steps (2026-11-10). Every authoring rule is ONE check,
+              # file_step_problem (lib\Workflow.ahk WfFileStepProblem, compared
+              # message for message by test_file_step_problem_matches_the_engine).
+              # waitfile|<name>|<where>|<seconds> — wait for a NEW, finished
+              # file and keep its full path as {{name}} (run-local, like set;
+              # never substituted). <where>: blank = any new file in Downloads;
+              # no backslash = a pattern there (*.pdf); else a folder, or a
+              # folder + a last segment holding * or ? (C:\Scans\*.pdf). Seconds
+              # blank = 120, at most 3600 (never substituted).
+              "waitfile",
+              # renamefile|<file>|<new name>| — a NAME, never a path; the file's
+              # extension is always kept, nothing is ever replaced (" (2)"), and
+              # {{file_name}} there is the current name. The value that named
+              # the file follows it to the new path.
+              "renamefile",
+              # movefile|<file>|<folder>|<create> — the file keeps its name;
+              # paramC "create" makes a missing folder, blank stops the run there
+              # (a mistyped client name must not start a new folder tree).
+              "movefile",
               # Optional branching (engine executes these; recorder never emits them).
               # if|<window>|<element>|<condType> where condType is one of
               # winexists / winnotexists / elementexists / elementnotexists /
@@ -3144,6 +3165,16 @@ def steps_to_text(phrase: str, steps: list) -> str:
 # ---------------------------------------------------------------------------
 # Create
 # ---------------------------------------------------------------------------
+def _refuse_tool_name(base: str) -> None:
+    """A new launch macro, AI action or workflow may not take the name of one
+    of VoiceKit's own tools (macros\\<Tool>.ahk) — whether or not the tool's
+    file is there right now: the next upgrade copies the tool over it. The
+    sentence New Automation's cards use."""
+    if base.lower() in _DELETE_PROTECTED_LOWER:
+        raise VoiceKitError(f"'{space_out(base)}' is the name of one of VoiceKit's own tools. "
+                            f"Pick another name.")
+
+
 def _require_free_lnk(disp: str) -> Path:
     """Refuse a voice phrase whose Start Menu entry already exists — creating it
     would silently hijack another automation's phrase (NewAutomation checks the
@@ -3181,6 +3212,7 @@ def create_launch_macro(name: str, ahk_body: str | None = None,
             raise VoiceKitError("'opens' can't contain line breaks — it names one thing to open. "
                                 "For multi-line code use 'ahk_body'.")
     phrase, base = _require_name(name)
+    _refuse_tool_name(base)
     macro = _macro_file(base)
     if macro.exists():
         raise VoiceKitError(f"A macro named '{base}' already exists. Pick another name.")
@@ -3206,6 +3238,7 @@ def create_ai_action(name: str, prompt: str) -> dict:
     calls the network."""
     _no_tokens(prompt, "The prompt")
     phrase, base = _require_name(name)
+    _refuse_tool_name(base)
     prompt = prompt.strip()
     if not prompt:
         raise VoiceKitError("The AI action needs a prompt — what should the AI do "
@@ -4377,32 +4410,565 @@ def create_snippet(abbrev: str, expansion: str) -> dict:
             "note": rl["reload_note"] + _also_parked_note(rel)}
 
 
-# The step fields that take a path to ACT on (index into type|a|b|c): a run
-# target, a focus launch command, a capture command line. Privacy tokens and
-# %USERPROFILE% / %TEMP% expand there; a token anywhere else in a step is
-# refused (it would be typed or matched literally, and read_workflow returns
-# steps verbatim).
-_STEP_PATH_FIELD = {"run": 1, "focus": 2, "capture": 2}
+# ---------------------------------------------------------------------------
+# File steps (2026-11-10) — ports of lib\Workflow.ahk's authoring helpers.
+#
+# Each mirrors its AHK twin exactly, quirks included (the conformance suite
+# runs both on one corpus): AHK's Trim() strips spaces and tabs only, its `=`
+# folds A-Z only, and its PCRE \d is ASCII (re.A) while its \s is exactly
+# [\t\n\f\r ] — no vertical tab, which Python's \s takes even under re.A,
+# so _WS spells it out — hence _ahk_caseless below too. They read TEXT
+# only: never the disk, never a value.
+# ---------------------------------------------------------------------------
+_WS = r"[\t\n\f\r ]"     # AutoHotkey's PCRE \s (no vertical tab)
+_VAR_RE = re.compile(r"\{\{" + _WS + r"*([^{}]+?)" + _WS + r"*\}\}", re.A)   # a {{Name}} token, as the engine reads one
+_BAD_NAME_CHARS = '\\/:*?"<>|'
+_RESERVED_NAME_RE = re.compile(r"(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])", re.I | re.A)
+_DOTS_RE = re.compile(r"\.+\Z")       # used with .match: only dots, to the very end (the engine's ^\.+\z)
+_DATE_TOKENS = ("YYYY", "YY", "MMMM", "MMM", "MM", "M", "DD", "D")
+WAITFILE_SECS_ERR = ("The time limit must be a number of seconds above 0 and at most 3600 "
+                     "(blank = 120).")
+# \Z, not $: "5\n" is junk — the engine uses \z for the same reason (its PCRE
+# $ let a final LF through to Number(), which threw).
+WAITFILE_SECS_RE = re.compile(r"^(\d+(\.\d+)?|\.\d+)\Z", re.A)
 
 
-def _expand_step_paths(s):
-    """A step with its path fields passed through expand_user_paths; privacy
-    tokens refused in every other field; everything else untouched."""
+def _ahk_trim(s: str) -> str:
+    return s.strip(" \t")
+
+
+def bad_name_char(s: str) -> str:
+    """WfBadNameChar: the first character no file or folder name may hold —
+    one of \\ / : * ? " < > | as itself, "control" for one below U+0020 —
+    or ""."""
+    for ch in s:
+        if ord(ch) < 32:
+            return "control"
+        if ch in _BAD_NAME_CHARS:
+            return ch
+    return ""
+
+
+def file_name_problem(name: str) -> str:
+    """WfFileNameProblem: "" or the tail of "The new name isn't a valid file
+    name — <tail>.", checked exactly as given (no trimming)."""
+    if name == "":
+        return "it is empty"
+    c = bad_name_char(name)
+    if c:
+        return "it contains a control character" if c == "control" else f'it contains "{c}"'
+    if name[-1] in ". ":
+        return "it ends with a dot or a space"
+    dot = name.find(".")
+    stem = (name[:dot] if dot >= 0 else name).rstrip(" ")
+    if _RESERVED_NAME_RE.fullmatch(stem):
+        return "Windows reserves that name"
+    return ""
+
+
+def path_root_len(path: str) -> int:
+    """WfPathRootLen: 3 for X:\\, the length of \\\\server\\share (server not
+    ? or .), else 0 — judged by the text alone."""
+    if re.match(r"[A-Za-z]:\\", path):
+        return 3
+    m = re.match(r"\\\\([^\\/]+)\\([^\\/]+)(?=\\|$)", path)
+    if m and m.group(1) not in ("?", "."):
+        return len(m.group(0))
+    return 0
+
+
+def is_full_path(path: str) -> bool:
+    """WfIsFullPath: a root, no / * ? anywhere, and no empty or dot-only
+    segment after it (a bare root may end in \\). Callers clean_path first."""
+    n = path_root_len(path)
+    if not n or "/" in path or re.search(r"[*?]", path):
+        return False
+    rest = path[n:]
+    if n > 3:                                   # \\server\share: the rest starts at its "\"
+        if rest in ("", "\\"):
+            return True
+        rest = rest[1:]
+    if rest == "":
+        return True
+    return not any(seg == "" or _DOTS_RE.match(seg) for seg in rest.split("\\"))
+
+
+def clean_path(p: str) -> str:
+    """WfCleanPath: trimmed, one surrounding pair of double quotes removed,
+    trimmed again."""
+    p = _ahk_trim(p)
+    if len(p) >= 2 and p[0] == '"' and p[-1] == '"':
+        p = _ahk_trim(p[1:-1])
+    return p
+
+
+def folder_no_slash(f: str) -> str:
+    """WfFolderNoSlash: one trailing backslash removed, except from X:\\."""
+    if f.endswith("\\") and not re.match(r"^[A-Za-z]:\\$", f):
+        return f[:-1]
+    return f
+
+
+def folder_problem(folder: str) -> tuple[str, str]:
+    """WfFolderProblem -> (tail, norm): tail "" when the folder is usable,
+    norm then the folder normalised (each segment trimmed of spaces, trailing
+    dots stripped, trimmed again — File Explorer's rule, so " Smith" and
+    "Smith." are the folder Smith). Otherwise the tail of "The folder to ...
+    isn't a valid folder — <tail>." and norm ""."""
+    p = folder_no_slash(folder)
+    n = path_root_len(p)
+    if not n:
+        return "it isn't a full path", ""
+    if "/" in p:
+        return 'it contains "/"', ""
+    root, rest = p[:n], p[n:]
+    if n > 3:
+        if rest in ("", "\\"):
+            return "", root
+        rest, root = rest[1:], root + "\\"
+    if rest == "":
+        return "", root
+    out = []
+    for seg in rest.split("\\"):
+        t = seg.strip(" ")
+        if t == "":
+            return "one of its folder names is empty", ""
+        if _DOTS_RE.match(t):
+            return "one of its folder names is only dots", ""
+        # Normalised until it stops changing, as the engine does: one pass
+        # turned ".. ." into "..", so C:\Clients\.. . meant C:\. A name
+        # that ends up empty or only dots is refused like "..".
+        while True:
+            nt = t.rstrip(".").strip(" ")
+            if nt == t:
+                break
+            t = nt
+        if t == "" or _DOTS_RE.match(t):
+            return "one of its folder names is only dots", ""
+        c = bad_name_char(t)
+        if c:
+            return ("one of its folder names contains a control character" if c == "control"
+                    else f'one of its folder names contains "{c}"'), ""
+        if file_name_problem(t) == "Windows reserves that name":
+            return "Windows reserves one of its folder names", ""
+        out.append(t)
+    return "", root + "\\".join(out)
+
+
+def source_path_problem(src: str) -> str:
+    """WfSourcePathProblem: "" / "not full" / "not valid" for the FILE a
+    rename or move acts on. Nothing is trimmed."""
+    n = path_root_len(src)
+    if not n:
+        return "not full"
+    rest = src[n:]
+    if n > 3:
+        rest = rest[1:]
+    if rest == "":
+        return "not valid"
+    for seg in rest.split("\\"):
+        if seg == "" or _DOTS_RE.match(seg) or bad_name_char(seg):
+            return "not valid"
+    return ""
+
+
+def waitfile_secs(raw: str) -> tuple[float, str]:
+    """WfWaitfileSecs -> (seconds, err): blank = 120; digits with an optional
+    fraction, above 0 and at most 3600; junk = 120 with err set."""
+    v = _ahk_trim(raw or "")
+    if v == "":
+        return 120, ""
+    if WAITFILE_SECS_RE.match(v):
+        x = float(v)
+        if 0 < x <= 3600:
+            return x, ""
+    return 120, WAITFILE_SECS_ERR
+
+
+def date_format_ok(fmt: str) -> bool:
+    """Whether lib\\Workflow.ahk WfDateFormat knows a {{date:FORMAT}} format:
+    each maximal run of ONE ASCII letter (any case) must be exactly YYYY, YY,
+    MMMM, MMM, MM, M, DD or D; every other character is a separator. Blank =
+    {{date}}. (Only the verdict is mirrored — the writer never renders a date.)"""
+    fmt = _ahk_trim(fmt)
+    i, n = 0, len(fmt)
+    while i < n:
+        ch = fmt[i]
+        if not ("A" <= ch <= "Z" or "a" <= ch <= "z"):
+            i += 1
+            continue
+        j = i + 1
+        while j < n and _ahk_caseless(fmt[j]) == _ahk_caseless(ch):
+            j += 1
+        if fmt[i:j].upper() not in _DATE_TOKENS:
+            return False
+        i = j
+    return True
+
+
+def where_parts(where: str) -> dict:
+    """WfWhereParts -> {folder, pattern, downloads}: a waitfile <where> split
+    by its text alone (see the engine's comment for the rules)."""
+    w = clean_path(where)
+    if "\\" not in w:
+        return {"folder": "", "pattern": w, "downloads": True}
+    pos = w.rfind("\\")
+    last = w[pos + 1:]
+    if re.search(r"[*?]", last):
+        folder, pattern = w[:pos + 1], last
+    else:
+        folder, pattern = w, ""
+    return {"folder": folder_no_slash(folder), "pattern": pattern, "downloads": False}
+
+
+def _file_step_dates(text: str, in_name: bool) -> str:
+    """WfFileStepDates: the message for the first {{date:...}} whose format is
+    unknown — or, in a new name, holds a character no file name may have."""
+    for m in _VAR_RE.finditer(text):
+        if _ahk_caseless(_ahk_strlower(_utf16_slice(m.group(1), 0, 5))) != "date:":
+            continue
+        fmt = m.group(1)[5:]
+        if not date_format_ok(fmt):
+            return (f'"{m.group(0)}" isn\'t a date format VoiceKit knows — build it from YYYY, YY, '
+                    f"MMMM, MMM, MM, M, DD and D, like {{{{date:MM-DD-YYYY}}}}.")
+        ch = bad_name_char(fmt) if in_name else ""
+        if ch:
+            what = "a control character" if ch == "control" else f'"{ch}"'
+            return (f'"{m.group(0)}" would put {what} in the file name, which Windows doesn\'t '
+                    f"allow — use - or . between the parts, like {{{{date:MM-DD-YYYY}}}}.")
+    return ""
+
+
+def _stray_braces(text: str) -> bool:
+    """WfStrayBraces: a "{{" or "}}" that isn't part of a complete {{token}}."""
+    rest = _VAR_RE.sub("", text)
+    return "{{" in rest or "}}" in rest
+
+
+def _empty_token(text: str) -> bool:
+    """WfEmptyToken: a {{token}} whose name is empty once spaces and
+    characters below U+0020 are taken out ("{{ }}", a tab, a line break) —
+    no value can be named that, so it never resolves."""
+    return any(re.sub(r"[\x00-\x20]", "", m.group(1)) == "" for m in _VAR_RE.finditer(text))
+
+
+def _folder_text_problem(f: str) -> str:
+    """WfFolderTextProblem: a folder written with {{values}} in it, judged by
+    its text alone ("" / "not full" / a folder_problem tail). `f` = the
+    folder cleaned (clean_path), one trailing backslash off."""
+    ph = _VAR_RE.sub("\x01", f)
+    if ph[:1] == "\x01":
+        p = ph.find("\\")
+        rest = ph[p + 1:] if p >= 0 else ""
+    else:
+        n = path_root_len(ph)
+        if not n:
+            return "not full"
+        rest = ph[n:]
+        if n > 3:
+            rest = rest[1:]                       # \\server\share\<rest>
+    if "/" in ph:
+        return 'it contains "/"'
+    if rest == "":
+        return ""
+    for seg in rest.split("\\"):
+        if seg == "":
+            return "one of its folder names is empty"
+        lit = seg.replace("\x01", "")
+        if lit == seg:
+            tail, _norm = folder_problem("C:\\" + seg)
+            if tail:
+                return tail
+        else:
+            ch = bad_name_char(lit)
+            if ch:
+                return ("one of its folder names contains a control character" if ch == "control"
+                        else f'one of its folder names contains "{ch}"')
+    return ""
+
+
+def file_step_problem(t: str, a: str, b: str, c: str = "") -> str:
+    """THE authoring check of a file step — lib\\Workflow.ahk WfFileStepProblem,
+    message for message (Workflow Studio's OK button and Draft With AI call
+    the engine's; create_workflow calls this). t, a, b, c AS WRITTEN; returns
+    "" or one sentence without the "Step N:" prefix. Other types return "".
+    The rules and their order are the numbered list above WfFileStepProblem:
+    for every field holding values, an empty {{ }} (nothing but spaces and
+    control characters between the braces) is refused just before the
+    stray-braces check; a new name is then refused when Windows reserves it
+    (judged with each value standing in as "_", which can't complete a
+    reserved word the way a letter could, plus ".pdf") and when its text
+    outside the values, trimmed, is over 255 characters (counted in UTF-16
+    units, like StrLen) — longer than any file name can be. A {{selected_file}} or
+    {{downloads}} in a new name is allowed: a workflow's own value of that
+    name wins at run time, and this check sees one step only."""
+    a, b, c = a or "", b or "", c or ""
+    t = _ahk_caseless(t or "")                  # the engine compares types with `=`
+    if t == "waitfile":
+        nm = _ahk_trim(a)
+        if nm == "":
+            return ("Give the new file a short name — later steps use it as {{name}}, "
+                    "like {{Download}}.")
+        if "{" in nm or "}" in nm:
+            return ("Just the name here — no braces. Write  Download , then use  {{Download}}  "
+                    "in later steps.")
+        if "|" in nm:
+            return 'The name can\'t contain "|".'
+        if re.search(r"[\x00-\x1f]", nm):
+            return "The name can't contain a line break or a tab."
+        if _is_builtin_value_name(nm) or _ahk_strlower(nm) == "file_name":
+            return f'"{nm}" is one of VoiceKit\'s own values — pick another name, like Download.'
+        why = _file_step_dates(b, False)
+        if why:
+            return why
+        if _empty_token(b):
+            return ("The folder or pattern to watch has an empty {{ }} — put a name between "
+                    "the braces, or take them out.")
+        if _stray_braces(b):
+            return ("The folder or pattern to watch has a {{ or }} that isn't part of a "
+                    "{{value}} — check the braces.")
+        if "\\" in b:
+            folder = where_parts(b)["folder"]
+            if "{{" in b:
+                tail = _folder_text_problem(folder)
+            elif not path_root_len(folder):
+                tail = "not full"
+            else:
+                tail = folder_problem(folder)[0]
+            if tail == "not full":
+                return "The folder to watch must be a full path, like C:\\Scans."
+            if tail:
+                return f"The folder to watch isn't a valid folder — {tail}."
+        else:
+            lit = _VAR_RE.sub("", b)
+            if re.search(r"[/:]", lit):
+                return "The folder to watch must be a full path, like C:\\Scans."
+            m = re.search(r'[\x00-\x1f"<>|]', lit)
+            if m:
+                what = "a control character" if ord(m.group(0)) < 32 else f'"{m.group(0)}"'
+                return f"No file name can contain {what}, so nothing would ever match it."
+        return waitfile_secs(c)[1]
+    if t not in ("renamefile", "movefile"):
+        return ""
+    verb = "rename" if t == "renamefile" else "move"
+    if _ahk_trim(a) == "":
+        return f"Choose the file to {verb} — for example {{{{Download}}}} or {{{{selected_file}}}}."
+    if re.search(r"\{\{" + _WS + r"*selected_files" + _WS + r"*\}\}", a, re.I | re.A):
+        return (f"The file to {verb} can't be {{{{selected_files}}}} — use {{{{selected_file}}}}: "
+                f"this step works on one file at a time.")
+    if _empty_token(a):
+        return (f"The file to {verb} has an empty {{{{ }}}} — put a name between the braces, "
+                f"or take them out.")
+    if _stray_braces(a):
+        return (f"The file to {verb} has a {{{{ or }}}} that isn't part of a {{{{value}}}} "
+                f"— check the braces.")
+    if "{{" not in a:
+        why = source_path_problem(clean_path(a))
+        if why == "not full":
+            return f"The file to {verb} must be a full path, or a value like {{{{Download}}}}."
+        if why == "not valid":
+            return f"The file to {verb} isn't a valid file path."
+    if t == "renamefile":
+        if _ahk_trim(b) == "":
+            return "Type the new name — for example {{date}} {{Client}} W-2."
+        if re.search(r"\{\{" + _WS + r"*(date)?time" + _WS + r"*\}\}", b, re.I | re.A):
+            return ("The new name can't use {{time}} or {{datetime}} — they contain a colon, "
+                    "which a file name can't have. Use {{date}} instead.")
+        why = _file_step_dates(b, True)
+        if why:
+            return why
+        ch = bad_name_char(_VAR_RE.sub("", _ahk_trim(b)))     # the rename trims end tabs
+        if ch:
+            return ("The new name isn't a valid file name — "
+                    + ("it contains a control character." if ch == "control"
+                       else f'it contains "{ch}".'))
+        if _empty_token(b):
+            return ("The new name has an empty {{ }} — put a name between the braces, or take "
+                    "them out.")
+        if _stray_braces(b):
+            return "The new name has a {{ or }} that isn't part of a {{value}} — check the braces."
+        # Windows judges a reserved name by the part before the first dot, and
+        # the rename only adds the extension after the typed name: each value
+        # stands in as "_" (a letter could complete one — "AU{{x}}" is not
+        # AUX), so "CON.{{Client}}" is refused and "CON{{Client}}" (the value
+        # joins that part) is not.
+        why = file_name_problem(_ahk_trim(_VAR_RE.sub("_", b)) + ".pdf")
+        if why:
+            return f"The new name isn't a valid file name — {why}."
+        if _utf16_len(_ahk_trim(_VAR_RE.sub("", b))) > 255:     # StrLen counts UTF-16 units
+            return ("The new name is too long — Windows allows at most 255 characters in a "
+                    "file name.")
+        if _ahk_trim(c) != "":
+            return "A renamefile step has nothing in its last field — leave it blank."
+        return ""
+    if _ahk_trim(b) == "":
+        return "Give the folder to move it to — for example C:\\Clients\\{{Client}}."
+    why = _file_step_dates(b, False)
+    if why:
+        return why
+    if _empty_token(b):
+        return ("The folder to move it to has an empty {{ }} — put a name between the braces, "
+                "or take them out.")
+    if _stray_braces(b):
+        return ("The folder to move it to has a {{ or }} that isn't part of a {{value}} "
+                "— check the braces.")
+    f = clean_path(b)
+    if "{{" in b:
+        tail = _folder_text_problem(folder_no_slash(f))
+    elif not path_root_len(folder_no_slash(f)):
+        tail = "not full"
+    else:
+        tail = folder_problem(f)[0]
+    if tail == "not full":
+        return "The folder to move it to must be a full path, like C:\\Clients\\Smith."
+    if tail:
+        return f"The folder to move it to isn't a valid folder — {tail}."
+    if not (_ahk_trim(c) == "" or _ahk_caseless(c) == "create"):
+        return f'The last field is "create" (make the folder when it\'s missing) or blank — not "{c}".'
+    return ""
+
+
+# The user's known folders, for known_folder_shorten (lib\Workflow.ahk
+# WfDownloadsDir / WfDocumentsDir / WfDesktopDir). Test hook: a dict
+# {"downloads": path, "documents": path, "desktop": path} replaces the lookup
+# (a test never reads or writes the real Downloads folder).
+KNOWN_FOLDERS_OVERRIDE: dict | None = None
+_KNOWN_FOLDER_IDS = (("downloads", "{374DE290-123F-4565-9164-39C4925E467B}", "Downloads"),
+                     ("documents", "{FDD39AD0-238F-46AF-ADB4-6C85480369C7}", "Documents"),
+                     ("desktop", "{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}", "Desktop"))
+
+
+@functools.lru_cache(maxsize=None)
+def _known_folder(guid: str) -> str:
+    """SHGetKnownFolderPath by FOLDERID string, "" when Windows won't say. A
+    NAME only — nothing is listed. No trailing backslash (folder_no_slash)."""
+    try:
+        import ctypes
+        import uuid
+        from ctypes import wintypes
+        g = (ctypes.c_byte * 16).from_buffer_copy(uuid.UUID(guid).bytes_le)
+        p = ctypes.c_wchar_p()
+        fn = ctypes.windll.shell32.SHGetKnownFolderPath
+        fn.argtypes = [ctypes.c_void_p, wintypes.DWORD, wintypes.HANDLE,
+                       ctypes.POINTER(ctypes.c_wchar_p)]
+        fn.restype = ctypes.c_long
+        hr = fn(ctypes.byref(g), 0, None, ctypes.byref(p))
+        out = p.value if hr == 0 and p.value else ""
+        if p:
+            ctypes.windll.ole32.CoTaskMemFree(p)
+        return folder_no_slash(out)
+    except (OSError, AttributeError, ValueError):
+        return ""
+
+
+def known_folders() -> list[tuple[str, str]]:
+    """[(built-in name, folder)] in the engine's tie order: downloads,
+    documents, desktop. Each falls back to %USERPROFILE%\\<Name>."""
+    if KNOWN_FOLDERS_OVERRIDE is not None:
+        return [(k, folder_no_slash(KNOWN_FOLDERS_OVERRIDE.get(k, "")))
+                for k, _g, _n in _KNOWN_FOLDER_IDS]
+    prof = os.environ.get("USERPROFILE", "")
+    return [(k, _known_folder(g) or (f"{prof}\\{n}" if prof else ""))
+            for k, g, n in _KNOWN_FOLDER_IDS]
+
+
+def known_folder_shorten(path: str) -> str:
+    """lib\\Workflow.ahk WfKnownFolderShorten: a LITERAL path inside the
+    user's Downloads / Documents / Desktop written with {{downloads}} /
+    {{documents}} / {{desktop}} — portable between PCs, and the Windows user
+    name stays out of the step. Longest whole-segment, caseless match wins
+    (ties: downloads, documents, desktop); anything else is unchanged."""
+    if not isinstance(path, str):
+        return path
+    best, best_len = "", 0
+    plen = _utf16_len(path)                     # StrLen / SubStr count UTF-16 units
+    for name, folder in known_folders():
+        f = folder.rstrip("\\")
+        n = _utf16_len(f)
+        if n == 0 or n <= best_len or plen < n:
+            continue
+        # A known folder that is a drive or share ROOT is skipped: its
+        # built-in is "D:\", so "{{downloads}}\Clients" would mean
+        # "D:\\Clients", which no step can use.
+        if path_root_len(f + "\\") >= len(f):
+            continue
+        if _ahk_strlower(_utf16_slice(path, 0, n)) == _ahk_strlower(f) and \
+                (plen == n or _utf16_slice(path, n, n + 1) == "\\"):
+            best, best_len = "{{" + name + "}}", n
+    return best + _utf16_slice(path, best_len) if best_len else path
+
+
+# The step fields that take a path to ACT on (indices into type|a|b|c): a run
+# target, a focus launch command, a capture command line, and the file steps'
+# files and folders (waitfile's <where>, renamefile/movefile's file, movefile's
+# folder). Privacy tokens and %USERPROFILE% / %TEMP% expand there; a token
+# anywhere else in a step is refused (it would be typed or matched literally,
+# and read_workflow returns steps verbatim) — renamefile's NEW NAME included:
+# it is a name, never a path.
+_STEP_PATH_FIELD = {"run": (1,), "focus": (2,), "capture": (2,),
+                    "waitfile": (2,), "renamefile": (1,), "movefile": (1, 2)}
+# Path fields that are files or folders the ENGINE resolves (not a command
+# line): a literal Downloads / Documents / Desktop prefix there is stored as
+# the built-in (known_folder_shorten), as the Studio's Browse button does. A
+# run target or a capture command is left alone — {{documents}} is not
+# auto-quoted in a command line, so rewriting one could split a path at a space.
+_SHORTEN_PATH_TYPES = ("waitfile", "renamefile", "movefile")
+
+
+def _expand_step_paths(s, shorten: bool = True):
+    """A step with its path fields passed through expand_user_paths (and, in
+    a file step, known_folder_shorten unless shorten=False); privacy tokens
+    refused in every other field; everything else untouched."""
     if not s:
         return s
     out = list(s)
-    i = _STEP_PATH_FIELD.get(out[0])
+    idx = _STEP_PATH_FIELD.get(out[0], ())
     for j in range(1, len(out)):
-        if j != i:
+        if j not in idx:
             _no_tokens(out[j], f"A '{out[0]}' step")
-    if i is not None and len(out) > i and isinstance(out[i], str):
-        out[i] = expand_user_paths(out[i])
+    for i in idx:
+        if len(out) > i and isinstance(out[i], str):
+            out[i] = expand_user_paths(out[i])
+            if shorten and out[0] in _SHORTEN_PATH_TYPES:
+                out[i] = known_folder_shorten(out[i])
     return tuple(out) if isinstance(s, tuple) else out
 
 
 def _ahk_caseless(s: str) -> str:
-    """AutoHotkey's `=` folds A-Z only (StringCaseSense Off)."""
+    """AutoHotkey's `=`, InStr and a caseless Map fold A-Z only
+    (StringCaseSense Off): "É" and "é" stay different there."""
     return re.sub(r"[A-Z]", lambda m: m.group(0).lower(), s)
+
+
+def _ahk_strlower(s: str) -> str:
+    """AutoHotkey's StrLower: Windows' own lower-casing, CharLowerBuffW —
+    measured identical to StrLower for every character of the BMP
+    (2026-11-10). Python's str.lower differs on 205 of them: it turns "İ"
+    into two characters and the Kelvin sign into "k", lowers Cherokee and
+    title-case digraphs, which Windows leaves alone. Falls back to A-Z only
+    where Windows can't be asked."""
+    if not s:
+        return s
+    try:
+        import ctypes
+        buf = ctypes.create_unicode_buffer(s)
+        n = len(buf) - 1                    # UTF-16 units, as Windows counts them
+        ctypes.windll.user32.CharLowerBuffW(buf, n)
+        return ctypes.wstring_at(buf, n)    # every unit, an embedded NUL included
+    except (OSError, AttributeError, ValueError):
+        return _ahk_caseless(s)
+
+
+def _utf16_len(s: str) -> int:
+    """StrLen: AutoHotkey counts UTF-16 units (a character outside the BMP
+    is two)."""
+    return len(s.encode("utf-16-le", "surrogatepass")) // 2
+
+
+def _utf16_slice(s: str, start: int, end: int | None = None) -> str:
+    """SubStr by UTF-16 units (0-based start, end exclusive)."""
+    b = s.encode("utf-16-le", "surrogatepass")
+    return b[2 * start:(None if end is None else 2 * end)].decode("utf-16-le", "surrogatepass")
 
 
 def module_step_target(name: str) -> dict:
@@ -4467,6 +5033,10 @@ def create_workflow(name: str, steps: list) -> dict:
     # Path-taking fields accept what a response showed (%USERPROFILE%\...,
     # %TEMP%\...): the engine's Run() expands no variables, so store the real
     # path — exactly what passing the real path would have stored.
+    # The file steps' authoring check reads the paths as GIVEN (expanded, not
+    # yet shortened to {{documents}}\...): a literal folder under Documents
+    # gets the full folder check, like one anywhere else.
+    as_given = [_expand_step_paths(s, shorten=False) for s in steps]
     steps = [_expand_step_paths(s) for s in steps]
     depth = 0
     for i, s in enumerate(steps):
@@ -4508,6 +5078,14 @@ def create_workflow(name: str, steps: list) -> dict:
         # into the engine's "Input" fallback; require one at create time.
         if s[0] == "ask" and not (len(s) >= 2 and str(s[1]).strip()):
             raise VoiceKitError(f"Step {i + 1}: an 'ask' step needs a label (what to ask the user for).")
+        # A password (is_secret_input) is never saved, so it has no suggested
+        # answer — the Studio's Add Step refuses one too. Steps read back from
+        # read_workflow carry "(hidden)" there and land here as well.
+        if t == "ask" and len(s) >= 3 and str(s[2] if s[2] is not None else "") != "" \
+                and is_secret_input(a):
+            raise VoiceKitError(f"Step {i + 1}: '{a}' is a password, which is asked on the user's "
+                                f"screen each run and never saved, so it can't have a suggested "
+                                f"answer. Leave the suggestion empty.")
         # collect|label|element| — same rule: a blank label would collapse
         # every collected value into the engine's "Collected" fallback column.
         if s[0] == "collect" and not (len(s) >= 2 and str(s[1]).strip()):
@@ -4582,6 +5160,19 @@ def create_workflow(name: str, steps: list) -> dict:
                 raise VoiceKitError(f"Step {i + 1}: a 'fill' value can't contain a line break "
                                     f"(it would press Enter and could submit the form) — use a "
                                     f"'text' step for multi-line text.")
+        # waitfile / renamefile / movefile — ONE check, the engine's own
+        # (file_step_problem = WfFileStepProblem, word for word), run on the
+        # fields AS WRITTEN (not the stripped a/b/c above: the engine trims
+        # where it trims, and a " create" flag is refused there too). Path
+        # fields expanded but NOT yet shortened to {{downloads}} /
+        # {{documents}} / {{desktop}} (as_given): a shortened folder holds a
+        # {{token}}, and a literal one deserves the full check.
+        if t in ("waitfile", "renamefile", "movefile"):
+            raw = [("" if x is None else str(x))
+                   for x in (list(as_given[i][1:4]) + ["", "", ""])[:3]]
+            why = file_step_problem(t, *raw)
+            if why:
+                raise VoiceKitError(f"Step {i + 1}: {why}")
         # if|window|element|condType — reject a blank window or bad condType at
         # create time (the engine would otherwise mis-branch or stop mid-run).
         if s[0] == "if":
@@ -4632,6 +5223,7 @@ def create_workflow(name: str, steps: list) -> dict:
     if kind == "tool":
         raise VoiceKitError(f"'{space_out(base)}' is one of VoiceKit's own tools, so it "
                             f"can't be a workflow name. Pick another name.")
+    _refuse_tool_name(base)
     if kind and kind != "workflow_stub":
         raise VoiceKitError(f"A hand-written macro named '{base}' already exists. "
                             f"Pick another name.")
@@ -4640,6 +5232,15 @@ def create_workflow(name: str, steps: list) -> dict:
     # (a lib file mid-edit, say) puts the OLD workflow back byte for byte —
     # this used to delete the very workflow it was replacing.
     replacing = steps_file.exists()
+    # A brand-new workflow must not take an 'open loop <name>' entry that
+    # already answers for something else (its own, from an earlier save,
+    # comes with its steps file or its stub). NewAutomation.ahk
+    # NewWorkflowFiles refuses the same.
+    if not replacing and not macro.exists():
+        _ensure_voice_dir()
+        if (VOICE_MACROS / f"loop {space_out(base)}.lnk").exists():
+            raise VoiceKitError(f'The voice phrase "open loop {space_out(base)}" is already taken '
+                                f"by another Start Menu entry. Pick another name.")
     # Checked as a copy and moved into place, steps file and stub alike
     # (_swap_validated_all): a run started during a replace's load check reads
     # the old workflow whole, never a new steps file behind an unchecked stub.
@@ -4682,8 +5283,9 @@ _BUILTINS = {"NewAutomation", "WorkflowStudio", "RecordMySteps", "VoiceKitHelp",
 _BUILTINS_LOWER = {b.lower() for b in _BUILTINS}
 # Shipped tools that are delete-protected but stay EDITABLE through
 # update_macro / edit_macro (a hand-written tool someone may well want to fix
-# in place — Split Pages is the case that prompted this).
-_DELETE_PROTECTED_LOWER = _BUILTINS_LOWER | {"splitpages"}
+# in place — Split Pages is the case that prompted this; Sort Files is the
+# second). lib\_Common.ahk VkEditableTools is the AHK list.
+_DELETE_PROTECTED_LOWER = _BUILTINS_LOWER | {"splitpages", "sortfiles"}
 
 
 def _body_status_file(base: str) -> Path:
@@ -5844,7 +6446,27 @@ def read_workflow(name: str) -> dict:
                       "a": wf_decode(parts[1]),
                       "b": wf_decode(parts[2]),
                       "c": wf_decode(parts[3])})
-    return {"base": base, "name": space_out(base), "steps": steps}
+    # A password's suggested answer is never shown: the engine never stores
+    # one any more (the recorder, Add Step and create_workflow refuse it),
+    # but a steps file written by hand or by an older version may hold one.
+    # The engine asks an "ASK" or "Ask" line too (WfAskLabels compares the
+    # type with `!=`, which folds A-Z), so the type is compared the same way.
+    hid = 0
+    for s in steps:
+        if _ahk_caseless(s["type"]) == "ask" and s["b"] != "" and is_secret_input(_ahk_trim(s["a"])):
+            s["b"] = SECRET_SHOWN
+            hid += 1
+    # inputs: what a run asks for up front and a batch row must answer — the
+    # ask labels, then every {{Name}} no step sets (lib\Workflow.ahk
+    # WfAskLabels; test_input_labels_match_the_engine pins the two together).
+    inputs = _input_labels(steps)
+    out = {"base": base, "name": space_out(base), "steps": steps, "inputs": inputs,
+           "secret_inputs": [l for l in inputs if is_secret_input(l)]}
+    if hid:
+        out["note"] = ("A password's suggested answer is never shown, so it reads (hidden). "
+                       "Leave it empty if you send these steps back: a password is asked on the "
+                       "user's screen each run and never saved.")
+    return out
 
 
 def get_bridge_map() -> dict:
@@ -5916,15 +6538,181 @@ def _workflow_file_args(args: list[str]) -> list[str]:
     return out
 
 
-# Fields where the engine resolves {{Name}} (lib\Workflow.ahk WfStepSubstText):
-# "a" = paramA, "b" = paramB (read_workflow's keys). A `module` step has none:
-# which program a run starts is fixed when the workflow is written.
+# Fields where the engine resolves {{Name}} (lib\Workflow.ahk WfSubstFieldIdx,
+# which WfSubstStep / WfStepSubstText follow), in field order: "a" = paramA,
+# "b" = paramB, "c" = paramC (read_workflow's keys). A `module` step has none:
+# which program a run starts is fixed when the workflow is written; neither
+# does a name (set/capture/waitfile paramA) or any seconds / create flag.
+# test_subst_fields_match_the_engine compares every type with the engine.
 _SUBST_FIELDS = {**{t: ("a",) for t in ("text", "keys", "run", "waitwin", "move", "close", "drag")},
                  **{t: ("a", "b") for t in ("focus", "click", "dblclick", "rclick", "hover",
-                                             "if", "waitfor")},
-                 **{t: ("b",) for t in ("collect", "set", "capture")},
+                                             "if", "waitfor", "renamefile", "movefile")},
+                 **{t: ("b",) for t in ("collect", "set", "capture", "waitfile")},
                  "fill": ("a", "b", "c")}     # fill's value is the one substituted paramC
-_VAR_RE = re.compile(r"\{\{\s*([^{}]+?)\s*\}\}")
+# The substituted fields where a {{Name}} nothing defines is NOT an input
+# (lib\Workflow.ahk WfInputExcepted): a keys step (its own syntax is braces),
+# a capture's command line (code — {{.State}} templates are not questions),
+# and a renamefile/movefile's FILE (an unknown name there is a typo of a
+# waitfile name; asking "Downlaod:" for a path would hide it).
+_INPUT_EXCEPT = {"keys": ("a", "b", "c"), "capture": ("b",), "renamefile": ("a",),
+                 "movefile": ("a",)}
+# The step types whose paramA DEFINES a name (lib\Workflow.ahk WfVarNames).
+# The one list: every "is this name set by the workflow?" question uses it.
+_DEFINING_TYPES = ("ask", "collect", "set", "capture", "waitfile")
+# lib\Workflow.ahk WfBuiltinNames — plus every name starting "date:"
+# (_is_builtin_value_name). {{file_name}} is not one: it exists only inside a
+# renamefile's new name (_step_provides).
+_BUILTIN_VALUE_NAMES = frozenset({"clipboard", "date", "time", "datetime", "selected_file",
+                                  "selected_files", "downloads", "documents", "desktop"})
+# The step types that change a file on disk (rename it, move it).
+_FILE_CHANGE_TYPES = ("renamefile", "movefile")
+
+
+def _is_builtin_value_name(name: str) -> bool:
+    """lib\\Workflow.ahk WfIsBuiltinName: a built-in value's name (any case),
+    or any name starting "date:" — checked as a name, never read. As the
+    engine does it: StrLower, then `=` (A-Z only) for the prefix and `==`
+    for the names."""
+    n = _ahk_strlower(str(name))
+    return _ahk_caseless(_utf16_slice(n, 0, 5)) == "date:" or n in _BUILTIN_VALUE_NAMES
+
+
+def _input_fields(t: str) -> tuple:
+    """The fields of a step type where an unknown {{Name}} is an input:
+    _SUBST_FIELDS minus _INPUT_EXCEPT."""
+    ex = _INPUT_EXCEPT.get(t, ())
+    return tuple(f for f in _SUBST_FIELDS.get(t, ()) if f not in ex)
+
+
+def _step_provides(t: str, field: str, name: str) -> bool:
+    """lib\\Workflow.ahk WfStepProvides: {{file_name}} in a renamefile's new
+    name is the file's current name — the step provides it."""
+    return t == "renamefile" and field == "b" and _ahk_strlower(_ahk_trim(name)) == "file_name"
+
+
+def _defined_names(steps: list[dict]) -> list[str]:
+    """Every name the workflow defines, in step order, each once (caseless) —
+    lib\\Workflow.ahk WfVarNames, with its blank-label fallbacks. Steps are
+    read_workflow dicts."""
+    out, seen = [], set()
+    for s in steps:
+        if s["type"] not in _DEFINING_TYPES:
+            continue
+        nm = _ahk_trim(s.get("a", "")) or {"ask": "Input", "collect": "Collected"}.get(s["type"], "")
+        if nm and _ahk_caseless(nm) not in seen:
+            seen.add(_ahk_caseless(nm))
+            out.append(nm)
+    return out
+
+
+def _selection_usage(steps: list[dict]) -> tuple[bool, bool]:
+    """(single, plural): whether the workflow uses {{selected_file}} /
+    {{selected_files}} without defining that name itself — lib\\Workflow.ahk
+    WfSelectionUsage (every substituted field counts)."""
+    defined = {_ahk_caseless(n) for n in _defined_names(steps)}
+    single = plural = False
+    for s in steps:
+        for f in _SUBST_FIELDS.get(s["type"], ()):
+            for m in _VAR_RE.finditer(s.get(f, "")):
+                # The engine: nm := StrLower(name), then a caseless Map and
+                # `=` (both fold A-Z only).
+                nm = _ahk_caseless(_ahk_strlower(m.group(1)))
+                if nm in defined:
+                    continue
+                single = single or nm == "selected_file"
+                plural = plural or nm == "selected_files"
+    return single, plural
+
+
+def _changes_selected_files(steps: list[dict]) -> bool:
+    """True when a workflow takes the File Explorer selection AND renames or
+    moves files: started from here without a fixture (a plain run, a batch,
+    a loop, its companion hotkey) it would act on whatever the user happens
+    to have selected — the file it renames may be the selected one or one
+    found from it, so both count."""
+    return any(_selection_usage(steps)) and any(s["type"] in _FILE_CHANGE_TYPES for s in steps)
+
+
+def _selection_change_refusal(base: str, what: str, steps: list[dict] | None = None) -> str:
+    """The fixed refusal for _changes_selected_files: never a batch or loop
+    over MCP — a fixture in args (test=True or dry_run=True), or the user's
+    own voice. A workflow with inputs can't be test-run or dry-run (a dialog
+    would ask for them), so then the fixture route goes through a copy whose
+    inputs are set steps, and no dry run is offered. Every call a refusal
+    advises is one run_automation allows (a conformance test makes each)."""
+    disp = space_out(base)
+    # A test run really waits for a new file: one watching Downloads (or a
+    # folder outside %TEMP%) is refused under test=True, so then the copy
+    # must watch %TEMP% too, and the original gets only a dry run.
+    real = steps is not None and _test_moves_real_files(steps)
+    watch = ", and whose Wait for a new file step watches a folder under %TEMP%" if real else ""
+    if steps is not None and _input_labels(steps):
+        fixture = (f"Try it on a fixture instead: it has inputs, which a test run can't answer, "
+                   f"so make a copy whose inputs are set steps{watch}, create a sample file under "
+                   f"%TEMP% and call run_automation('<copy>', args=['<that file>'], test=True) "
+                   f"— args stand in for the selection.")
+    elif real:
+        fixture = (f"Preview it instead: run_automation('{disp}', dry_run=True) logs its steps "
+                   f"without waiting for, renaming or moving anything. A test run would really "
+                   f"wait for a new file in Downloads (or a folder outside %TEMP%), so to test it "
+                   f"make a copy whose Wait for a new file step watches a folder under %TEMP%, "
+                   f"create a sample file under %TEMP% and call run_automation('<copy>', "
+                   f"args=['<that file>'], test=True) — args stand in for the selection.")
+    else:
+        fixture = (f"Try it on a fixture instead: create a sample file under %TEMP% and call "
+                   f"run_automation('{disp}', args=['<that file>'], test=True) — args stand in "
+                   f"for the selection; dry_run=True logs its steps without renaming or moving "
+                   f"anything.")
+    # One file at a time ({{selected_file}} and not {{selected_files}}):
+    # with several selected, "open <name>" asks once and then runs once per
+    # file. A workflow that takes them all at once just gets them all.
+    one_by_one = steps is not None and _selection_usage(steps) == (True, False)
+    return (f"'{disp}' uses the file selected in File Explorer and renames or moves files, so "
+            f"{what} would act on whatever the user happens to have selected right now. "
+            f"{fixture} To run it on real files, the user selects them in File Explorer and "
+            f"says 'open {disp}'"
+            + (" (with several files selected it asks once, then does them one by one)"
+               if one_by_one else "") + ".")
+
+
+def _test_moves_real_files(steps: list[dict]) -> bool:
+    """True when a TEST run (not a dry run) of these steps could rename or
+    move a file that isn't a fixture: the workflow renames or moves files
+    and one of its Wait for a new file steps watches Downloads (no folder
+    given), a folder written with a {{value}}, or a literal folder outside
+    %TEMP%. A test run really waits and really renames — so a file the user
+    downloads meanwhile would be the one renamed. Judged by the TEXT only."""
+    if not any(s["type"] in _FILE_CHANGE_TYPES for s in steps):
+        return False
+    tmp = os.path.normcase(privacy.temp_dir().rstrip("\\")) + "\\"
+    for s in steps:
+        if s["type"] != "waitfile":
+            continue
+        w = where_parts(s.get("b", ""))
+        folder = w["folder"]
+        if w["downloads"] or "{{" in folder or not path_root_len(folder):
+            return True
+        if not os.path.normcase(folder + "\\").startswith(tmp):
+            return True
+    return False
+
+
+def _real_files_test_refusal(base: str, steps: list[dict] | None = None) -> str:
+    """The refusal for _test_moves_real_files. A dry run is offered only to
+    a workflow without inputs: one with inputs is refused a dry run as well
+    (a dialog would ask for them), so then the copy is the only way.
+    run_automation refuses a workflow with inputs earlier (_refuse_untestable),
+    so its branch is a guard for any other caller."""
+    disp = space_out(base)
+    lead = (f"'{disp}' waits for a new file in Downloads (or in a folder outside %TEMP%) and "
+            f"renames or moves it, and a test run really does its file steps — a file that "
+            f"arrived there meanwhile would be renamed or moved. ")
+    if steps is not None and _input_labels(steps):
+        return lead + ("Test a copy instead: its Wait for a new file step watching a folder under "
+                       "%TEMP%, and its inputs made set steps (a test run can't answer an input).")
+    return lead + (f"Preview it with run_automation('{disp}', dry_run=True) (file steps are logged, "
+                   f"nothing is waited for, renamed or moved), or test a copy whose Wait for a "
+                   f"new file step watches a folder under %TEMP%.")
 
 
 def _workflow_uses_selected_file(base: str) -> bool:
@@ -5933,18 +6721,7 @@ def _workflow_uses_selected_file(base: str) -> bool:
     run refuses to start unless exactly one file is selected — with a modal
     popup on the user's desktop — so run_automation checks the args count
     first and refuses instead."""
-    steps = read_workflow(base)["steps"]
-    defined = set()
-    for s in steps:
-        if s["type"] in ("ask", "collect", "set", "capture"):
-            defined.add(s["a"].strip().lower())
-    for s in steps:
-        for f in _SUBST_FIELDS.get(s["type"], ()):
-            for m in _VAR_RE.finditer(s[f]):
-                nm = m.group(1).lower()
-                if nm == "selected_file" and nm not in defined:
-                    return True
-    return False
+    return _selection_usage(read_workflow(base)["steps"])[0]
 
 
 def run_automation(name: str, wait_seconds: int = 0, args: list | None = None,
@@ -5988,10 +6765,21 @@ def run_automation(name: str, wait_seconds: int = 0, args: list | None = None,
     (`killed`), unlike a normal run. NOT covered — it is quiet, not
     sandboxed: custom Gui windows still appear, anything the macro Run()s in
     another process is untouched, and real side effects (file writes,
-    keystrokes, clicks, emails) really happen. Refused for Workflow Studio,
-    VoiceKit's own tools, 'loop <name>', a workflow that asks for input, and
-    a macro with a dialog-mode #Warn line. The pattern: a fixture under
-    %TEMP% passed in args, test=True, and VkResult for what to check.
+    keystrokes, clicks, emails) really happen — a workflow's waitfile really
+    waits (bounded by the cap) and its renamefile / movefile really rename
+    and move. Refused for Workflow Studio, VoiceKit's own tools, 'loop
+    <name>', a workflow with inputs (ask steps, or a {{Name}} no step sets),
+    a workflow that renames or moves files after waiting for a new file in
+    Downloads or any folder outside %TEMP% (use dry_run=True), and a macro
+    with a dialog-mode #Warn line. The pattern: a fixture under %TEMP%
+    passed in args, test=True, and VkResult for what to check.
+
+    A workflow that uses the File Explorer selection and renames or moves
+    files is refused without args (test or not — from here it would act on
+    whatever the user has selected; dry_run=True is fine when it has no
+    inputs), and so are
+    'loop <name>', run_workflow_batch (except a source dry_run, which
+    launches nothing) and press_hotkey on its companion hotkey.
 
     dry_run=True (implies test=True) — the same quiet run under
     lib\\DryRunShim.ahk: keystrokes, clicks, mouse moves and control writes
@@ -6002,7 +6790,9 @@ def run_automation(name: str, wait_seconds: int = 0, args: list | None = None,
     have pasted). For a workflow their typed text is withheld like its
     popups (lengths only). NOT covered: what the script Run()s, its file
     and clipboard writes, window commands, and COM / DllCall it makes
-    itself — VkDryRun() is true in the script so it can skip those.
+    itself — VkDryRun() is true in the script so it can skip those. A
+    workflow's own file steps ARE covered (logged with their step number,
+    nothing waited for, renamed or moved); its capture commands still run.
 
     test / dry_run also take the name of an ISOLATED hotkey module: its body
     (hotkeys\\bodies\\<Base>.body.ahk) runs directly under the shim in its
@@ -6044,8 +6834,22 @@ def run_automation(name: str, wait_seconds: int = 0, args: list | None = None,
                     f"This workflow uses {{{{selected_file}}}} — exactly one file — but "
                     f"{len(argv)} arguments were given. Pass one file, or use "
                     f"{{{{selected_files}}}} in the workflow to take several.")
+        wf_steps = read_workflow(base)["steps"] if is_workflow else []
         if test:
             _refuse_untestable(macro, base, is_workflow)
+            # A TEST run (not a dry run) really waits, renames and moves: a
+            # Wait for a new file step on Downloads would pick up a real file.
+            if is_workflow and not dry_run and _test_moves_real_files(wf_steps):
+                raise VoiceKitError(_real_files_test_refusal(base, wf_steps))
+        # A run of a workflow that uses the selection and renames or moves
+        # files, with no fixture in args, would act on the user's real
+        # selection — test run or not: started from here, nobody chose what
+        # is selected for it (2026-11-10: only test runs were refused). A dry
+        # run logs file steps instead of doing them.
+        if is_workflow and not dry_run and not argv and _changes_selected_files(wf_steps):
+            raise VoiceKitError(_selection_change_refusal(
+                base, "a test run without args" if test else "a run started from here without "
+                "args", wf_steps))
         since = datetime.now().strftime("%Y%m%d%H%M%S")
         # cwd = the macro's folder: what its Start Menu shortcut sets, so a
         # script using relative paths behaves the same here as by voice.
@@ -6070,6 +6874,10 @@ def run_automation(name: str, wait_seconds: int = 0, args: list | None = None,
                 # a run that was killed).
                 r["ok"] = False
                 r["note"] = test_note
+            # The run record's note replaces the dry-run note: keep the line
+            # that says what a dry run did NOT do to this workflow's files.
+            if dry_run and _DRY_WORKFLOW_NOTE not in r.get("note", ""):
+                r["note"] = (r.get("note", "") + " " + _DRY_WORKFLOW_NOTE).strip()
         return r
     # An isolated hotkey module, by name: its body under the test shims.
     mod_base = _run_module_target(name, base)
@@ -6080,6 +6888,11 @@ def run_automation(name: str, wait_seconds: int = 0, args: list | None = None,
     if phrase.lower().startswith("loop ") and phrase[5:].strip():
         wf_base = to_base(phrase[5:])
         if _steps_file(wf_base).exists():
+            # First, so neither refusal below steers it to run_workflow_batch.
+            wf_steps = read_workflow(wf_base)["steps"]
+            if _changes_selected_files(wf_steps):
+                raise VoiceKitError(_selection_change_refusal(wf_base, "a loop started from here",
+                                                              wf_steps))
             if test:
                 raise VoiceKitError(
                     "A loop can't be test-run: it repeats until someone stops it (and shows a "
@@ -6338,13 +7151,29 @@ def _refuse_untestable(macro: Path, base: str, is_workflow: bool) -> None:
             f"nothing for test mode to quiet (its windows are Gui windows, which test mode "
             f"doesn't hide). Run it without test=True if the user wants it open.")
     if is_workflow:
-        labels = _input_labels(read_workflow(base)["steps"])
+        steps = read_workflow(base)["steps"]
+        labels = _input_labels(steps)
         if labels:
+            # Every input, not just ask steps: since 2026-11-10 a {{Name}} no
+            # step sets is asked up front in the same dialog window.
+            asked = (f"This workflow has inputs ({', '.join(labels[:5])}"
+                     f"{', ...' if len(labels) > 5 else ''}) — ask steps or {{{{Name}}}}s no "
+                     f"step sets — and a run asks for them in a dialog window, which test mode "
+                     f"can't answer: it would sit on the desktop until killed. ")
+            if _changes_selected_files(steps):
+                # Never steered to a batch: it would act on the live selection.
+                # A copy still waiting in Downloads would be refused a test run.
+                watch = (", its Wait for a new file step watching a folder under %TEMP%,"
+                         if _test_moves_real_files(steps) else "")
+                raise VoiceKitError(
+                    asked + f"A batch isn't the way either: it uses the file selected in File "
+                    f"Explorer and renames or moves files, so a batch would act on whatever the "
+                    f"user has selected. The user can run it by voice ('open {space_out(base)}'), or test "
+                    f"a copy whose inputs are set steps{watch} with run_automation('<copy>', "
+                    f"args=['<a sample file under %TEMP%>'], test=True).")
             raise VoiceKitError(
-                f"This workflow asks for input ({', '.join(labels[:5])}) in a dialog window, "
-                f"which test mode can't answer — it would sit on the desktop until killed. Feed "
-                f"the inputs as a row instead: run_workflow_batch('{space_out(base)}', "
-                f"rows=[{{...}}]) — a batch runs quietly and reports per row.")
+                asked + f"Feed the inputs as a row instead: run_workflow_batch("
+                f"'{space_out(base)}', rows=[{{...}}]) — a batch runs quietly and reports per row.")
         return
     try:
         source = macro.read_text(encoding="utf-8-sig", errors="replace")
@@ -6368,6 +7197,12 @@ _WITHHELD_TEXT = ("(withheld — the workflow engine's popup text can carry fill
 _DRY_NOT_COVERED = ("Not covered (these really happen, if the script does them): what it "
                     "Run()s, file and clipboard writes, window commands (WinActivate, "
                     "WinClose...), PostMessage/SendMessage, and its own COM/DllCall.")
+# ...and for a workflow, what its own steps do under a dry run (2026-11-10):
+# the engine logs a file step (one `actions` entry: fn + step number) and
+# does nothing — but a capture step's command line really runs.
+_DRY_WORKFLOW_NOTE = ("In a workflow, waitfile / renamefile / movefile steps are logged (fn + "
+                      "step) and not done — nothing is waited for, renamed or moved; a capture "
+                      "step's command still runs.")
 
 # A workflow's module step runs a body under the same shim and test log; an
 # uncaught error THERE is the body's, not the run's (TestShim's record names
@@ -6384,9 +7219,11 @@ TEST_LOG_CAP_RECORDS = 5000         # test-log records parsed per run (dialogs +
 # values — withheld exactly like its popups. Only these fields survive, and
 # keys/text become their lengths: a whitelist, so a field added to the shim
 # later stays withheld until someone decides otherwise.
+# "step": a file step's dry-run record ({"fn": "waitfile"|"renamefile"|
+# "movefile", "step": N}) carries only its step number — never a path.
 _WORKFLOW_ACTION_FIELDS = ("fn", "button", "count", "x", "y", "x2", "y2", "coordmode",
                            "relative", "updown", "process", "type", "index", "setting",
-                           "clipboard_len")
+                           "clipboard_len", "step")
 _WITHHELD_ACTIONS = ("A workflow's typed text, control text and clipboard are withheld (they "
                      "are filled-in values) — keys_len / text_len / clipboard_len give their "
                      "lengths; `run` says which step did what, with values as written.")
@@ -6588,7 +7425,8 @@ def _test_run(macro: Path, argv: list[str], wait_seconds, is_workflow: bool,
                       f"an action's effect (a read-back, a wait for a window) sees the screen "
                       f"unchanged." if n_actions else
                       "Dry run: it made no keyboard/mouse/control/UIA action at all.")
-                     + " " + _DRY_NOT_COVERED)
+                     + " " + _DRY_NOT_COVERED
+                     + (" " + _DRY_WORKFLOW_NOTE if is_workflow else ""))
     if r["left_running"]:
         notes.append(f"It left {len(r['left_running'])} process(es) running (left_running) — "
                      f"something it Run() on purpose, which test mode doesn't stop.")
@@ -6710,6 +7548,13 @@ _RUN_OUTCOMES = {
     "running":   "Still running.",
 }
 
+# lib\Workflow.ahk WfSelectionHandOver's record reason, word for word.
+_HANDED_OVER_REASON = ("Several files are selected - handed over to the loop, which asks first "
+                       "and then runs it once for each file.")
+_HANDED_OVER_NOTE = ("Handed over to the loop: 'cancelled' here means the selected files went to "
+                     "the loop, not that the user said no. The loop asks on the user's screen "
+                     "first, and its own record follows.")
+
 # lib\LoopRunner.ahk's exit codes — the fallback when no record was written.
 _LOOP_EXIT = {
     0: ("ok", "Every planned pass finished."),
@@ -6787,6 +7632,11 @@ def _run_report(base: str, since: str = "") -> dict:
         out["step"] = rec.get("step", "")
     if rec.get("reason"):
         out["reason"] = rec["reason"]
+        # A plain run with several files selected hands them to the loop and
+        # records itself as cancelled (lib\Workflow.ahk WfSelectionHandOver,
+        # fixed words): that is not the user saying no.
+        if outcome == "cancelled" and rec["reason"] == _HANDED_OVER_REASON:
+            out["what_happened"] = _HANDED_OVER_NOTE
     if _as_int(rec.get("passes_total")) or _as_int(rec.get("passes_done")):
         out["passes_done"] = _as_int(rec.get("passes_done"))
         out["passes_total"] = _as_int(rec.get("passes_total"))
@@ -6841,48 +7691,66 @@ def _workflow_labels(base: str, step_type: str) -> list[str]:
     labels: list[str] = []
     seen: set[str] = set()
     for s in steps:
-        if s["type"] != step_type:
+        if _ahk_caseless(s["type"]) != step_type:      # WfCollectLabels' `!=` folds A-Z
             continue
-        lab = s["a"].strip() or ("Input" if step_type == "ask" else "Collected")
-        if lab.lower() not in seen:
-            seen.add(lab.lower())
+        lab = _ahk_trim(s["a"]) or ("Input" if step_type == "ask" else "Collected")
+        if _ahk_caseless(lab) not in seen:              # a caseless Map: A-Z only
+            seen.add(_ahk_caseless(lab))
             labels.append(lab)
     return labels
 
 
-_BUILTIN_VALUE_NAMES = {"clipboard", "date", "time", "datetime", "selected_file", "selected_files"}
+# A SECRET input (a password): lib\Workflow.ahk WfIsSecretInput, the one
+# rule — a label containing "password", "passcode" or "passphrase", or the
+# word "PIN", case ignored. The engine's regex is PCRE as AutoHotkey builds
+# it: `\b` is ASCII-only and caseless matching folds A-Z only (measured: the
+# long s, the Kelvin sign, a dotless or dotted I and full-width letters never
+# match, and "épin" counts as the word PIN because "é" isn't a word
+# character there). re.ASCII gives Python exactly those answers;
+# test_secret_input_rule_matches_the_engine pins the two together.
+# A secret input is asked on the user's screen, masked, every run (a loop:
+# once, before the first pass) — so nothing here ever takes, reads back or
+# saves its value.
+_SECRET_INPUT_RE = re.compile(r"password|passcode|passphrase|\bpin\b", re.I | re.A)
+SECRET_SHOWN = "(hidden)"       # what stands in for a stored secret (the engine's word)
+
+
+def is_secret_input(label: str) -> bool:
+    """lib\\Workflow.ahk WfIsSecretInput: is this input a password?"""
+    return bool(_SECRET_INPUT_RE.search(str(label)))
 
 
 def _input_labels(steps: list[dict]) -> list[str]:
-    """A workflow's INPUTS in step order (mirrors lib\\Workflow.ahk WfAskLabels):
-    every unique ask label, then every {{Name}} a fill VALUE uses that no ask /
-    collect / set / capture step defines and no built-in covers
-    (WfFillInputNames) — a batch column that a fill step types into its box,
-    with no ask step typing it anywhere else. Steps are read_workflow dicts."""
+    """A workflow's INPUTS in order (mirrors lib\\Workflow.ahk WfAskLabels):
+    every unique ask label in step order, then every {{Name}} that no step
+    defines (_DEFINING_TYPES) and no built-in covers, in step order, fields
+    a, b, c within a step (WfValueInputNames) — in every substituted field
+    except the ones _INPUT_EXCEPT lists, and not {{file_name}} in a
+    renamefile's new name. Each is asked up front on a single run and is a
+    column of a batch / the inputs sheet. Steps are read_workflow dicts."""
     labels: list[str] = []
     seen: set[str] = set()
     for s in steps:
-        if s["type"] == "ask":
-            lab = s["a"].strip(" \t") or "Input"
-            if lab.lower() not in seen:
-                seen.add(lab.lower())
+        # `!=` in WfAskLabels folds A-Z: a hand-edited "ASK" line is an ask.
+        # (WfVarNames' switch is case-sensitive, so _defined_names is not.)
+        if _ahk_caseless(s["type"]) == "ask":
+            lab = _ahk_trim(s.get("a", "")) or "Input"
+            if _ahk_caseless(lab) not in seen:
+                seen.add(_ahk_caseless(lab))
                 labels.append(lab)
-    defined = set()
+    defined = {_ahk_caseless(n) for n in _defined_names(steps)}
     for s in steps:
-        if s["type"] in ("ask", "collect", "set", "capture"):
-            nm = s["a"].strip(" \t") or {"ask": "Input", "collect": "Collected"}.get(s["type"], "")
-            if nm:
-                defined.add(nm.lower())
-    for s in steps:
-        if s["type"] != "fill":
-            continue
-        for m in _VAR_RE.finditer(s.get("c", "")):
-            nm = m.group(1)
-            k = nm.lower()
-            if k in defined or k in seen or k in _BUILTIN_VALUE_NAMES:
-                continue
-            seen.add(k)
-            labels.append(nm)
+        t = s["type"]
+        for f in _input_fields(t):
+            for m in _VAR_RE.finditer(s.get(f, "")):
+                nm = m.group(1)
+                k = _ahk_caseless(nm)
+                # "{{ }}" names nothing: it stays literal (the engine's ^\s+$).
+                if k in defined or k in seen or _is_builtin_value_name(nm) or \
+                        _step_provides(t, f, nm) or re.fullmatch(_WS + "+", nm, re.A):
+                    continue
+                seen.add(k)
+                labels.append(nm)
     return labels
 
 
@@ -7223,7 +8091,10 @@ def _resolve_source_col(spec, headers: dict, g: dict, what: str, header: bool,
 
     def available() -> str:
         if header and headers and headers_ok:
-            names = [f"{h} ({_col_letter(c)})" for h, c in headers.values()]
+            # A header that names a password is never quoted: when the range
+            # starts one row too low, that "header" is a client's password.
+            names = [f"{'(a password column)' if is_secret_input(h) else h} ({_col_letter(c)})"
+                     for h, c in headers.values()]
             return f"Headers in this range: {', '.join(names)}."
         if header and headers:
             return (f"Row {g.get('_header_row', '?')} — read as the header — doesn't look like "
@@ -7265,6 +8136,13 @@ def _compress_rows(nums: list[int]) -> str:
     return ", ".join(out)
 
 
+# Why a batch from another file never reads a password column.
+SECRET_COLUMN_REASON = ("A batch never reads a password from a file: the loop asks the user for "
+                        "it once, on their screen, before the first row. For a different "
+                        "password on each row, the user types them into the workflow's own "
+                        "inputs sheet by hand and runs that sheet. Nothing was run.")
+
+
 def _map_batch_source(g: dict, labels: list[str], header: bool, columns: dict | None,
                       require: list | None, skip_if_filled: list | None,
                       skip_blank: bool) -> dict:
@@ -7299,6 +8177,17 @@ def _map_batch_source(g: dict, labels: list[str], header: bool, columns: dict | 
                             f"{', '.join(labels)}.")
     resolved: dict = {}
     col_of: dict = {}
+
+    def secret_column(col: int, what: str) -> None:
+        # A column whose header names a password is never read, whichever way
+        # it was picked ('col:C', a number). Only a real header row can say so.
+        if header and headers_ok:
+            h = g["rows"][0][1][col - g["c1"]][0].strip()
+            if is_secret_input(h):
+                # The header itself is never quoted: when the range starts one
+                # row too low, that cell is a client's password.
+                raise VoiceKitError(f"{what} points at column {_col_letter(col)}, whose header "
+                                    f"names a password. " + SECRET_COLUMN_REASON)
     for lab in labels:
         spec = cmap.get(lab.lower(), lab)
         if lab.lower() not in cmap and not header:
@@ -7306,6 +8195,7 @@ def _map_batch_source(g: dict, labels: list[str], header: bool, columns: dict | 
                 f"header=False, so every ask label needs a column in `columns` — '{lab}' has "
                 f"none. e.g. columns={{'{lab}': 'col:A'}}.")
         col = _resolve_source_col(spec, headers, g, f"the label '{lab}'", header, headers_ok)
+        secret_column(col, f"The label '{lab}'")
         col_of[lab] = col
         hdr = g["rows"][0][1][col - g["c1"]][0].strip() if header else ""
         # The header cell is quoted back only when the row reads as titles
@@ -7316,6 +8206,7 @@ def _map_batch_source(g: dict, labels: list[str], header: bool, columns: dict | 
     for spec in (skip_if_filled or []):
         col = _resolve_source_col(spec, headers, g, "skip_if_filled column", header,
                                   headers_ok)
+        secret_column(col, "skip_if_filled")
         done_cols.append(col)
     req = []
     for r in (require or []):
@@ -7359,10 +8250,43 @@ def _map_batch_source(g: dict, labels: list[str], header: bool, columns: dict | 
             "skipped": {k: v for k, v in skipped.items() if v}}
 
 
-def _own_sheet_rows(sheet: Path, labels: list[str]) -> dict:
+def _refuse_secret_source_args(secrets: list[str], columns: dict | None, require: list | None,
+                               skip_if_filled: list | None) -> None:
+    """A batch from another file never maps or reads a password column:
+    `columns` naming a password (as the input or as the header it reads),
+    `require` naming one, `skip_if_filled` naming a password header — each
+    refused with the reason, before the file is read."""
+    secret_of = {l.lower() for l in secrets}
+
+    def named(v) -> bool:
+        t = str(v).strip()
+        if isinstance(v, (int, bool)) or re.fullmatch(r"(?i)col\s*:\s*([A-Z]{1,3}|\d+)", t):
+            return False                    # a column letter or number names no header
+        return is_secret_input(t) or t.lower() in secret_of
+    for k, v in (columns or {}).items():
+        if named(k) or named(v):
+            raise VoiceKitError(f"columns maps '{str(k).strip() if named(k) else str(v).strip()}', "
+                                f"which is a password. " + SECRET_COLUMN_REASON)
+    for r in (require or []):
+        if named(r):
+            raise VoiceKitError(f"require names '{str(r).strip()}', which is a password — a batch "
+                                f"never reads one, so it can't require it. " + SECRET_COLUMN_REASON)
+    for c in (skip_if_filled or []):
+        if named(c):
+            raise VoiceKitError(f"skip_if_filled names '{str(c).strip()}', which is a password "
+                                f"column. " + SECRET_COLUMN_REASON)
+
+
+def _own_sheet_rows(sheet: Path, labels: list[str], secrets: list[str] = ()) -> dict:
     """The workflow's own inputs sheet, read the way WfLoopCsvRows reads it
     (UTF-8, comma, header names every label, a record skipped only when EVERY
-    cell is blank after Trim) — so pass N here is pass N there."""
+    cell is blank after Trim) — so pass N here is pass N there.
+    secrets: the password inputs. Their column is not required (the loop
+    asks for a missing one), and when it's there the loop reads it itself:
+    here a cell is only ever seen as filled or empty ('secret_filled':
+    label -> [bool per run]) — never put in a value, never checked for an
+    Excel error. 'asks': the passwords the loop will ask for on screen (no
+    column, or an empty cell in some row)."""
     try:
         raw = sheet.read_bytes()
     except PermissionError:
@@ -7385,10 +8309,14 @@ def _own_sheet_rows(sheet: Path, labels: list[str]) -> dict:
     missing = [l for l in labels if l.lower() not in cols]
     if missing:
         raise VoiceKitError(f"{sheet.name} is missing a column for: {', '.join(missing)}.")
+    secret_filled = {l: [] for l in secrets if l.lower() in cols}
     runs, bad = [], []
     for n, rec in enumerate(recs[1:], start=2):
         if not any(c.strip(" \t") for c in rec):
             continue
+        for l, f in secret_filled.items():
+            j = cols[l.lower()][1]
+            f.append(j < len(rec) and rec[j] != "")
         vals = []
         for lab in labels:
             j = cols[lab.lower()][1]
@@ -7402,7 +8330,9 @@ def _own_sheet_rows(sheet: Path, labels: list[str]) -> dict:
                             f"Nothing was run.")
     if not runs:
         raise VoiceKitError(f"{sheet.name} has a header row but no rows of answers.")
-    return {"runs": runs, "data_rows": len(recs) - 1,
+    asks = [l for l in secrets if l not in secret_filled or not all(secret_filled[l])]
+    return {"runs": runs, "data_rows": len(recs) - 1, "secret_filled": secret_filled,
+            "asks": asks,
             "columns": {l: {"column": _col_letter(cols[l.lower()][1] + 1),
                             "header": cols[l.lower()][0]} for l in labels}}
 
@@ -7426,23 +8356,42 @@ def _write_batch_csv(header: list[str], rows: list[list[str]]) -> Path:
     return batch
 
 
-def _batch_target(name: str) -> tuple[str, list[str]]:
-    """(base, ask labels) of a workflow a batch can feed, or a clear refusal."""
+def _batch_target(name: str, preview: bool = False) -> tuple[str, list[str], list[str]]:
+    """(base, inputs a batch feeds, secret inputs) of a workflow a batch can
+    feed, or a clear refusal. A secret input (is_secret_input — a password)
+    is never fed: the loop asks for it once, on the user's screen, before
+    the first row (lib\\WorkflowLoop.ahk WfLoopFillSecrets), so the batch
+    file never holds it. preview: a source batch's dry_run, which launches
+    nothing — a workflow that uses the selection and renames or moves files
+    may be previewed."""
     base = _workflow_base(name)
     steps_file = _steps_file(base)
     if not steps_file.exists():
         raise VoiceKitError(f"No workflow named '{base}' (looked for "
                             f"{steps_file.name}).{_near_miss(base)}")
-    labels = _workflow_labels(base, "ask")
+    steps = read_workflow(base)["steps"]
+    if not preview and _changes_selected_files(steps):
+        raise VoiceKitError(_selection_change_refusal(base, "a batch", steps))
+    inputs = _input_labels(steps)
+    if not inputs:
+        raise VoiceKitError(
+            f"'{space_out(base)}' has no inputs (no ask steps, and no {{{{Name}}}} that no "
+            f"step sets), so there's nothing to feed "
+            f"rows into — run it with run_automation('loop {space_out(base)}') instead.")
+    secrets = [l for l in inputs if is_secret_input(l)]
+    labels = [l for l in inputs if not is_secret_input(l)]
     if not labels:
         raise VoiceKitError(
-            f"'{space_out(base)}' has no inputs (no ask steps, and no {{{{name}}}} in a "
-            f"fill value), so there's nothing to feed "
-            f"rows into — run it with run_automation('loop {space_out(base)}') instead.")
-    return base, labels
+            f"'{space_out(base)}' has no inputs a batch can fill: its only input is a password "
+            f"({', '.join(secrets)}), which is asked on the user's screen and never passed in. "
+            f"Run it with run_automation('loop {space_out(base)}') instead.")
+    return base, labels, secrets
 
 
-def _launch_batch(base: str, batch: Path, n: int, wait_seconds: int) -> dict:
+def _launch_batch(base: str, batch: Path, n: int, wait_seconds: int,
+                  asks: list[str] = ()) -> dict:
+    """asks: the secret inputs the loop will ask for on the user's screen
+    before the first row (the batch file can't carry them)."""
     since = datetime.now().strftime("%Y%m%d%H%M%S")
     r = _launch_and_report(
         [AHK_EXE, str(REPO_ROOT / "lib" / "LoopRunner.ahk"), base, str(batch)],
@@ -7452,13 +8401,41 @@ def _launch_batch(base: str, batch: Path, n: int, wait_seconds: int) -> dict:
     collects = _workflow_labels(base, "collect")
     if collects:
         r["collects"] = collects
-        r["results_note"] = (f"This workflow collects: {', '.join(collects)}. When the loop "
-                             f"finishes, call read_workflow_sheet('{space_out(base)}') to read "
-                             f"the values back.")
+        # A collected value whose name says password or PIN goes into the
+        # sheet for the user, but read_workflow_sheet shows it as (hidden):
+        # never tell the caller it can read those back.
+        shown = [c for c in collects if not is_secret_input(c)]
+        kept = [c for c in collects if is_secret_input(c)]
+        note = f"This workflow collects: {', '.join(collects)}."
+        if shown:
+            note += (f" When the loop finishes, call read_workflow_sheet('{space_out(base)}') "
+                     f"to read {'the values' if not kept else 'the ' + _and_list(shown) + ' values'} "
+                     f"back.")
+        if kept:
+            note += (f" {_and_list(kept)} {'is' if len(kept) == 1 else 'are'} kept in the sheet "
+                     f"for the user and never shown to you, because the name says password or PIN.")
+        r["results_note"] = note
     if not r.get("finished"):
         r["note"] = ("Running one pass per row; it stops by itself after the last row. "
                      "The user can end it early with the Stop Looping button or Ctrl+Alt+Shift+X.")
+    if asks:
+        r["asks_on_screen"] = list(asks)
+        r["asks_note"] = _asks_note(asks)
     return _attach_outcome(r, base, since, exit_codes=True)
+
+
+def _asks_note(asks) -> str:
+    """The one sentence a batch reply carries when the loop asks for a
+    password first: the batch waits for the user, so finished=False then
+    means it's waiting for that answer."""
+    return (f"Before the first row the loop asks the user for {_and_list(asks)} on their "
+            f"screen (typed into a masked box, never saved), and the batch waits until they "
+            f"answer — so tell them to look for that question.")
+
+
+def _and_list(items) -> str:
+    items = [f"'{i}'" for i in items]
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
 
 
 def run_workflow_batch(name: str, rows: list | None = None, wait_seconds: int = 0, *,
@@ -7471,8 +8448,9 @@ def run_workflow_batch(name: str, rows: list | None = None, wait_seconds: int = 
     """Run a workflow's loop once per row, headlessly — no chooser dialog, no
     per-pass questions. The rows come from EXACTLY ONE of:
 
-    - `rows`: a list of dicts answering every ask label (case-insensitive
-      keys; extras are ignored). An all-blank row is refused.
+    - `rows`: a list of dicts answering every input — the ask labels and
+      every {{Name}} no step sets, as read_workflow's `inputs` lists them
+      (case-insensitive keys; extras are ignored). An all-blank row is refused.
     - `source`: a .csv/.tsv/.txt or .xlsx/.xlsm file, optionally narrowed to a
       `sheet` and `cell_range`, with `columns` mapping labels to headers /
       'col:C' / column numbers, and rows skipped by `skip_blank`, `require`
@@ -7490,7 +8468,10 @@ def run_workflow_batch(name: str, rows: list | None = None, wait_seconds: int = 
     Refused while any loop is running: LoopRunner is #SingleInstance Force,
     so a second launch used to kill the running batch mid-run (an agent
     retrying after finished=False was enough) — and a shared batch file was
-    rewritten underneath it."""
+    rewritten underneath it. Refused for a workflow that takes the File
+    Explorer selection and renames or moves files (2026-11-10): every pass
+    would act on whatever the user has selected. (The real follow-up is a
+    batch of named files — docs\\backlog.md, run_workflow_batch(files=).)"""
     source_args = {"sheet": sheet, "cell_range": cell_range, "columns": columns,
                    "require": require, "skip_if_filled": skip_if_filled,
                    "date_format": date_format}
@@ -7511,14 +8492,22 @@ def run_workflow_batch(name: str, rows: list | None = None, wait_seconds: int = 
 
 
 def _run_batch_rows(name: str, rows: list, wait_seconds: int) -> dict:
-    base, labels = _batch_target(name)
+    base, labels, secrets = _batch_target(name)
     if not isinstance(rows, list) or not rows:
         raise VoiceKitError("Give at least one row of inputs (a list of objects, "
                             f"each answering: {', '.join(labels)}).")
-    clean_rows = []
+    # A password is never passed through a batch — the batch is a file. Every
+    # row is checked before any is used, so nothing is written or launched.
+    secret_of = {l.lower(): l for l in secrets}
     for i, row in enumerate(rows):
         if not isinstance(row, dict):
             raise VoiceKitError(f"Row {i + 1} isn't an object of label -> value.")
+        for k, v in row.items():
+            key = str(k).strip()
+            if (is_secret_input(key) or key.lower() in secret_of) and                     v is not None and str(v).strip() != "":
+                raise VoiceKitError(_secret_value_refusal(secret_of.get(key.lower(), key), i + 1))
+    clean_rows = []
+    for i, row in enumerate(rows):
         got = {str(k).strip().lower(): ("" if v is None else str(v)) for k, v in row.items()}
         missing = [l for l in labels if l.lower() not in got]
         if missing:
@@ -7535,13 +8524,23 @@ def _run_batch_rows(name: str, rows: list, wait_seconds: int) -> dict:
         clean_rows.append(vals)
     _refuse_if_loop_running()
     batch = _write_batch_csv(labels, clean_rows)
-    return _launch_batch(base, batch, len(clean_rows), wait_seconds)
+    return _launch_batch(base, batch, len(clean_rows), wait_seconds, secrets)
+
+
+def _secret_value_refusal(label: str, row: int) -> str:
+    """rows= gave a value for a password: refused by label and row number,
+    never repeating the value."""
+    return (f"Row {row} gives a value for '{label}', which is a password. A password is never "
+            f"passed through a batch, because the batch is written to a file — leave it out: "
+            f"the loop asks the user for it once, on their screen, before the first row. "
+            f"Nothing was run.")
 
 
 def _run_batch_source(name, source, wait_seconds, sheet, cell_range, header, columns,
                       require, skip_if_filled, skip_blank, date_format, dry_run,
                       preview_rows) -> dict:
-    base, labels = _batch_target(name)
+    base, labels, secrets = _batch_target(name, preview=dry_run)
+    asks = list(secrets)            # what the loop will ask for on screen
     if any(l.lower() == BATCH_META_COLUMN.lower() for l in labels):
         raise VoiceKitError(f"An ask label is named '{BATCH_META_COLUMN}', which a source "
                             f"batch uses for its own bookkeeping column. Rename that step.")
@@ -7595,8 +8594,9 @@ def _run_batch_source(name, source, wait_seconds, sheet, cell_range, header, col
                 f"values are written back beside each row — {', '.join(extra)} can't apply "
                 f"to it. To run part of it, copy those rows to another file and pass that "
                 f"(results are then appended to the sheet as new rows).")
-        m = _own_sheet_rows(path, labels)
+        m = _own_sheet_rows(path, labels, secrets)
         runs = m["runs"]
+        asks = m["asks"]
         out.update(source_kind="workflow_sheet", columns=m["columns"],
                    source_rows=m["data_rows"])
         skipped = {}
@@ -7607,6 +8607,7 @@ def _run_batch_source(name, source, wait_seconds, sheet, cell_range, header, col
         out["results_land"] = (f"Collected values are written into {path.name} beside each row "
                                f"(into {base}.results.csv instead if the sheet is open in Excel).")
     else:
+        _refuse_secret_source_args(secrets, columns, require, skip_if_filled)
         g = _read_batch_source(path, sheet, cell_range, date_format)
         m = _map_batch_source(g, labels, header, columns, require, skip_if_filled, skip_blank)
         runs = m["runs"]
@@ -7670,13 +8671,22 @@ def _run_batch_source(name, source, wait_seconds, sheet, cell_range, header, col
     if dry_run:
         out["dry_run"] = True
         out["launched"] = False
-        out["preview"] = [{"source_row": n, **dict(zip(labels, vals))}
-                          for n, vals in runs[:preview_rows]]
+        # The own sheet's password cells show only whether they're filled.
+        filled = m.get("secret_filled", {})
+        out["preview"] = [{"source_row": n, **dict(zip(labels, vals)),
+                           **{l: (SECRET_SHOWN if f[k] else "") for l, f in filled.items()}}
+                          for k, (n, vals) in enumerate(runs[:preview_rows])]
         out["note"] = (f"Dry run — nothing launched. {len(runs)} pass(es) would run"
                        f"{' (rows ' + out['pass_rows'] + ')' if runs else ''}. The preview "
                        f"shows cell values; a real run's response never does.")
         if _loop_running():
             out["note"] += " A loop is running right now, so a real run would be refused."
+        if _changes_selected_files(read_workflow(base)["steps"]):
+            out["note"] += (" A real run would be refused: this workflow uses the file selected "
+                            "in File Explorer and renames or moves files.")
+        if asks:
+            out["asks_on_screen"] = asks
+            out["note"] += " In a real run: " + _asks_note(asks)
         return out
     if not runs:
         raise VoiceKitError(
@@ -7687,7 +8697,7 @@ def _run_batch_source(name, source, wait_seconds, sheet, cell_range, header, col
     # The own sheet goes over in its canonical spelling (the loop compares
     # full paths to decide it's the sheet and write results beside rows).
     batch = own if batch_rows is None else _write_batch_csv(batch_header, batch_rows)
-    r = _launch_batch(base, batch, len(runs), wait_seconds)
+    r = _launch_batch(base, batch, len(runs), wait_seconds, asks)
     r.pop("rows", None)
     out.update(r)
     run = r.get("run") or {}
@@ -7737,11 +8747,16 @@ def read_workflow_sheet(name: str) -> dict:
     written when the sheet itself was locked, e.g. open in Excel). Also
     reports loop_running — poll this after a fire-and-forget batch: results
     are written when the loop ends, so loop_running=False means the data
-    here is final."""
+    here is final. A column whose header names a password (is_secret_input
+    — the header alone decides) keeps its place, but every filled cell of it
+    reads "(hidden)" and an empty one stays empty, so a caller can still see
+    which rows leave it for the loop to ask; each file lists those columns
+    as hidden_columns."""
     base = _workflow_base(name)
     if not _steps_file(base).exists():
         raise VoiceKitError(f"No workflow named '{base}'.{_near_miss(base)}")
     out: dict = {"base": base, "name": space_out(base), "loop_running": _loop_running()}
+    hidden_any = False
     for key, fname in (("sheet", f"{base}.inputs.csv"), ("results", f"{base}.results.csv")):
         p = REPO_ROOT / "workflows" / fname
         if not p.exists():
@@ -7751,14 +8766,38 @@ def read_workflow_sheet(name: str) -> dict:
         # unless told otherwise, and that used to raise here.
         recs = list(csv.reader(io.StringIO(_read_text_any(p), newline="")))
         header = [h.strip() for h in recs[0]] if recs else []
-        rows = [dict(zip(header, rec + [""] * (len(header) - len(rec))))
-                for rec in recs[1:] if any(c.strip() for c in rec)]
-        out[key] = {"file": str(p), "columns": header, "rows": rows}
+        hidden = [i for i, h in enumerate(header) if is_secret_input(h)]
+        rows = []
+        for rec in recs[1:]:
+            if not any(c.strip() for c in rec):
+                continue
+            rec = rec + [""] * (len(header) - len(rec))
+            for i in hidden:
+                if rec[i] != "":
+                    rec[i] = SECRET_SHOWN
+            rows.append(dict(zip(header, rec)))
+        out[key] = {"file": str(p), "columns": header, "rows": rows,
+                    "hidden_columns": list(dict.fromkeys(header[i] for i in hidden))}
+        hidden_any = hidden_any or bool(hidden)
     # What the last run did, when this workflow has a run record — "the sheet
     # is empty" and "the sheet is stale" need the same evidence to tell apart.
     run = _run_report(base)
     if run:
         out["last_run"] = run
+    if hidden_any:
+        # Two kinds of column can match the rule: a password INPUT (an empty
+        # cell there is one the loop asks for on screen) and a COLLECTED value
+        # whose name says password or PIN (the engine writes it to the sheet
+        # for the user; it is hidden here all the same). Say only what holds.
+        collect_keys = {_ahk_caseless(c) for c in _workflow_labels(base, "collect")}
+        cols = {h for k in ("sheet", "results") if out[k] for h in out[k]["hidden_columns"]}
+        note = "Passwords are never shown: a filled cell of a password column reads (hidden)."
+        if any(_ahk_caseless(h) not in collect_keys for h in cols):
+            note += " An empty cell of a password input means the loop asks the user for it on screen."
+        if any(_ahk_caseless(h) in collect_keys for h in cols):
+            note += (" A collected value whose name says password or PIN stays in the sheet for "
+                     "the user and is never shown here.")
+        out["note"] = note
     # No sheet is three different situations, and they used to read identically.
     if out["sheet"] is None and out["results"] is None:
         if not run:
@@ -10694,6 +11733,14 @@ def press_hotkey(name_or_key: str) -> dict:
     # hotkeys yet: a press now would land nowhere and still report success.
     # Wait briefly for the new master, and say "restarting" if it's slow —
     # never "not running", which it isn't.
+    # A workflow's companion hotkey runs the workflow on whatever is
+    # selected in File Explorer: refused like a plain run without args.
+    parent = _companion_parent(hit["module"])
+    if parent and _steps_file(parent).exists():
+        wf_steps = read_workflow(parent)["steps"]
+        if _changes_selected_files(wf_steps):
+            raise VoiceKitError(_selection_change_refusal(
+                parent, f"pressing its hotkey ({hit['combo']}) from here", wf_steps))
     restarted = _await_master_after_restart()
     if restarted is False:
         raise VoiceKitError(
@@ -10877,7 +11924,11 @@ def delete_automation(name: str, type: str) -> dict:
     # The real on-disk stem, not clean_phrase's: 'WebScrapeDemo' must stay
     # 'WebScrapeDemo' (not 'Webscrapedemo') for .lnk names and line matches.
     base = _resolve_existing_base(name, type)
-    if base.lower() in _DELETE_PROTECTED_LOWER:
+    # The protection is for the tool's script in macros\ (as on the AHK
+    # side): a hotkey module that happens to share the name is the user's own,
+    # and a workflow of that name loses its own files below, never the tool.
+    tool = base.lower() in _DELETE_PROTECTED_LOWER
+    if tool and type in ("launch_macro", "ai_action"):
         raise VoiceKitError(f"'{base}' is part of VoiceKit itself and can't be deleted"
                             + (" (it can still be changed with update_macro / edit_macro)."
                                if base.lower() not in _BUILTINS_LOWER else "."))
@@ -10928,10 +11979,10 @@ def delete_automation(name: str, type: str) -> dict:
         is_stub = kind == "workflow_stub"
         # Cross-guard BEFORE touching anything: a same-named launch macro / AI
         # action must not lose its Start Menu shortcut to a mistyped `type`.
-        if kind and not is_stub:
+        if kind and not is_stub and not tool:
             hint = "ai_action" if kind == "ai_action" else "launch_macro"
             raise VoiceKitError(f"'{base}' isn't a workflow — delete it with type='{hint}'.")
-        if not steps_file.exists() and not is_stub:
+        if not steps_file.exists() and (tool or not is_stub):
             raise VoiceKitError(f"No workflow named '{base}' found — nothing was deleted.")
         if steps_file.exists():
             steps_file.unlink()
@@ -10952,13 +12003,18 @@ def delete_automation(name: str, type: str) -> dict:
                         result["removed"].append(str(p))
                     except OSError:
                         pass
-        if is_stub:
+        # A tool's name (lib\_Common.ahk DeleteWorkflowArtifacts' rule) keeps
+        # the tool's script, its Start Menu entry and its companion hotkey;
+        # only the workflow's own files and its loop entry go.
+        if is_stub and not tool:
             macro.unlink()
             result["removed"].append(str(macro))
         disp = space_out(base)
-        _delete_lnk(disp, result)
+        if not tool:
+            _delete_lnk(disp, result)
         _delete_lnk(f"loop {disp}", result)      # companion loop entry
-        _remove_companion_hotkey(base, result)   # companion hotkey, if assigned
+        if not tool:
+            _remove_companion_hotkey(base, result)   # companion hotkey, if assigned
         log(f"deleted workflow | {disp}")
         return result
 

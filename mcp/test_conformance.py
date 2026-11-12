@@ -119,6 +119,14 @@ STEPS = [
     ("waitfor", "ahk_exe notepad.exe", "Save | As...", "elementexists"),
     ("waitfor", "ahk_exe notepad.exe", "No results found", "textnotvisible,30"),
     ("waitfor", "", "", "clipboardchanged,5"),
+    # the file steps (2026-11-10): a | % and {{...}} in the where / new name /
+    # folder, a date token, the blank-where and blank-seconds forms, and the
+    # create flag in paramC — all must survive the round trip.
+    ("waitfile", "Download", r"C:\Scans | 100%\{{Client}}\*.pdf", "90"),
+    ("waitfile", "Scan", "", ""),
+    ("renamefile", "{{Download}}", "{{date:MM-DD-YYYY}} {{Client}} | 100% W-2 {{}}", ""),
+    ("movefile", "{{selected_file}}", r"\\srv\share\{{Client}} | 100%", "create"),
+    ("movefile", "{{Download}}", r"{{documents}}\Clients", ""),
     ("text", "{{Greeting}} for {{Order number}}", "", ""),  # {{...}} survives encoding
     # if/else/endif branching (condType in paramC): must round-trip too.
     ("if", "ahk_exe notepad.exe", "", "winexists"),
@@ -780,17 +788,8 @@ def test_fill_label_matches_the_engine():
         assert line == want, (raw, line, want)
 
 
-def test_fill_inputs_match_the_engine():
-    """A {{Name}} a fill VALUE uses that nothing defines is an INPUT of the
-    workflow (the batch path feeds only inputs, and an ask step would type its
-    answer somewhere). _input_labels decides what a batch must answer; the
-    engine's WfAskLabels decides what the loop reads — run both on one
-    workflow, through the real WorkflowLoad, and compare."""
-    steps = [("ask", "Client", "", ""), ("set", "Later", "x", ""),
-             ("collect", "Seen", "", ""),
-             ("fill", "w", "{{Label Only}}", "{{Client}} {{Box 1}} {{Later}} {{date}} {{box 1}}"),
-             ("fill", "w", "Other", "{{ Box 2 }}|{{Seen}}"), ("text", "{{Typo}}", "", ""),
-             ("ask", "", "", ""), ("fill", "w", "Z", "{{selected_file}}{{Input}}")]
+def _engine_ask_labels(steps) -> list[str]:
+    """The REAL engine's WfAskLabels on `steps`, through the real WorkflowLoad."""
     with tempfile.TemporaryDirectory() as d:
         sf, out, script = Path(d) / "x.steps.txt", Path(d) / "out.txt", Path(d) / "probe.ahk"
         vk._write_new(sf, vk.steps_to_text("Probe", steps))
@@ -804,10 +803,663 @@ def test_fill_inputs_match_the_engine():
         r = subprocess.run([vk.AHK_EXE, "/ErrorStdOut", str(script), str(sf), str(out)],
                            capture_output=True, text=True, timeout=30)
         assert r.returncode == 0, r.stdout + r.stderr
-        ahk = out.read_text(encoding="utf-8-sig").split("\n")[:-1]
-    py = vk._input_labels([{"type": t, "a": a, "b": b, "c": c} for t, a, b, c in steps])
-    assert py == ["Client", "Input", "Box 1", "Box 2"], py
+        return out.read_text(encoding="utf-8-sig").split("\n")[:-1]
+
+
+def test_input_labels_match_the_engine():
+    """A {{Name}} that nothing defines is an INPUT of the workflow wherever a
+    value goes (2026-11-10; until then only a fill VALUE's names counted) —
+    except in a keys step, a capture's command line and a rename/move step's
+    FILE, and {{file_name}} inside a renamefile's new name. _input_labels
+    decides what a batch must answer and read_workflow reports as `inputs`;
+    the engine's WfAskLabels decides what a run asks and the loop reads —
+    run both on the same workflows, through the real WorkflowLoad, and
+    compare. The original fill-only fixture stays as the first case."""
+    fill_case = [("ask", "Client", "", ""), ("set", "Later", "x", ""),
+                 ("collect", "Seen", "", ""),
+                 ("fill", "w", "{{Label Only}}", "{{Client}} {{Box 1}} {{Later}} {{date}} {{box 1}}"),
+                 ("fill", "w", "Other", "{{ Box 2 }}|{{Seen}}"), ("text", "{{Typo}}", "", ""),
+                 ("ask", "", "", ""), ("fill", "w", "Z", "{{selected_file}}{{Input}}")]
+    mixed = [("text", "{{Typed}} and {{date:MM-DD-YYYY}} and {{DATE:nonsense}}", "", ""),
+             ("keys", "{{KeysOnly}}{Enter}", "", ""),                       # excepted
+             ("capture", "Out", "echo {{CmdOnly}} {{.State}}", "{{Secs}}"),  # b excepted, c not substituted
+             ("waitfile", "Download", r"{{downloads}}\{{Inbox}}\*.pdf", ""),
+             ("renamefile", "{{Downlaod}}", "{{file_name}} {{Client Name}} {{Download}}", ""),
+             ("movefile", "{{Download}}", r"C:\Clients\{{Client Name}}\{{Tax Year}}", "create"),
+             ("ask", "Tax Year", "", ""),                                   # asks come first
+             ("set", "Composite", "{{Typed}} {{From Set}}", ""),
+             ("click", "{{Win}}", "{{Button}}", ""), ("waitfor", "w", "{{Wait Text}}", "textvisible"),
+             ("run", "{{Program}} {{selected_files}}", "", ""),
+             ("module", "{{NotAValue}}", "", ""),                            # never substituted
+             ("if", "{{IfWin}}", "", "winexists"), ("endif", "", "", ""),
+             ("fill", "w", "{{documents}} {{file_name}}", "{{Out}} {{typed}}"),  # file_name is plain here
+             ("renamefile", "{{selected_file}}", "{{ FILE_NAME }}-{{desktop}}", "")]
+    braces = [("set", "Open", "{{", ""), ("text", "{{Open}}x}}", "", ""),  # the literal-braces recipe
+              ("text", "{{ }} and {{\t}}", "", "")]                   # "{{ }}" names nothing
+    # Case folding as the engine does it: a caseless Map and `=` fold A-Z
+    # only, StrLower is Windows' (the Kelvin sign stays itself, so
+    # "DES\u212aTOP" is NOT the built-in desktop; Python's lower would say it is).
+    folding = [("ask", "\u00c9bc", "", ""), ("ask", "\u00e9bc", "", ""), ("text", "{{\u00c9BC}}", "", ""),
+               ("text", "{{DES\u212aTOP}} {{Stra\u00dfe}} {{STRASSE}} {{T\u0130ME}} {{t\u0131me}}", "", ""),
+               ("renamefile", "{{selected_file}}", "{{FILE_N\u212aME}} {{\u212a}} {{k}}", "")]
+    # A hand-edited type in another case: WfAskLabels' `!=` folds A-Z (an
+    # "ASK" line is an ask, a password among them), WfVarNames' switch does
+    # not (so it defines nothing there).
+    cased = [("ASK", "Password", "Zebrasecret", ""), ("Ask", "PIN", "", ""), ("aSK", "", "", ""),
+             ("text", "{{Password}} {{Other}}", "", ""), ("COLLECT", "Seen", "", ""),
+             ("text", "{{Seen}}", "", "")]
+    want = {0: ["Client", "Input", "Label Only", "Box 1", "Box 2", "Typo"],
+            1: ["Tax Year", "Typed", "Inbox", "Client Name", "From Set", "Win", "Button",
+                "Wait Text", "Program", "IfWin", "file_name"],
+            2: [],
+            3: ["\u00c9bc", "\u00e9bc", "DES\u212aTOP", "Stra\u00dfe", "STRASSE", "T\u0130ME",
+                "t\u0131me", "FILE_N\u212aME", "\u212a", "k"],
+            4: ["Password", "PIN", "Input", "Other", "Seen"]}
+    for n, steps in enumerate((fill_case, mixed, braces, folding, cased)):
+        py = vk._input_labels([{"type": t, "a": a, "b": b, "c": c} for t, a, b, c in steps])
+        assert py == want[n], (n, py)
+        ahk = _engine_ask_labels(steps)
+        assert ahk == py, (n, ahk, py)
+    # read_workflow carries the same list as `inputs`.
+    with _sandbox():
+        sf = vk._steps_file("InputsProbeZz")
+        vk._write_new(sf, vk.steps_to_text("Inputs Probe Zz", mixed))
+        assert vk.read_workflow("Inputs Probe Zz")["inputs"] == want[1]
+
+
+def _wf_probe(body: str, recs: list, prelude: str = "") -> list[list[str]]:
+    """Run `body` against the REAL lib\\Workflow.ahk (loaded alone, as the
+    engine allows) over `recs` — a list of string lists, handed over as
+    `recs` (an Array of Arrays) through a file, so any character survives.
+    The body calls cfEmit(fields*) once per answer; returns the answers as
+    string lists. Records are split by Chr(30), fields by Chr(31)."""
+    with tempfile.TemporaryDirectory() as d:
+        src, out, script = Path(d) / "in.txt", Path(d) / "out.txt", Path(d) / "probe.ahk"
+        src.write_bytes("\x1e".join("\x1f".join(r) for r in recs).encode("utf-8"))
+        script.write_text(
+            "#Requires AutoHotkey v2.0\n#SingleInstance Off\n#NoTrayIcon\n"
+            f'#Include "{REAL_ROOT / "lib" / "Workflow.ahk"}"\n'
+            # An uncaught error would be a DIALOG (a hang until the timeout):
+            # write it where the test can read it and end at once instead.
+            "cfErr(e, mode) {\n"
+            "    FileAppend(e.Message ' (line ' e.Line ')', A_Args[2] '.err', 'UTF-8')\n"
+            "    ExitApp(9)\n}\nOnError(cfErr)\n"
+            "global cfOut := ''\n"
+            "cfEmit(fields*) {\n    global cfOut\n    s := ''\n"
+            "    for f in fields\n        s .= (A_Index > 1 ? Chr(31) : '') f\n"
+            "    cfOut .= s Chr(30)\n}\n"
+            # StrSplit("") is an EMPTY array: an all-empty record stays one field.
+            "recs := []\n"
+            'for r in StrSplit(FileRead(A_Args[1], "UTF-8"), Chr(30)) {\n'
+            "    f := StrSplit(r, Chr(31))\n"
+            "    recs.Push(f.Length ? f : [''])\n}\n"
+            "if !recs.Length\n    recs.Push([''])\n"
+            + prelude + body +
+            '\nFileAppend(cfOut, A_Args[2], "UTF-8")\nExitApp(0)\n', encoding="utf-8")
+        r = subprocess.run([vk.AHK_EXE, "/ErrorStdOut", str(script), str(src), str(out)],
+                           capture_output=True, text=True, timeout=60)
+        err = Path(str(out) + ".err")
+        assert r.returncode == 0, (r.stdout + r.stderr
+                                   + (err.read_text(encoding="utf-8-sig") if err.exists() else ""))
+        got = out.read_text(encoding="utf-8-sig").split("\x1e")[:-1]
+    return [g.split("\x1f") for g in got]
+
+
+def test_selection_usage_matches_the_engine():
+    """_selection_usage decides which MCP runs are refused for acting on the
+    File Explorer selection; the engine's WfSelectionUsage decides what a
+    run takes. Same workflows through both, through the real engine: every
+    substituted field counts, a name a step defines doesn't, case folds the
+    engine's way (StrLower, then A-Z only — so "\u017f" and "\u0130" never
+    fold into selected_file)."""
+    cases = [
+        [("run", "{{selected_file}}", "", "")],
+        [("text", "{{ SELECTED_FILES }}", "", "")],
+        [("set", "selected_file", "x", ""), ("text", "{{selected_file}}", "", "")],
+        [("ask", "Selected_Files", "", ""), ("text", "{{selected_files}} {{selected_file}}", "", "")],
+        [("capture", "selected_file", "echo", ""), ("renamefile", "{{selected_file}}", "n", "")],
+        [("keys", "{{selected_file}}", "", "")],
+        [("module", "{{selected_file}}", "", "")],
+        [("capture", "Out", "type {{selected_files}}", "{{selected_file}}")],
+        [("fill", "w", "Label", "{{Selected_File}}")],
+        [("waitfile", "Download", "{{selected_file}}", "")],
+        [("movefile", "{{Download}}", r"C:\x\{{selected_files}}", "")],
+        [("click", "{{selected_file}}", "{{selected_files}}", "")],
+        [("text", "{{\u017felected_file}} {{SELECTED_F\u0130LE}} {{selected_fi\u212ae}}", "", "")],
+        [("text", "{{selected_file }x}}", "", "")],
+        [("text", "plain", "", "")],
+    ]
+    recs = [[f for st in c for f in st] for c in cases]
+    got = _wf_probe(
+        "for r in recs {\n"
+        "    steps := [], i := 1\n"
+        "    while (i + 3 <= r.Length)\n"
+        "        steps.Push([r[i], r[i + 1], r[i + 2], r[i + 3]]), i += 4\n"
+        "    u := WfSelectionUsage(steps)\n"
+        "    cfEmit(u.single ? 1 : 0, u.plural ? 1 : 0)\n"
+        "}\n", recs)
+    assert len(got) == len(cases), got
+    for c, g in zip(cases, got):
+        py = vk._selection_usage([{"type": t, "a": a, "b": b, "c": cc} for t, a, b, cc in c])
+        assert g == [str(int(py[0])), str(int(py[1]))], (c, g, py)
+    # the rules themselves
+    one = lambda c: vk._selection_usage([{"type": t, "a": a, "b": b, "c": cc}  # noqa: E731
+                                         for t, a, b, cc in c])
+    assert one(cases[0]) == (True, False) and one(cases[1]) == (False, True)
+    assert one(cases[2]) == (False, False) and one(cases[6]) == (False, False)
+    assert one(cases[12]) == (False, False)
+
+
+def test_subst_fields_match_the_engine():
+    """Which of a / b / c the engine resolves {{Name}} in, for EVERY step
+    type: the engine's real WfSubstStep is run on [t, {{A}}, {{B}}, {{C}}]
+    and what changed is compared with _SUBST_FIELDS — and the engine's own
+    table (WfSubstFieldIdx) and the input exceptions (WfInputExcepted) with
+    _INPUT_EXCEPT. A type the engine substitutes in but the writer doesn't
+    know (or the other way round) would make an input unreachable."""
+    got = _wf_probe(
+        "vars := Map('A', '1', 'B', '2', 'C', '3')\n"
+        "for r in recs {\n"
+        "    t := r[1], out := WfSubstStep([t, '{{A}}', '{{B}}', '{{C}}'], vars)\n"
+        "    ch := (out[2] == '1' ? 'a' : '') (out[3] == '2' ? 'b' : '') (out[4] == '3' ? 'c' : '')\n"
+        "    idx := ''\n"
+        "    for i in WfSubstFieldIdx(t)\n"
+        "        idx .= SubStr('abc', i - 1, 1)\n"
+        "    ex := ''\n"
+        "    for i in [2, 3, 4]\n"
+        "        ex .= WfInputExcepted(t, i) ? SubStr('abc', i - 1, 1) : ''\n"
+        "    cfEmit(t, ch, idx, ex)\n"
+        "}\n", [[t] for t in vk.STEP_TYPES])
+    assert len(got) == len(vk.STEP_TYPES), got
+    for t, changed, idx, ex in got:
+        want = "".join(vk._SUBST_FIELDS.get(t, ()))
+        assert changed == want, f"{t}: the engine substitutes '{changed}', _SUBST_FIELDS '{want}'"
+        assert idx == want, f"{t}: WfSubstFieldIdx '{idx}' vs _SUBST_FIELDS '{want}'"
+        want_ex = "".join(f for f in "abc" if f in vk._INPUT_EXCEPT.get(t, ()))
+        assert ex == want_ex, f"{t}: WfInputExcepted '{ex}' vs _INPUT_EXCEPT '{want_ex}'"
+    # the rules themselves, so a shared mistake can't pass as agreement
+    assert vk._SUBST_FIELDS["waitfile"] == ("b",) and vk._SUBST_FIELDS["movefile"] == ("a", "b")
+    assert "module" not in vk._SUBST_FIELDS
+    assert [t for t, f in vk._SUBST_FIELDS.items() if "c" in f] == ["fill"], \
+        "fill's value is the one substituted paramC"
+
+
+def test_defining_types_match_the_engine():
+    """The step types whose paramA DEFINES a name (WfVarNames vs
+    _DEFINING_TYPES / _defined_names), with the blank-label fallbacks:
+    every type is given a name in paramA and the engine says which count."""
+    steps = [[t, f"N {t}", "x", ""] for t in vk.STEP_TYPES] + \
+        [["ask", "  ", "", ""], ["collect", "", "", ""], ["set", " n SET ", "", ""],
+         ["waitfile", "Download", "", ""], ["capture", "download", "x", ""]]
+    got = _wf_probe(
+        "steps := []\nfor r in recs\n    steps.Push(r)\n"
+        "for nm in WfVarNames(steps)\n    cfEmit(nm)\n", steps)
+    ahk = [g[0] for g in got]
+    py = vk._defined_names([{"type": t, "a": a, "b": b, "c": c} for t, a, b, c in steps])
     assert ahk == py, (ahk, py)
+    assert {t for t in vk.STEP_TYPES if f"N {t}" in ahk} == set(vk._DEFINING_TYPES), ahk
+    assert "Input" in py and "Collected" in py and py.count("Download") == 1, py
+
+
+# Names WfIsBuiltinName is asked about: the list, case, the date: prefix,
+# near misses, and file_name (a built-in only inside a rename's new name).
+_BUILTIN_PROBES = ["clipboard", "DATE", "time", "datetime", "selected_file", "Selected_Files",
+                   "downloads", "Documents", "DESKTOP", "date:", "date:MM-DD-YYYY", "DATE:junk",
+                   "date :x", "dates", "file_name", "download", "desktop ", " date", "clip",
+                   "datetime2", "date:\t", "Ｄate",
+                   # case folding the engine's way (StrLower = Windows'): the
+                   # Kelvin sign is NOT a K there, dotless/dotted i and sharp
+                   # s fold into nothing ASCII, accented capitals stay accented
+                   "DES\u212aTOP", "desktop\u212a", "T\u0130ME", "t\u0131me", "D\u00c1TE", "D\u00c4te",
+                   "Stra\u00dfe", "\u212alipboard", "D\u0130te:x", "DATE:\u212a", "\u00c9"]
+
+
+def test_builtin_names_match_the_engine():
+    """THE list of built-in value names (WfBuiltinNames / WfIsBuiltinName)
+    vs _BUILTIN_VALUE_NAMES / _is_builtin_value_name: a name on one side
+    only would be an input on the other."""
+    got = _wf_probe(
+        "for nm in WfBuiltinNames()\n    cfEmit('list', nm)\n"
+        "for r in recs\n    cfEmit('is', WfIsBuiltinName(r[1]) ? 1 : 0)\n",
+        [[n] for n in _BUILTIN_PROBES])
+    names = [g[1] for g in got if g[0] == "list"]
+    assert sorted(names) == sorted(vk._BUILTIN_VALUE_NAMES), (names, vk._BUILTIN_VALUE_NAMES)
+    flags = [g[1] for g in got if g[0] == "is"]
+    for n, f in zip(_BUILTIN_PROBES, flags):
+        assert (f == "1") == vk._is_builtin_value_name(n), (n, f)
+    assert not vk._is_builtin_value_name("file_name") and vk._is_builtin_value_name("date:x")
+
+
+# WfFileStepProblem's corpus — the engine suite's own (tests\engine-files-
+# selftest.ahk, section 1, stepProbs) plus adversarial additions. Every row is
+# run through both implementations and the MESSAGES compared character for
+# character; the engine's expected texts are pinned for a few rows below.
+_FILE_STEP_CASES = [
+    ("waitfile", "", "", ""), ("waitfile", "  ", "*.pdf", ""), ("waitfile", "{{Download}}", "", ""),
+    ("waitfile", "Down}load", "", ""), ("waitfile", "Down|load", "", ""),
+    ("waitfile", "Download", r"{{Inbox}}\{{date:DDD}}", ""),
+    ("waitfile", "Download", r"C:\Scans\{{ DATE:yyyy-mmmmm }}\*.pdf", ""),
+    ("waitfile", "Download", r"Scans\x", ""), ("waitfile", "Download", r"C:x\*.pdf", ""),
+    ("waitfile", "Download", r"C:\Scans\..\*.pdf", ""), ("waitfile", "Download", r"C:\Sc:ans\*.pdf", ""),
+    ("waitfile", "Download", r"C:\a/b\*.pdf", ""), ("waitfile", "Download", r"C:\Scans\CON\*.pdf", ""),
+    ("waitfile", "Download", "*.pdf", "3601"), ("waitfile", "Download", "*.pdf", "1e3"),
+    ("waitfile", "Download", r"{{Inbox}}\..\*.pdf", ""), ("waitfile", "Download", "", "120"),
+    ("waitfile", "Download", r"C:\Scans\{{date:YYYY}}", ""), ("waitfile", " Scan ", r"\\srv\share\*.pdf", " 5"),
+    ("waitfile", "Download", "statement.pdf", ""), ("waitfile", "Download", r"C:\Scans\ Smith.\*.pdf", ""),
+    ("renamefile", "", "x", ""), ("renamefile", "{{ Selected_Files }}", "x", ""),
+    ("renamefile", "{{Download}}", " ", ""), ("renamefile", "{{Download}}", "{{Client}} {{TIME}}", ""),
+    ("renamefile", "{{Download}}", "{{ datetime }}", ""), ("renamefile", "{{Download}}", "{{date:MMMMM}} x", ""),
+    ("renamefile", "{{Download}}", "{{date:MM/DD/YYYY}} x", ""),
+    ("renamefile", "{{Download}}", "{{Client}}: W-2", ""), ("renamefile", "{{Download}}", "a{{x}}?", ""),
+    ("renamefile", "{{Download}}", "x", "create"), ("renamefile", "{{Download}}", "{{Client}} {{Form}}", ""),
+    ("renamefile", "{{Download}}", "{{date:MM-DD-YYYY}} {{Client}} W-2", ""),
+    ("renamefile", "{{selected_file}}", "{{file_name}} - signed", ""),
+    ("renamefile", r"C:\x\a.pdf", "2025.11.10 Smith", ""),
+    ("movefile", " ", r"C:\x", ""), ("movefile", "{{selected_files}}", r"C:\x", ""),
+    ("movefile", "{{Download}}", "", ""), ("movefile", "{{Download}}", r"C:\Clients\{{date:YYY}}", ""),
+    ("movefile", "{{Download}}", r"Clients\Smith", ""), ("movefile", "{{Download}}", r"\Clients", ""),
+    ("movefile", "{{Download}}", r"C:\Clients\..", ""), ("movefile", "{{Download}}", r"C:\Clients\N/A", ""),
+    ("movefile", "{{Download}}", r"C:\Clients\a\\b", ""), ("movefile", "{{Download}}", r"C:\Clients\Smith *", ""),
+    ("movefile", "{{Download}}", r"C:\Clients\Smith", "yes"),
+    ("movefile", "{{Download}}", r"C:\Clients\Smith", " create"),
+    ("movefile", "{{Download}}", '"C:\\Clients\\Smith\\"', "create"),
+    ("movefile", "{{Download}}", r"C:\Clients\Smith", "CREATE"),
+    ("movefile", "{{Download}}", r"C:\Clients\{{Client}}", "create"), ("movefile", "{{Download}}", "C:\\", ""),
+    ("movefile", "{{Download}}", r"C:\Clients\ Smith.", " "),
+    ("movefile", "{{Download}}", r"{{documents}}\{{Client}}", ""),
+    ("text", "", "", ""), ("capture", "", "", ""),
+    # adversarial additions (2026-11-10, the MCP side)
+    ("waitfile", "\tDownload\t", "", ""), ("waitfile", "Down\u00a0load", "", ""),
+    ("waitfile", "Download", "", "\t7\t"), ("waitfile", "Download", "", ".5"),
+    ("waitfile", "Download", "", "0"), ("waitfile", "Download", "", "-5"),
+    ("waitfile", "Download", "", "3600.0"), ("waitfile", "Download", "", "\u0665"),
+    ("waitfile", "Download", "", "5\n"), ("waitfile", "Download", "", "1,5"),
+    ("waitfile", "Download", "{{date:dd/mm}}\\x", ""), ("waitfile", "Download", "C:\\", ""),
+    ("waitfile", "Download", r"\\srv\share", ""), ("waitfile", "Download", r"\\?\C:\x\*.pdf", ""),
+    ("waitfile", "Download", r'"C:\Scans\st?.pdf"', ""), ("waitfile", "Download", "C:\\a\\b\tc\\*.pdf", ""),
+    ("waitfile", "Download", r"C:\a\ . \*.pdf", ""), ("waitfile", "Download", "{{ date: MM-DD }}", ""),
+    ("waitfile", "Download", "{{date:MM-DD}}{{date:Q}}", ""), ("waitfile", "Download", "{{date:}}", ""),
+    ("waitfile", "Down{load", "x|y", "z"), ("waitfile", "Download", r"C:\Scans\{{x\*.pdf", ""),
+    ("renamefile", "{{\tSELECTED_FILES\t}}", "x", ""), ("renamefile", "{{selected_filesX}}", "x", ""),
+    ("renamefile", "{{Download}}", "{{date:M.D}} {{date:YYYY}}", ""),
+    ("renamefile", "{{Download}}", "{{date:MM\tDD}}", ""), ("renamefile", "{{Download}}", "{{date:MM|DD}}", ""),
+    ("renamefile", "{{Download}}", "{{ Date:mm-dd-yyyy }} x", ""), ("renamefile", "{{Download}}", "{{times}} x", ""),
+    ("renamefile", "{{Download}}", "{{date:DDD}} {{time}}", ""), ("renamefile", "{{Download}}", "a{{b}c}}d", ""),
+    ("renamefile", "{{Download}}", "a\x01b", ""), ("renamefile", "{{Download}}", "<{{x}}>", ""),
+    ("renamefile", "{{Download}}", "x", " \t "), ("renamefile", "{{Download}}", "{{x}}", "x"),
+    ("renamefile", "{{Download}}", "con", ""), ("renamefile", "{{Download}}", "a.", ""),
+    ("movefile", "{{Download}}", r"\\srv\share", ""), ("movefile", "{{Download}}", r"\\srv", ""),
+    ("movefile", "{{Download}}", r"\\.\C:\x", ""), ("movefile", "{{Download}}", r"C:\a\.. .", ""),
+    ("movefile", "{{Download}}", "C:\\a\\x\u00a0", ""), ("movefile", "{{Download}}", r"C:\Clients\Smith", "Create"),
+    ("movefile", "{{Download}}", r"C:\Clients\Smith", "create "), ("movefile", "{{Download}}", r"C:\Clients\Smith", "creat"),
+    ("movefile", "{{Download}}", r"C:\x", "create\n"), ("movefile", "{{Download}}", r"C:\x", "\tcreate"),
+    ("movefile", "{{Download}}", r"  C:\x\nul.txt\  ", ""), ("movefile", "{{Download}}", r"C:\x\{{date:Q}}", ""),
+    ("movefile", "{{Download}}", r"C:/x", ""), ("movefile", "{{Download}}", "C:\\x\\a\x7fb", ""),
+    ("WAITFILE", "", "", ""), ("renamefile", "{{Download}}", "{{date:MM/DD}}", "x"),
+    # 2026-11-10 review: the name, braces, folders with values, the file
+    ("waitfile", "Down\tload", "", ""), ("waitfile", "Down\nload", "", ""),
+    ("waitfile", "Date", "", ""), ("waitfile", "file_name", "", ""),
+    ("waitfile", "SELECTED_FILE", "", ""), ("waitfile", "date:x", "", ""),
+    ("waitfile", "DES\u212aTOP", "", ""), ("waitfile", "T\u0130ME", "", ""), ("waitfile", "FILE_N\u212aME", "", ""),
+    ("waitfile", "Download", "C:\\Scans\\{{x}", ""), ("waitfile", "Download", "{{x}}}}", ""),
+    ("waitfile", "Download", "{{x}}{{", ""),
+    ("waitfile", "Download", r"Clients\{{Client}}\*.pdf", ""),
+    ("waitfile", "Download", r"{{Inbox}}\*.pdf", ""),
+    ("waitfile", "Download", r"C:\Scans\{{Client}}*\*.pdf", ""),
+    ("waitfile", "Download", r"C:\Scans\{{Client}}\..\*.pdf", ""),
+    ("waitfile", "Download", r"C:\Scans\\{{Client}}\*.pdf", ""),
+    ("waitfile", "Download", r"C:/Scans\{{Client}}\*.pdf", ""),
+    ("waitfile", "Download", r"\\srv\share\{{Client}}\*.pdf", ""),
+    ("waitfile", "Download", r"{{downloads}}\CON\*.pdf", ""),
+    ("waitfile", "Download", "a/b.pdf", ""), ("waitfile", "Download", "C:x.pdf", ""),
+    ("waitfile", "Download", 'st"x.pdf', ""), ("waitfile", "Download", "a<b", ""),
+    ("waitfile", "Download", "{{Client}}|x", ""), ("waitfile", "Download", "a\x01b", ""),
+    ("waitfile", "Download", "{{a/b}}.pdf", ""), ("waitfile", "Download", "{{Client}} *.pdf", ""),
+    ("renamefile", "Download", "x", ""), ("renamefile", "{{Download}", "x", ""),
+    ("renamefile", "Download}}", "x", ""), ("renamefile", r"C:\x\..", "x", ""),
+    ("renamefile", "C:\\x\\a.pdf\\", "x", ""), ("renamefile", r'"C:\x\a.pdf"', "x", ""),
+    ("renamefile", r"x\a.pdf", "x", ""), ("renamefile", r"C:\x\a?.pdf", "x", ""),
+    ("renamefile", "{{Download}}", "{{x}", ""), ("renamefile", "{{Download}}", "a}}b", ""),
+    ("renamefile", "{{Download}}", "{{x}}{{", ""),
+    ("movefile", "{{Download}}", r"C:\Clients\{{Client}", ""),
+    ("movefile", "{{Download}}", r"Clients\{{Client}}", ""),
+    ("movefile", "{{Download}}", r"C:\Clients\{{Client}}*", ""),
+    ("movefile", "{{Download}}", r"C:\Clients\{{Client}}\..", ""),
+    ("movefile", "{{Download}}", r"C:\Clients\\{{Client}}", ""),
+    ("movefile", "{{Download}}", r"{{documents}}\a/b", ""),
+    ("movefile", "{{Download}}", r"{{documents}}\a\NUL", ""),
+    ("movefile", "{{Download}}", r"{{documents}}\ . ", ""),
+    ("movefile", "{{Download}}", r"\\srv\share\{{Client}}", ""),
+    ("movefile", "{{Download}}", r"{{Client}}", ""), ("movefile", "{{Download}}", "{{Client}}\\", ""),
+    ("movefile", r"C:\x\a.pdf", r"C:\y", ""), ("movefile", "x.pdf", r"C:\y", ""),
+    ("movefile", "{{Download}}", "{{Client}}\\x\u0001", ""),
+    # A rename's new name that no run could ever give a file (an empty {{ }},
+    # a name Windows reserves, too long), next to names just inside each rule;
+    # an empty {{ }} in every other field that holds values; and rows that
+    # break two rules at once, so the ORDER of the checks is compared too.
+    ("renamefile", "{{Download}}", "x {{ }} y", ""), ("renamefile", "{{Download}}", "{{  }}", ""),
+    ("renamefile", "{{Download}}", "{{\t}}", ""), ("renamefile", "{{Download}}", "a {{\n}} b", ""),
+    ("renamefile", "{{ }}", "x", ""), ("movefile", "{{\t}}", r"C:\x", ""),
+    ("movefile", "{{Download}}", r"C:\Clients\{{ }}", ""), ("movefile", "{{Download}}", "{{ }}", ""),
+    ("waitfile", "Download", r"C:\Scans\{{ }}*.pdf", ""), ("waitfile", "Download", "{{ }}", ""),
+    ("waitfile", "Download", "{{ }}{{", ""), ("waitfile", "Download", r"{{date:Q}}\{{ }}", ""),
+    ("renamefile", "{{ }}", "{{ }}", ""), ("renamefile", "{{selected_files}} {{ }}", "x", ""),
+    ("renamefile", "{{ }} {{x}", "x", ""), ("movefile", "{{Download}}", r"C:\x\{{ }}\{{y", ""),
+    ("renamefile", "{{Download}}", "{{ }} {{x}", ""), ("renamefile", "{{Download}}", "a:{{ }}", ""),
+    ("renamefile", "{{Download}}", "{{date:Q}} {{ }}", ""),
+    ("renamefile", "{{Download}}", "{{ Selected_File }}", ""),
+    ("renamefile", "{{Download}}", "{{clipboard}} W-2", ""), ("renamefile", "{{Download}}", "{{downloads}}", ""),
+    ("renamefile", "{{Download}}", "{{file_name}}", ""),
+    ("renamefile", "{{Download}}", "CON", ""), ("renamefile", "{{Download}}", "lpt1", ""),
+    ("renamefile", "{{Download}}", "NUL.txt", ""), ("renamefile", "{{Download}}", "con .pdf", ""),
+    ("renamefile", "{{Download}}", "CON.{{Client}}", ""), ("renamefile", "{{Download}}", "  CON", ""),
+    ("renamefile", "{{Download}}", "CON ", ""), ("renamefile", "{{Download}}", "com9.{{date}} x", ""),
+    ("renamefile", "{{Download}}", "CON{{Client}}", ""), ("renamefile", "{{Download}}", "{{Client}}", ""),
+    ("renamefile", "{{Download}}", "Report.", ""), ("renamefile", "{{Download}}", ".pdf", ""),
+    ("renamefile", "{{Download}}", "console", ""), ("renamefile", "{{Download}}", "COM0", ""),
+    ("renamefile", "{{Download}}", "{{Client}}.CON", ""), ("renamefile", "{{Download}}", "{{ Client }}CON", ""),
+    ("renamefile", "{{Download}}", "CON.{{x}", ""), ("renamefile", "{{Download}}", "CON{{ }}", ""),
+    ("renamefile", "{{Download}}", "CON?", ""), ("renamefile", "{{Download}}", "CON", "x"),
+    ("renamefile", "{{Download}}", "a" * 255, ""), ("renamefile", "{{Download}}", "a" * 256, ""),
+    ("renamefile", "{{Download}}", "  " + "a" * 255 + "  ", ""),
+    ("renamefile", "{{Download}}", "{{Client}} " + "a" * 255, ""),
+    ("renamefile", "{{Download}}", "{{Client}}" + "a" * 128 + "{{Form}}" + "a" * 127, ""),
+    ("renamefile", "{{Download}}", "{{Client}}" + "a" * 128 + "{{Form}}" + "a" * 128, ""),
+    ("renamefile", "{{Download}}", "a" * 253 + "\U0001F600", ""),
+    ("renamefile", "{{Download}}", "a" * 254 + "\U0001F600", ""),
+    ("renamefile", "{{Download}}", "CON." + "a" * 260, ""), ("renamefile", "{{Download}}", "a" * 256, "x"),
+    ("renamefile", "{{Download}}", "a" * 256 + "{{ }}", ""), ("renamefile", "{{Download}}", "a" * 200, ""),
+    # A value never completes a reserved word: each stands in as "_", so
+    # "AU{{Client}}" (a run gave AUZebra.pdf) is fine, like "CO{{x}}".
+    ("renamefile", "{{Download}}", "AU{{Client}}", ""), ("renamefile", "{{Download}}", "aU{{n}}", ""),
+    ("renamefile", "{{Download}}", "Au{{x}}.pdf", ""), ("renamefile", "{{Download}}", "CO{{x}}", ""),
+    ("renamefile", "{{Download}}", "LPT{{n}}", ""), ("renamefile", "{{Download}}", "NU{{x}}.txt", ""),
+    # An empty {{ }} after a good token, in every field (each token is
+    # looked at, not the first only).
+    ("renamefile", "{{Download}}", "{{Client}} {{ }}", ""), ("renamefile", "{{Client}} {{ }}", "x", ""),
+    ("movefile", "{{Client}}{{ }}", r"C:\x", ""), ("movefile", "{{Download}}", r"C:\{{Client}}\{{ }}", ""),
+    ("waitfile", "Download", r"C:\x\{{Client}}{{ }}*.pdf", ""),
+    # AutoHotkey's Trim and \s: spaces and tabs only — an ideographic space
+    # stays, so "CON　" isn't reserved and 255 a's plus one is too long.
+    ("renamefile", "{{Download}}", "CON\u3000", ""), ("renamefile", "{{Download}}", "a" * 255 + "\u3000", ""),
+    ("renamefile", "{{Download}}", " " * 256, ""),
+    # A vertical tab is not \s to AutoHotkey; a token holding only control
+    # characters (or one inside spaces) names nothing, in every field.
+    ("renamefile", "{{Download}}", "{{ \x0b }}", ""), ("renamefile", "{{ \x0b }}", "x", ""),
+    ("movefile", "{{Download}}", "C:\\{{ \x0b }}", ""), ("waitfile", "Download", "C:\\x\\{{ \x0b }}*.pdf", ""),
+    ("renamefile", "{{Download}}", "{{\x0btime}}", ""), ("renamefile", "{{\x0bselected_files}}", "x", ""),
+    ("renamefile", "{{Download}}", "{{\x0bdate:MM/DD}}", ""), ("renamefile", "{{Download}}", "{{\x01}}", ""),
+    ("renamefile", "{{Download}}", "x {{\r\n}} y", ""), ("renamefile", "{{Download}}", "{{a\tb}}", ""),
+    # Tabs at either end of a new name are trimmed by the rename; inside, a
+    # tab is a control character no file name may hold.
+    ("renamefile", "{{Download}}", "\t{{Client}}\t", ""), ("renamefile", "{{Download}}", "\tSmith", ""),
+    ("renamefile", "{{Download}}", "Sm\tith", ""),
+]
+
+# Known differences between the engine and the writer, each pinned as
+# (engine answer, writer answer). Empty: the two found on 2026-11-10 (a
+# seconds value "5\n" that threw in the engine, and a folder name ".. ."
+# the engine normalised in one pass to "..") were fixed in the engine, so
+# those rows now have to agree exactly. Add a row only for a difference
+# that is deliberate and reported.
+_ENGINE_DIVERGES = {}
+
+
+def test_file_step_problem_matches_the_engine():
+    """file_step_problem is the Python half of THE authoring check of a file
+    step (lib\\Workflow.ahk WfFileStepProblem — the Studio's OK button and
+    Draft With AI call the engine's, create_workflow this one): the same
+    message for every row of one corpus, character for character."""
+    got = _wf_probe("for r in recs\n    cfEmit(WfFileStepProblem(r[1], r[2], r[3], r[4]))\n",
+                    [list(c) for c in _FILE_STEP_CASES])
+    assert len(got) == len(_FILE_STEP_CASES), (len(got), len(_FILE_STEP_CASES))
+    for case, (ahk,) in zip(_FILE_STEP_CASES, got):
+        py = vk.file_step_problem(*case)
+        if case in _ENGINE_DIVERGES:
+            assert (ahk, py) == _ENGINE_DIVERGES[case], (case, ahk, py)
+            continue
+        assert py == ahk, f"{case!r}:\n  engine: {ahk!r}\n  python: {py!r}"
+    # Pinned texts, so a shared mistake can't pass as agreement.
+    p = vk.file_step_problem
+    assert p("renamefile", "{{Download}}", "{{Client}}: W-2") == \
+        'The new name isn\'t a valid file name — it contains ":".'
+    assert p("movefile", "{{Download}}", r"C:\Clients\N/A") == \
+        'The folder to move it to isn\'t a valid folder — it contains "/".'
+    assert p("waitfile", "Download", "*.pdf", "3601") == vk.WAITFILE_SECS_ERR
+    assert p("movefile", "{{Download}}", r"C:\Clients\Smith", " create").endswith('not " create".')
+    assert p("renamefile", "{{Download}}", "{{date:MM/DD/YYYY}} x").startswith(
+        '"{{date:MM/DD/YYYY}}" would put "/" in the file name')
+    empty = " has an empty {{ }} — put a name between the braces, or take them out."
+    assert p("renamefile", "{{Download}}", "x {{ }} y") == "The new name" + empty
+    assert p("waitfile", "Download", r"C:\Scans\{{ }}*.pdf") == "The folder or pattern to watch" + empty
+    assert p("renamefile", "{{\t}}", "x") == "The file to rename" + empty
+    assert p("movefile", "{{ }}", r"C:\x") == "The file to move" + empty
+    assert p("movefile", "{{Download}}", r"C:\Clients\{{ }}") == "The folder to move it to" + empty
+    assert p("renamefile", "{{Download}}", "{{Client}} {{ }}") == "The new name" + empty
+    assert p("renamefile", "{{Download}}", "a {{\n}} b") == "The new name" + empty
+    assert p("renamefile", "{{ \x0b }}", "x") == "The file to rename" + empty
+    for bad in ("CON", "lpt1", "NUL.txt", "con .pdf", "CON.{{Client}}", "  CON"):
+        assert p("renamefile", "{{Download}}", bad) == \
+            "The new name isn't a valid file name — Windows reserves that name.", bad
+    for fine in ("CON{{Client}}", "{{Client}}", "Report.", ".pdf", "console", "{{ Selected_File }}",
+                 "{{clipboard}} W-2", "a" * 253 + "\U0001F600", "  " + "a" * 255 + "  ",
+                 "AU{{Client}}", "Au{{x}}.pdf", "CON\u3000", "\t{{Client}}\t", "{{a\tb}}"):
+        assert p("renamefile", "{{Download}}", fine) == "", fine
+    too_long = "The new name is too long — Windows allows at most 255 characters in a file name."
+    assert p("renamefile", "{{Download}}", "a" * 256) == too_long
+    assert p("renamefile", "{{Download}}", "a" * 254 + "\U0001F600") == too_long   # 256 UTF-16 units
+    assert p("renamefile", "{{Download}}", "a" * 255 + "\u3000") == too_long
+    refused = sum(1 for c in _FILE_STEP_CASES if p(*c))
+    assert 60 <= refused < len(_FILE_STEP_CASES), refused
+
+
+def test_file_step_validators_match_the_engine():
+    """The helpers behind the file steps, one corpus each, against the real
+    engine: WfFileNameProblem, WfIsFullPath, WfFolderProblem (+ the
+    normalised folder), WfSourcePathProblem, WfWaitfileSecs, WfDateFormat's
+    verdict, WfWhereParts and WfPathRootLen."""
+    names = ["CON", "con.pdf", "COM1.txt", "COM0", "LPT9", "CON .txt", "CONSOLE.pdf", "a.", "a ",
+             " a", "a/b", "a:b?", 'a"b', "a|b", "a\tb", "", "2025.11.10 Smith.pdf", ".x", "nul",
+             "Smith (2).pdf", "a\x7fb", "\u00e9t\u00e9.pdf"]
+    paths = ["C:\\x", "C:\\", r"\\srv\share\x", r"\\srv\share", "\\\\srv\\share\\", "C:x", "\\x",
+             "x\\y", "C:\\a\\..\\b", "C:\\a/b", "C:/x", "C:\\x\\", "C:\\a\\\\b", r"\\?\C:\x",
+             r"\\.\C:\x", r"\\srv", "", "C:\\Clients\\.hidden", "C:\\a b\\ c", "C:\\*.pdf",
+             "C:\\a\\b?", r"\\srv\share\..", "C:\\a\\...\\b", "c:\\Clients\\Smith", "C:\\a\\b.pdf:s",
+             "C:\\a\\ b.pdf", "C:\\a\\<b>.pdf", "C:\\a\\ \\b", "C:\\Clients\\ Smith . \\2025\\",
+             r"\\srv\share\ A \b.", "C:\\a\\nul", "C:\\a\\COM1.x", "C:\\a\\CON. ", "C:\\a\\.. .",
+             "C:\\a\\b\tc", "Clients\\Smith", "\\\\srv\\share\\\\x", "C:\\x\n", "C:\\..\n",
+             "C:\\a\\..\n\\b", "C:\\a\\.\r", "C:\\a\\..\r\\b", "C:\\a\\. . .", "C:\\a\\ . \\b",
+             "C:\\a\\.. . .\\b", "C:\\a\\. .x"]
+    secs = ["", "0", "0.5", ".5", "3600", "3601", "1e3", " 5", "\t5\t", "junk", "-5", "5.", "1,5",
+            "\u0665", "5\n", "0.0001", "3600.0000001", "007"]
+    dates = ["YYYY-MM-DD", "mm-dd-yyyy", "M/D/YY", "MMMM D, YYYY", "MMM", "", "YYYYMMDD",
+             "dd.mm.yyyy", "  YY  ", "Mm-Dd-yYyY", "D", "M", "YYYY_MM", "Client", "YYY", "HH:mm",
+             "MM-DD-YYYYx", "Time", "DDD", "MMMMM", "YYYYY", "Y", "ddd", "MMMMMM-DD", "\u00c9",
+             "MM\u00e9DD", "\tDD\t", "M M", "1234"]
+    wheres = ["", "*.pdf", "statement.pdf", "C:\\Scans", "C:\\Scans\\", "C:\\Scans\\*.pdf",
+              "C:\\*.pdf", '  "C:\\Scans\\st?.pdf"  ', "C:\\Scans\\{{Client}}", "Scans\\x",
+              r"\\srv\share\*.pdf", '"', '""', "\t*.pdf\t", "C:\\a*\\b"]
+    recs = ([["name", x] for x in names] + [["path", x] for x in paths]
+            + [["secs", x] for x in secs] + [["date", x] for x in dates]
+            + [["where", x] for x in wheres])
+    # Each answer in a try: a throw would be an error DIALOG (a hang), and is
+    # itself a disagreement worth seeing ("THROW").
+    got = _wf_probe(
+        "for r in recs {\n"
+        "    k := r[1], x := r[2]\n"
+        "    try {\n"
+        "    if (k = 'name')\n        cfEmit(WfFileNameProblem(x))\n"
+        "    else if (k = 'path') {\n"
+        "        t := WfFolderProblem(x, &norm)\n"
+        "        cfEmit(WfIsFullPath(x) ? 1 : 0, t, norm, WfSourcePathProblem(x), WfPathRootLen(x))\n"
+        "    } else if (k = 'secs') {\n"
+        "        v := WfWaitfileSecs(x, &e)\n        cfEmit(v + 0, e)\n"
+        "    } else if (k = 'date') {\n"
+        "        WfDateFormat(x, &ok)\n        cfEmit(ok ? 1 : 0)\n"
+        "    } else {\n"
+        "        w := WfWhereParts(x)\n        cfEmit(w.folder, w.pattern, w.downloads ? 1 : 0)\n"
+        "    }\n"
+        "    } catch\n        cfEmit('THROW')\n"
+        "}\n", recs)
+    assert len(got) == len(recs), (len(got), len(recs))
+    for (k, x), g in zip(recs, got):
+        if k == "name":
+            py = [vk.file_name_problem(x)]
+        elif k == "path":
+            tail, norm = vk.folder_problem(x)
+            py = ["1" if vk.is_full_path(x) else "0", tail, norm, vk.source_path_problem(x),
+                  str(vk.path_root_len(x))]
+        elif k == "secs":
+            v, e = vk.waitfile_secs(x)
+            if g != ["THROW"]:
+                g = [str(float(g[0])), g[1]]
+            py = [str(float(v)), e]
+        elif k == "date":
+            py = ["1" if vk.date_format_ok(x) else "0"]
+        else:
+            w = vk.where_parts(x)
+            py = [w["folder"], w["pattern"], "1" if w["downloads"] else "0"]
+        if (k, x) in _ENGINE_DIVERGES:
+            assert (g, py) == _ENGINE_DIVERGES[(k, x)], (k, x, g, py)
+            continue
+        assert g == py, f"{k} {x!r}: engine {g!r}, python {py!r}"
+    # the rules themselves
+    assert vk.file_name_problem("con.pdf") == "Windows reserves that name"
+    assert not vk.is_full_path("C:x") and vk.is_full_path(r"\\srv\share\x")
+    assert vk.folder_problem("C:\\Clients\\ Smith.") == ("", "C:\\Clients\\Smith")
+    assert vk.waitfile_secs("1e3")[1] and not vk.date_format_ok("DDD")
+
+
+def test_known_folder_shorten_matches_the_engine():
+    """known_folder_shorten (the writer's twin of WfKnownFolderShorten) on
+    the same paths, with the same three folders: Downloads is redirected to
+    a throwaway folder on BOTH sides; Documents and Desktop are read as
+    names only (never listed). The folders themselves must agree too."""
+    with tempfile.TemporaryDirectory() as d:
+        dl = str(Path(d) / "Dl Zz")
+        got = _wf_probe(
+            "cfEmit(WfDocumentsDir(), WfDesktopDir())\n"
+            "for r in recs\n    cfEmit(WfKnownFolderShorten(r[1]))\n",
+            [[x] for x in ("",)], prelude=f'wfDownloadsOverride := "{dl}"\n')
+        docs, desk = got[0]
+        assert [vk._known_folder(g) for _k, g, _n in vk._KNOWN_FOLDER_IDS[1:]] == [docs, desk], \
+            "the writer resolves Documents/Desktop where the engine does"
+        paths = ["", dl, dl + r"\x\y.pdf", dl.upper() + r"\x", dl + "\\", dl + r"2\x",
+                 docs + r"\Clients", desk, docs + "x", r"Q:\Elsewhere\x", r"{{downloads}}\x",
+                 " " + dl, desk.lower() + r"\A\B"]
+        got = _wf_probe("for r in recs\n    cfEmit(WfKnownFolderShorten(r[1]))\n",
+                        [[p] for p in paths], prelude=f'wfDownloadsOverride := "{dl}"\n')
+        with _patched(KNOWN_FOLDERS_OVERRIDE={"downloads": dl, "documents": docs, "desktop": desk}):
+            for p, (ahk,) in zip(paths, got):
+                assert vk.known_folder_shorten(p) == ahk, (p, ahk, vk.known_folder_shorten(p))
+            assert vk.known_folder_shorten(dl + r"\x") == r"{{downloads}}\x"
+            # a known folder inside another: the longest wins on both sides
+            with _patched(KNOWN_FOLDERS_OVERRIDE={"downloads": docs + r"\Downloads",
+                                                  "documents": docs, "desktop": desk}):
+                assert vk.known_folder_shorten(docs + r"\Downloads\a") == r"{{downloads}}\a"
+                assert vk.known_folder_shorten(docs + r"\Down\a") == r"{{documents}}\Down\a"
+        # A Downloads folder that is a drive or share ROOT is never shortened
+        # ("{{downloads}}\x" would mean "Q:\\x"), on both sides; and the
+        # folders compare the engine's way (StrLower: the Kelvin sign is not
+        # a K, so a folder named with K never matches a path spelled with it).
+        for root in ("Q:\\", r"\\srv\share"):
+            rpaths = [root.rstrip("\\") + r"\Clients\x", root, root.rstrip("\\")]
+            got = _wf_probe("for r in recs\n    cfEmit(WfKnownFolderShorten(r[1]))\n",
+                            [[p] for p in rpaths], prelude=f'wfDownloadsOverride := "{root}"\n')
+            with _patched(KNOWN_FOLDERS_OVERRIDE={"downloads": root, "documents": docs,
+                                                  "desktop": desk}):
+                for p, (ahk,) in zip(rpaths, got):
+                    assert vk.known_folder_shorten(p) == ahk == p, (p, ahk)
+        dlk = str(Path(d) / "Dl Kz")
+        kpaths = [dlk.replace("Kz", "\u212az") + r"\x", dlk.replace("Kz", "kz") + r"\x",
+                  dlk.replace("Dl", "D\u0130") + r"\x", dlk + "\U00010400"]
+        got = _wf_probe("for r in recs\n    cfEmit(WfKnownFolderShorten(r[1]))\n",
+                        [[p] for p in kpaths], prelude=f'wfDownloadsOverride := "{dlk}"\n')
+        with _patched(KNOWN_FOLDERS_OVERRIDE={"downloads": dlk, "documents": docs, "desktop": desk}):
+            for p, (ahk,) in zip(kpaths, got):
+                assert vk.known_folder_shorten(p) == ahk, (p, ahk, vk.known_folder_shorten(p))
+            assert vk.known_folder_shorten(kpaths[0]) == kpaths[0], "the Kelvin sign is not a K"
+            assert vk.known_folder_shorten(kpaths[1]) == r"{{downloads}}\x"
+
+
+def test_create_workflow_file_step_guards_and_paths():
+    """create_workflow's file-step guard is file_step_problem, prefixed
+    'Step N:'; good steps are stored as written, path fields expanded and a
+    literal Downloads / Documents / Desktop prefix stored as the built-in.
+    The known folders are throwaway ones (never the user's real folders)."""
+    ok = ("wait", "100", "", "")
+    for step in [("waitfile", "", "", ""), ("waitfile", "Download", r"C:\Scans\..\*.pdf", ""),
+                 ("waitfile", "Download", "*.pdf", "1e3"), ("renamefile", "{{selected_files}}", "x", ""),
+                 ("renamefile", "{{Download}}", "{{time}}", ""), ("renamefile", "{{Download}}", "a:b", ""),
+                 ("renamefile", "{{Download}}", "x", "create"), ("movefile", "{{Download}}", r"Clients\X", ""),
+                 ("movefile", "{{Download}}", r"C:\Clients\N/A", ""),
+                 ("movefile", "{{Download}}", r"C:\Clients", "yes"), ("movefile", "{{Download}}", "", "")]:
+        try:
+            vk.create_workflow("File Guard Zz", [ok, step])
+            assert False, f"must refuse {step}"
+        except vk.VoiceKitError as e:
+            assert str(e) == "Step 2: " + vk.file_step_problem(*step), (step, str(e))
+    with _sandbox(), tempfile.TemporaryDirectory() as kf, \
+            _patched(make_shortcut=lambda *a, **k: None, make_loop_shortcut=lambda *a, **k: "",
+                     validate_ahk=lambda *a, **k: (True, ""),
+                     KNOWN_FOLDERS_OVERRIDE={"downloads": kf + r"\Downloads",
+                                             "documents": kf + r"\Docs", "desktop": kf + r"\Desk"}):
+        steps = [("waitfile", "Download", kf + r"\DOWNLOADS\*.pdf", "30"),
+                 ("renamefile", "{{Download}}", "{{date:MM-DD-YYYY}} {{Client}} W-2", ""),
+                 ("movefile", "{{Download}}", kf + r"\Docs\Clients\{{Client}}", "create"),
+                 ("waitfile", "Scan", r"%TEMP%\Scans Zz", ""),
+                 ("movefile", "{{Scan}}", r"\\srv\share\{{Client}}", "")]
+        # The check reads a folder as GIVEN, before it is shortened to
+        # {{documents}}\...: a literal folder under Documents gets the full
+        # folder check like one anywhere else.
+        for bad, tail in ((kf + r"\Docs\Clients\..\x", "one of its folder names is only dots"),
+                          (kf + r"\Docs\Clients\CON", "Windows reserves one of its folder names")):
+            _raises(lambda: vk.create_workflow("File Bad Zz", [("movefile", "{{Download}}", bad, "")]),
+                    "Step 1: The folder to move it to isn't a valid folder — " + tail)
+        assert not vk._steps_file("FileBadZz").exists()
+        vk.create_workflow("File Steps Zz", steps)
+        got = vk.read_workflow("File Steps Zz")
+        tmp = vk.privacy.temp_dir().rstrip("\\")
+        assert [(s["type"], s["a"], s["b"], s["c"]) for s in got["steps"]] == [
+            ("waitfile", "Download", r"{{downloads}}\*.pdf", "30"),
+            ("renamefile", "{{Download}}", "{{date:MM-DD-YYYY}} {{Client}} W-2", ""),
+            ("movefile", "{{Download}}", r"{{documents}}\Clients\{{Client}}", "create"),
+            ("waitfile", "Scan", tmp + r"\Scans Zz", ""),
+            ("movefile", "{{Scan}}", r"\\srv\share\{{Client}}", "")], got["steps"]
+        assert got["inputs"] == ["Client"], got["inputs"]
+        # a capture command / run target is never rewritten (not auto-quoted there)
+        vk.create_workflow("Run Path Zz", [("run", kf + r"\Docs\a b.txt", "", "")])
+        assert vk.read_workflow("Run Path Zz")["steps"][0]["a"] == kf + r"\Docs\a b.txt"
+
+
+def test_file_step_tokens_expand_only_in_path_fields():
+    """A masked %TEMP%\\<dir#..> (what a response showed) as a movefile
+    folder or a waitfile folder is stored EXPANDED — a path to act on; the
+    same token in a renamefile's new name is refused (a name, never a path,
+    and read_workflow returns steps verbatim)."""
+    libs = tuple(p.name for p in (REAL_ROOT / "lib").glob("*.ahk"))
+    with _privacy_sandbox(libs=libs) as s, \
+            _patched(make_shortcut=lambda *a, **k: None, make_loop_shortcut=lambda *a, **k: "",
+                     KNOWN_FOLDERS_OVERRIDE={"downloads": str(s.prof / "Downloads"),
+                                             "documents": str(s.prof / "Documents"),
+                                             "desktop": str(s.prof / "Desktop")}):
+        inbox = s.temp / "Zebra Holdings Inbox"
+        inbox.mkdir()
+        shown = _pv(str(inbox))
+        assert "<dir#" in shown and "Zebra" not in shown, shown
+        shown_client = _pv(str(s.client))                 # under Documents
+        assert "<dir#" in shown_client, shown_client
+        vk.create_workflow("Token Files Zz", [
+            ("waitfile", "Download", shown + r"\*.pdf", ""),
+            ("movefile", "{{Download}}", shown, ""),
+            ("movefile", "{{Download}}", shown_client, "")])
+        st = vk.read_workflow("Token Files Zz")["steps"]
+        assert st[0]["b"] == str(inbox) + r"\*.pdf" and st[1]["b"] == str(inbox), st
+        assert st[2]["b"] == r"{{documents}}\Clients\Smith John", st
+        _raises(lambda: vk.create_workflow("Token Name Zz", [
+            ("renamefile", "{{Download}}", shown.rsplit("\\", 1)[-1], "")]),
+            "privacy token", "renamefile")
+        assert not vk._steps_file("TokenNameZz").exists()
 
 
 # One bridge map for both implementations of the module-step lookup
@@ -955,7 +1607,7 @@ def test_builtin_tools_match_ahk():
             'for k in VkBuiltinTools()\n    s .= "B|" k "`n"\n'
             'for k in VkEditableTools()\n    s .= "E|" k "`n"\n'
             's .= "caseless|" VkDeleteProtected("askai") VkDeleteProtected("SPLITPAGES")'
-            ' VkDeleteProtected("MorningTabs") "`n"\n'
+            ' VkDeleteProtected("MorningTabs") VkDeleteProtected("sortFILES") "`n"\n'
             'f := FileOpen(A_Args[1], "w", "UTF-8-RAW"), f.Write(s), f.Close()',
             str(out))
         rows = [ln.split("|", 1) for ln in out.read_text(encoding="utf-8").splitlines() if ln]
@@ -966,7 +1618,321 @@ def test_builtin_tools_match_ahk():
         assert both == vk._DELETE_PROTECTED_LOWER, (sorted(both), sorted(vk._DELETE_PROTECTED_LOWER))
         assert "splitpages" in both and "splitpages" not in vk._BUILTINS_LOWER, \
             "Split Pages is delete-protected but stays editable"
-        assert dict(rows)["caseless"] == "110", dict(rows)["caseless"]
+        assert "sortfiles" in both and "sortfiles" not in vk._BUILTINS_LOWER, \
+            "Sort Files is delete-protected but stays editable"
+        assert "SortFiles" in editable and "SortFiles" not in builtins, rows
+        assert dict(rows)["caseless"] == "1101", dict(rows)["caseless"]
+
+
+def test_editable_tools_list_as_raw_scripts_and_refuse_delete():
+    """Split Pages and Sort Files are shipped, hand-written tools: listed as
+    raw scripts (their '; About:' header line must not make them look like a
+    no-code opener or a workflow stub), readable, and refused by
+    delete_automation with the note that they can still be changed."""
+    with _sandbox() as d:
+        for base in ("SplitPages", "SortFiles"):
+            shutil.copyfile(REAL_ROOT / "macros" / f"{base}.ahk", d / "macros" / f"{base}.ahk")
+        listing = {e["base"]: e for e in vk.list_automations()["launch_macros"]}
+        for base, about in (("SplitPages", "About: splits the PDF you select"),
+                            ("SortFiles", "About: files the documents you select into folders")):
+            e = listing[base]
+            assert e["kind"] == "raw_script" and "opens" not in e, e
+            assert about in e.get("description", ""), e
+            src = vk.read_macro_source(vk.space_out(base))
+            assert src["kind"] == "raw_script", src["kind"]
+            try:
+                vk.delete_automation(vk.space_out(base), "launch_macro")
+                assert False, f"deleting {base} must be refused"
+            except vk.VoiceKitError as err:
+                assert "part of VoiceKit itself" in str(err) and \
+                    "can still be changed with update_macro / edit_macro" in str(err), err
+            assert (d / "macros" / f"{base}.ahk").exists()
+        assert "SortFiles" not in [t["base"] for t in vk.list_automations()["voicekit_tools"]]
+
+
+def _build_must_list() -> list[str]:
+    """The paths in build\\Build-Installer.ps1's must-exist check (the
+    `foreach ($must in ...)` list that aborts the build when one is missing)."""
+    text = (REAL_ROOT / "build" / "Build-Installer.ps1").read_text(encoding="utf-8-sig")
+    m = re.search(r"foreach \(\$must in (.*?)\) \{", text, re.S)
+    assert m, "the must-exist list wasn't found in Build-Installer.ps1"
+    return re.findall(r"'([^']+)'", m.group(1))
+
+
+def test_build_must_list():
+    """Every file the installer build insists on is really in the tree (an
+    entry that isn't there aborts every build), apart from the ones the
+    build itself makes: the bundled interpreter, the installer it copies in
+    from build\\, and the stamped VERSION. And the files Sort Files, the
+    recorder's libraries and Split Pages need are on the list."""
+    must = _build_must_list()
+    made_at_build = {"AutoHotkey64.exe", "Install-VoiceKit.cmd", "VERSION"}
+    missing = [p for p in must if p not in made_at_build and not (REAL_ROOT / p).is_file()]
+    assert not missing, f"the build would abort: not in the tree: {missing}"
+    assert (REAL_ROOT / "build" / "Install-VoiceKit.cmd").is_file()
+    for p in ("macros\\SortFiles.ahk", "lib\\SortRules.ahk", "lib\\pdf_match.py",
+              "lib\\RecTidy.ahk", "lib\\RecReview.ahk", "lib\\RecFiles.ahk", "lib\\split_pdf.py"):
+        assert p in must, f"{p} isn't on the build's must-exist list"
+    # Every lib\ file a listed script #Includes (and what those include in
+    # turn) is listed too: a package without one has a tool that won't load.
+    inc_re = re.compile(r'(?im)^[ \t]*#Include\s+"(\*i\s+)?%A_(ScriptDir|LineFile)%\\(.*?)"')
+    # (hotkeys\ is left out: its index names the per-user modules, which the
+    # master's preflight handles.)
+    todo, seen, unlisted = [p for p in must if p.lower().endswith(".ahk")
+                            and not p.lower().startswith("hotkeys\\")], set(), []
+    while todo:
+        p = todo.pop()
+        if p in seen or not (REAL_ROOT / p).is_file():
+            continue
+        seen.add(p)
+        folder = p.split("\\")[:-1]
+        for opt, var, rel in inc_re.findall((REAL_ROOT / p).read_text(encoding="utf-8-sig")):
+            if opt:
+                continue                                  # optional (*i): the per-user index
+            # %A_ScriptDir% is the script's folder; %A_LineFile% is the file
+            # itself, so its first ".." is that same folder.
+            parts = folder + rel.split("\\")[1 if var == "LineFile" else 0:]
+            out = []
+            for part in parts:
+                if part == "..":
+                    out.pop()
+                elif part:
+                    out.append(part)
+            target = "\\".join(out)
+            if target not in must:
+                unlisted.append(f"{target} (included by {p})")
+            todo.append(target)
+    assert not unlisted, f"included but not on the must-exist list: {unlisted}"
+    # The build packs what git TRACKS. A listed file git doesn't track yet
+    # aborts the real build; said here (not failed: a new file is tracked by
+    # the maintainer when it ships) so it is never a surprise.
+    try:
+        r = subprocess.run(["git", "ls-files", "--", *[p.replace("\\", "/") for p in must]],
+                           cwd=REAL_ROOT, capture_output=True, text=True, timeout=30)
+        tracked = {ln.replace("/", "\\") for ln in r.stdout.splitlines()} if r.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        tracked = None
+    if tracked is not None:
+        untracked = [p for p in must if p not in made_at_build and p not in tracked]
+        if untracked:
+            print(f"      NOTE: not tracked by git yet, so a build would abort: {untracked}")
+
+
+def _installer_keep_block() -> str:
+    """The part of build\\Install-VoiceKit.cmd that keeps the user's copy of an
+    editable tool before the package is copied over it."""
+    text = (REAL_ROOT / "build" / "Install-VoiceKit.cmd").read_text(encoding="ascii")
+    m = re.search(r'(?ms)^set "KEEPFAIL="\r?$.*?^if defined KEEPFAIL goto :keepfail\r?$', text)
+    assert m, "the edited-tool backup wasn't found in Install-VoiceKit.cmd"
+    assert m.start() < text.index("robocopy "), "the backup must run before the copy"
+    return m.group(0)
+
+
+def test_installer_keeps_an_edited_tool():
+    """An upgrade copies the shipped Split Pages / Sort Files over the
+    installed ones (robocopy replaces a file that differs). Before it does,
+    Install-VoiceKit.cmd keeps an installed copy that differs from the
+    shipped one as logs\\macro-backups\\<Name>.prev.ahk — the previous
+    version read_macro_source(previous=True) shows — so the user's edits (or
+    their own macro of that name) can be put back. The block is lifted and run
+    against throwaway folders: the installer itself never runs."""
+    block = _installer_keep_block()
+    tools = re.search(r"for %%N in \(([^)]*)\)", block).group(1).split()
+    assert {t.lower() for t in tools} == vk._DELETE_PROTECTED_LOWER - vk._BUILTINS_LOWER, \
+        f"the installer's tool list {tools} isn't the editable tools"
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        src, tgt = Path(tmp) / "pkg dir", Path(tmp) / "install dir"
+        for d in (src / "macros", tgt / "macros"):
+            d.mkdir(parents=True)
+        wrapper = Path(tmp) / "keep.cmd"
+        wrapper.write_bytes(("@echo off\r\nsetlocal enableextensions\r\n"
+                             f'set "SRC={src}"\r\nset "TARGET={tgt}"\r\n'
+                             + block.replace("\r\n", "\n").replace("\n", "\r\n") +
+                             "\r\necho KEPT\r\nexit /b 0\r\n:keepfail\r\necho KEEPFAIL\r\nexit /b 1\r\n"
+                             ).encode("ascii"))
+
+        def run():
+            r = subprocess.run(["cmd", "/d", "/c", str(wrapper)], capture_output=True,
+                               text=True, timeout=60)
+            return r.stdout.strip()
+
+        backups = tgt / "logs" / "macro-backups"
+        shipped = b"; shipped Sort Files\nx := 2\n"
+        (src / "macros" / "SortFiles.ahk").write_bytes(shipped)
+        (src / "macros" / "SplitPages.ahk").write_bytes(b"; shipped Split Pages\n")
+        assert run() == "KEPT" and not backups.exists(), "a fresh install has nothing to keep"
+        edited = b"; Sort Files, changed by the user for Zebra Holdings\nx := 1\n"
+        (tgt / "macros" / "SortFiles.ahk").write_bytes(edited)
+        (tgt / "macros" / "SplitPages.ahk").write_bytes(b"; shipped Split Pages\n")
+        assert run() == "KEPT"
+        assert (backups / "SortFiles.prev.ahk").read_bytes() == edited, "the edited tool wasn't kept"
+        assert not (backups / "SplitPages.prev.ahk").exists(), "an unchanged tool needs no copy"
+        assert (tgt / "macros" / "SortFiles.ahk").read_bytes() == edited, "the block itself copies nothing in"
+        # An older backup is replaced by the newer edit.
+        edited2 = b"; changed again\n"
+        (tgt / "macros" / "SortFiles.ahk").write_bytes(edited2)
+        assert run() == "KEPT" and (backups / "SortFiles.prev.ahk").read_bytes() == edited2
+        # A backup that can't be written stops the install before the copy.
+        shutil.rmtree(backups)
+        backups.write_bytes(b"a file where the folder should be")
+        assert run() == "KEEPFAIL", "a failed backup must stop the install"
+
+
+def test_tool_names_refused_and_delete_protection_is_for_the_tool():
+    """Delete protection is for the tool's script in macros\\ (lib\\_Common.ahk
+    DeleteMacroArtifacts / DeleteWorkflowArtifacts): a hotkey module named
+    Sort Files is the user's own and deletes; a workflow named like a tool
+    loses its own steps and loop entry while the tool, its entry and its
+    companion hotkey stay. And no new launch macro, AI action or workflow
+    may take a tool's name, whether or not the tool's file is there (the
+    next upgrade copies the tool over it)."""
+    with _sandbox() as d:
+        for name in ("Sort Files", "SORT FILES", "split pages"):
+            for make in (lambda n: vk.create_workflow(n, [["wait", "100", "", ""]]),
+                         lambda n: vk.create_launch_macro(n, opens="notepad.exe"),
+                         lambda n: vk.create_ai_action(n, "Fix the grammar.")):
+                try:
+                    make(name)
+                    assert False, f"{name!r} must be refused (no tool file in the sandbox)"
+                except vk.VoiceKitError as e:
+                    assert "is the name of one of VoiceKit's own tools" in str(e), e
+        assert not list((d / "macros").iterdir()) and not list((d / "workflows").iterdir())
+        assert not list((d / "startmenu").iterdir())
+        # A hotkey module of that name is the user's and can be deleted.
+        hk = d / "hotkeys"
+        (hk / "SortFiles.ahk").write_text("; the user's module\n", encoding="utf-8")
+        (hk / "_index.ahk").write_text(
+            '#Requires AutoHotkey v2.0\n#Include "%A_ScriptDir%\\hotkeys\\SortFiles.ahk"\n',
+            encoding="utf-8")
+        (d / "bridge-map.txt").write_text(
+            "Ctrl+Alt+Shift+A|sort files|hotkeys\\SortFiles.ahk|2026-11-11\n", encoding="utf-8")
+        vk.delete_automation("Sort Files", "hotkey_module")
+        assert not (hk / "SortFiles.ahk").exists()
+        assert "SortFiles" not in (d / "bridge-map.txt").read_text(encoding="utf-8")
+        # A workflow of that name: its own files go, the tool stays.
+        tool = d / "macros" / "SortFiles.ahk"
+        tool.write_text("; the tool\n", encoding="utf-8")
+        (d / "workflows" / "SortFiles.steps.txt").write_text("; wf\nwait|100||\n", encoding="utf-8")
+        (d / "workflows" / "SortFiles.inputs.csv").write_text("x\n", encoding="utf-8")
+        sm = d / "startmenu"
+        (sm / "Sort Files.lnk").write_bytes(b"x")
+        (sm / "loop Sort Files.lnk").write_bytes(b"x")
+        got = vk.delete_automation("SORT FILES", "workflow")
+        assert tool.exists() and (sm / "Sort Files.lnk").exists(), got
+        assert not (d / "workflows" / "SortFiles.steps.txt").exists()
+        assert not (d / "workflows" / "SortFiles.inputs.csv").exists()
+        assert not (sm / "loop Sort Files.lnk").exists(), got
+        try:
+            vk.delete_automation("Sort Files", "workflow")
+            assert False, "no workflow is left to delete"
+        except vk.VoiceKitError as e:
+            assert "No workflow named" in str(e), e
+        assert tool.exists() and (sm / "Sort Files.lnk").exists()
+        for t in ("launch_macro", "ai_action"):
+            try:
+                vk.delete_automation("Sort Files", t)
+                assert False, f"the tool must not be deleted as {t}"
+            except vk.VoiceKitError as e:
+                assert "part of VoiceKit itself" in str(e), e
+        assert tool.exists()
+
+
+def test_new_workflow_refuses_a_taken_loop_entry():
+    """Creating workflow 'Smith' makes 'loop Smith.lnk'. When that entry
+    already exists for something else, a NEW workflow is refused and nothing
+    changes (it used to be overwritten, so 'open loop smith' quietly ran the
+    new workflow). A replace keeps its own loop entry as before.
+    NewAutomation.ahk NewWorkflowFiles refuses the same
+    (tests\\newautomation-cards-selftest.ahk)."""
+    with _sandbox(libs=tuple(p.name for p in (REAL_ROOT / "lib").glob("*.ahk"))) as d:
+        sm = d / "startmenu"
+        (sm / "loop Smith.lnk").write_bytes(b"x")
+        try:
+            vk.create_workflow("Smith", [["wait", "100", "", ""]])
+            assert False, "a taken loop entry must be refused"
+        except vk.VoiceKitError as e:
+            assert '"open loop Smith" is already taken' in str(e), e
+        assert (sm / "loop Smith.lnk").read_bytes() == b"x"
+        assert not (d / "workflows" / "Smith.steps.txt").exists() and not (d / "macros" / "Smith.ahk").exists()
+        assert not (sm / "Smith.lnk").exists()
+        got = vk.create_workflow("James", [["wait", "100", "", ""]])
+        again = vk.create_workflow("James", [["wait", "200", "", ""]])
+        assert again["replaced"] and (sm / "loop James.lnk").exists(), (got, again)
+
+
+def _shortcut_fields(lnk: Path, root: Path) -> tuple:
+    """(target, arguments, working dir) of a .lnk, with the VoiceKit root
+    written as <root> so two sandboxes compare equal."""
+    r = vk._run_powershell(
+        "$s=(New-Object -ComObject WScript.Shell).CreateShortcut(" + vk._ps_quote(str(lnk)) + ");"
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+        "$s.TargetPath; $s.Arguments; $s.WorkingDirectory")
+    lines = r.stdout.splitlines()
+    return tuple(ln.replace(str(root), "<root>") for ln in lines[:3])
+
+
+def test_new_workflow_files_match_the_writer():
+    """New Automation's Rename Selected Files card writes its workflow with
+    NewWorkflowFiles (macros\\NewAutomation.ahk). Lifted into a child and run
+    against a sandbox root, it must leave what create_workflow leaves for the
+    same name, steps and date: the steps file and the stub byte for byte, the
+    two Start Menu entries pointing the same way, and the same created.log
+    line. A text step with a pipe, a percent sign and a line break rides along
+    to prove the encoding agrees too."""
+    date = "2031-02-03"
+    phrase = "Zebra Holdings Rename 9"
+    steps = [("renamefile", "{{selected_file}}", "{{date}} {{Client}} 100% %7C {{file_name}}", ""),
+             ("text", "a|b%c\nsecond line", "", "")]
+    src = (REAL_ROOT / "macros" / "NewAutomation.ahk").read_text(encoding="utf-8-sig")
+    m = re.search(r"(?ms)^NewWorkflowFiles\(.*?^\}", src)
+    assert m, "NewWorkflowFiles wasn't found in NewAutomation.ahk"
+    libs = tuple(p.name for p in (REAL_ROOT / "lib").glob("*.ahk"))
+    with _sandbox(libs=libs) as d:
+        ahk_root, ahk_sm = d / "ahk-root", d / "ahk-startmenu"
+        for sub in ("macros", "workflows", "logs", "lib"):
+            (ahk_root / sub).mkdir(parents=True)
+        for lib in libs:
+            shutil.copyfile(REAL_ROOT / "lib" / lib, ahk_root / "lib" / lib)
+        cases, out = d / "nwf-cases.txt", d / "nwf-out.txt"
+        cases.write_bytes("\x1e".join([phrase, vk.to_base(phrase), date] +
+                                      ["\x1f".join(s) for s in steps]).encode("utf-8"))
+        child = d / "nwf-probe.ahk"
+        child.write_text(
+            "#Requires AutoHotkey v2.0\n#SingleInstance Off\n#NoTrayIcon\n"
+            f'#Include "{ahk_root / "lib" / "_Common.ahk"}"\n'
+            f'#Include "{ahk_root / "lib" / "Workflow.ahk"}"\n'
+            + m.group(0) + "\n"
+            "VoiceMacrosDir(A_Args[3])\n"
+            'recs := StrSplit(FileRead(A_Args[1], "UTF-8"), Chr(0x1E))\n'
+            "steps := []\n"
+            "loop recs.Length - 3 {\n"
+            "    f := StrSplit(recs[A_Index + 3], Chr(0x1F))\n"
+            "    steps.Push([f[1], f[2], f[3], f[4]])\n"
+            "}\n"
+            "ok := NewWorkflowFiles(A_Args[2], recs[2], recs[1], steps, &err, recs[3])\n"
+            'h := FileOpen(A_Args[4], "w", "UTF-8-RAW"), h.Write(ok ? "OK" : "ERR|" err), h.Close()\n'
+            "ExitApp(0)\n", encoding="utf-8")
+        r = subprocess.run([vk.AHK_EXE, "/ErrorStdOut", str(child), str(cases), str(ahk_root),
+                            str(ahk_sm), str(out)], capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert out.read_text(encoding="utf-8") == "OK", out.read_text(encoding="utf-8")
+        with _patched(_today=lambda: date):
+            got = vk.create_workflow(phrase, [list(s) for s in steps])
+        base = vk.to_base(phrase)
+        disp = vk.space_out(base)
+        for rel in (f"workflows\\{base}.steps.txt", f"macros\\{base}.ahk"):
+            a, p = (ahk_root / rel).read_bytes(), (d / rel).read_bytes()
+            assert a == p, f"{rel} differs:\n--- AHK ---\n{a!r}\n--- Python ---\n{p!r}"
+            assert a.startswith(b"\xef\xbb\xbf") and b"\r" not in a, rel
+        for name in (f"{disp}.lnk", f"loop {disp}.lnk"):
+            a = _shortcut_fields(ahk_sm / name, ahk_root)
+            p = _shortcut_fields(Path(vk.VOICE_MACROS) / name, d)
+            assert a == p and len(a) == 3 and a[0], (name, a, p)
+        strip = lambda f: [ln.split(" | ", 1)[1] for ln in
+                           f.read_text(encoding="utf-8-sig").splitlines() if " | " in ln]
+        assert strip(ahk_root / "logs" / "created.log") == strip(d / "logs" / "created.log") \
+            == [f"workflow | {phrase} | workflows\\{base}.steps.txt"]
+        assert got["voice_phrase"] == f"open {disp}"
 
 
 def test_snippet_abbrev_backtick_is_refused():
@@ -1090,8 +2056,8 @@ def test_tool_named_workflow_delete_keeps_the_tools_companion():
     """A legacy workflow saved under a tool's name shares the tool's base, so
     retiring 'its' companion hotkey would take the TOOL's shipped one
     (RecordMySteps.hotkey.ahk, ^!+W). AHK DeleteWorkflowArtifacts skips the
-    retire for a tool; the writer refuses the whole delete for a tool name
-    before touching anything — either way the companion must survive."""
+    retire for a tool, and so does the writer: the workflow's own steps go,
+    the tool's companion hotkey stays."""
     with _sandbox() as d:
         comp = d / "hotkeys" / "RecordMySteps.hotkey.ahk"
         comp.write_text("; companion\n", encoding="utf-8")
@@ -1101,11 +2067,8 @@ def test_tool_named_workflow_delete_keeps_the_tools_companion():
             '#Include "%A_ScriptDir%\\hotkeys\\RecordMySteps.hotkey.ahk"\n', encoding="utf-8")
         steps = d / "workflows" / "RecordMySteps.steps.txt"
         steps.write_text("wait|100||\n", encoding="utf-8")
-        try:
-            vk.delete_automation("Record My Steps", "workflow")
-            assert False, "a tool-named workflow delete must be refused"
-        except vk.VoiceKitError as e:
-            assert "part of VoiceKit" in str(e), e
+        vk.delete_automation("Record My Steps", "workflow")
+        assert not steps.exists(), "the workflow's own steps file goes"
         assert comp.exists() and line in (d / "bridge-map.txt").read_text(encoding="utf-8")
         assert "RecordMySteps.hotkey.ahk" in (d / "hotkeys" / "_index.ahk").read_text(
             encoding="utf-8"), "the companion's include must stay wired"
@@ -5609,7 +6572,7 @@ def test_run_automation_test_mode_refusals():
                     (lambda: vk.run_automation("loop Plain Zz", test=True), "can't be test-run"),
                     (lambda: vk.run_automation("Workflow Studio", test=True), "editor window"),
                     (lambda: vk.run_automation("Ask AI", test=True), "VoiceKit's own tools"),
-                    (lambda: vk.run_automation("Ask Zz", test=True), "asks for input (Customer)"),
+                    (lambda: vk.run_automation("Ask Zz", test=True), "has inputs (Customer)"),
                     (lambda: vk.run_automation("Warn Zz", test=True),
                      "has a #Warn directive (line "),
             ]:
@@ -5624,6 +6587,297 @@ def test_run_automation_test_mode_refusals():
     assert vk._warn_dialog_line("#Warn All") and not vk._warn_dialog_line("; #Warn")
     assert not vk._warn_dialog_line("#Warn All, StdOut\n#Warn VarUnset, Off")
     assert not vk._warn_dialog_line("#Warn All, OutputDebug ; quiet")
+
+
+def test_selection_file_changers_are_refused_over_mcp():
+    """A workflow that takes the File Explorer selection AND renames or moves
+    files must never be run from here on the live selection: a batch, a loop,
+    its companion hotkey, and a run (test or plain) with no fixture in args
+    would act on whatever the user happens to have selected. Each refusal
+    points at a fixture (test=True / dry_run=True) or the user's voice — and
+    never steers to run_workflow_batch; with inputs, the fixture route goes
+    through a copy whose inputs are set steps. A source batch's dry run
+    (it launches nothing) is a preview and allowed. A workflow whose
+    selection name is its OWN value, or that only reads the selection, is
+    untouched; a {{Name}} input from the wider rule feeds a batch like an
+    ask label does."""
+    with _sandbox(libs=_TEST_WF_LIBS) as d:
+        def mk(base, *lines):
+            (d / "workflows" / f"{base}.steps.txt").write_text(
+                "; probe\n" + "\n".join(lines) + "\n", encoding="utf-8")
+            (d / "macros" / f"{base}.ahk").write_text("; stub\n", encoding="utf-8")
+        mk("RenSelZz", "renamefile|{{selected_file}}|{{Client}} W-2|")
+        mk("RenFixedZz", "renamefile|{{ Selected_File }}|Fixed Name|")
+        mk("MoveAllZz", "text|{{selected_files}}||", "movefile|{{Download}}|C:\\x|")
+        mk("OwnSelZz", "set|selected_file|C:\\x\\a.pdf|", "renamefile|{{selected_file}}|New|")
+        mk("ReadSelZz", "text|{{selected_file}}||")
+        mk("AskOnlyZz", "text|{{Client}}||")
+        (d / "bridge-map.txt").write_text(
+            "Ctrl+Alt+Shift+F|open ren fixed zz|hotkeys\\RenFixedZz.hotkey.ahk|2026-11-10\n"
+            "Ctrl+Alt+Shift+G|open read sel zz|hotkeys\\ReadSelZz.hotkey.ahk|2026-11-10\n",
+            encoding="utf-8")
+        fx = d / "fixture.pdf"
+        fx.write_bytes(b"%PDF fixture")
+        rows_csv = d / "rows.csv"
+        rows_csv.write_text("Client\nSmith\n", encoding="utf-8")
+        launched: list = []
+
+        def fake_launch(cmd, launched_as, file, wait, cwd=None, tokens=()):
+            launched.append(cmd)
+            return {"launched": launched_as, "file": file, "finished": False, "note": ""}
+
+        def fake_test(macro, argv, *a, **k):
+            launched.append([str(macro), *argv])
+            return {"launched": "test", "finished": False, "note": ""}
+        pressed: list = []
+        with _patched(_launch_and_report=fake_launch, _test_run=fake_test,
+                      _ahk_processes=lambda: [], _ahk_script_running=lambda *a, **k: False,
+                      _await_master_after_restart=lambda: True,
+                      _run_inline_ahk=lambda code: pressed.append(code)):
+            refusals = [
+                (lambda: vk.run_workflow_batch("Move All Zz", [{"x": "1"}]), "a batch"),
+                (lambda: vk.run_automation("loop Ren Fixed Zz"), "a loop started from here"),
+                (lambda: vk.run_automation("loop Ren Fixed Zz", test=True), "a loop started from here"),
+                (lambda: vk.run_automation("loop Ren Fixed Zz", args=[str(fx)]),
+                 "a loop started from here"),
+                (lambda: vk.run_automation("Ren Fixed Zz", test=True), "a test run without args"),
+                (lambda: vk.run_automation("Ren Fixed Zz"), "a run started from here without args"),
+                (lambda: vk.run_automation("Ren Fixed Zz", wait_seconds=5),
+                 "a run started from here without args"),
+                (lambda: vk.press_hotkey("Ren Fixed Zz"),
+                 "pressing its hotkey (Ctrl+Alt+Shift+F) from here"),
+            ]
+            for call, how in refusals:
+                e = _raises(call, "uses the file selected in File Explorer and renames or moves "
+                            "files", f"so {how} would", "test=True", "args=", "dry_run=True")
+                assert "run_workflow_batch" not in e, e
+                # The voice route: one phrase, and "one by one" only for a
+                # workflow that takes one file at a time.
+                one = "Move All" not in e
+                assert ("selects them in File Explorer and says 'open " in e
+                        and ("it asks once, then does them one by one" in e) == one
+                        and "open loop" not in e), e
+            assert not pressed, pressed
+            # With inputs, the fixture route is a copy whose inputs are set
+            # steps — and no dry run is offered: it would be refused too.
+            e = _raises(lambda: vk.run_workflow_batch("Ren Sel Zz", [{"Client": "Smith"}]),
+                        "a batch would", "make a copy whose inputs are set steps",
+                        "run_automation('<copy>'", "test=True", "says 'open Ren Sel Zz' (with several")
+            assert "run_automation('Ren Sel Zz', args" not in e and "dry_run" not in e, e
+            # A source batch's dry run launches nothing: a preview, allowed,
+            # and it says a real run would be refused.
+            prev = vk.run_workflow_batch("Ren Sel Zz", source=str(rows_csv), dry_run=True)
+            assert prev["launched"] is False and "A real run would be refused" in prev["note"], prev
+            _raises(lambda: vk.run_workflow_batch("Ren Sel Zz", source=str(rows_csv)), "a batch")
+            # Inputs AND a selection change: the inputs refusal must not offer a batch.
+            e = _raises(lambda: vk.run_automation("Ren Sel Zz", test=True), "has inputs (Client)",
+                        "A batch isn't the way either")
+            assert "run_workflow_batch" not in e, e
+            # Several files for a singular workflow: refused, as before.
+            _raises(lambda: vk.run_automation("Ren Fixed Zz", args=[str(fx), str(fx)]),
+                    "exactly one file", "2 arguments")
+            assert not launched, launched
+            # Allowed: a fixture in args, under test=True or not; a dry run
+            # (its file steps are logged, not done); a workflow whose
+            # selected_file is its own value; the companion of a workflow
+            # that only reads the selection.
+            vk.run_automation("Ren Fixed Zz", test=True, args=[str(fx)])
+            vk.run_automation("Ren Fixed Zz", dry_run=True)
+            vk.run_automation("Ren Fixed Zz", args=[str(fx)])
+            vk.run_automation("loop Own Sel Zz")
+            vk.run_automation("Own Sel Zz", test=True)
+            vk.run_automation("loop Read Sel Zz")
+            assert len(launched) == 6, launched
+            vk.press_hotkey("Read Sel Zz")
+            assert len(pressed) == 1 and "^!+g" in pressed[0], pressed
+            # A wider-rule input: refused under test=True WITH the batch offer,
+            # and a batch row answers it.
+            _raises(lambda: vk.run_automation("Ask Only Zz", test=True), "has inputs (Client)",
+                    "run_workflow_batch('Ask Only Zz'")
+            vk.run_workflow_batch("Ask Only Zz", [{"client": "Smith"}])
+            assert "LoopRunner.ahk" in str(launched[-1][1]), launched[-1]
+            _raises(lambda: vk.run_workflow_batch("Read Sel Zz", [{"x": "1"}]), "has no inputs",
+                    "no {{Name}} that no step sets")
+    # The rule itself, on read_workflow dicts.
+    st = lambda *ss: [{"type": t, "a": a, "b": b, "c": ""} for t, a, b in ss]  # noqa: E731
+    assert vk._changes_selected_files(st(("movefile", "{{selected_file}}", r"C:\x")))
+    assert vk._changes_selected_files(st(("run", "x {{selected_files}}", ""), ("renamefile", "{{D}}", "n")))
+    assert not vk._changes_selected_files(st(("keys", "{{selected_file}}", ""), ("text", "x", "")))
+    assert not vk._changes_selected_files(st(("ask", "Selected_File", ""),
+                                             ("renamefile", "{{selected_file}}", "n")))
+    assert vk._selection_usage(st(("keys", "{{selected_file}}", ""))) == (True, False), \
+        "every substituted field counts for the selection, the input exceptions don't apply"
+
+
+def test_refusal_advice_is_a_call_that_is_allowed():
+    """A refusal tells an AI caller what to do instead, and the caller acts
+    on it — so each call a file-step refusal advises is MADE here and must
+    be allowed, and the advice a refusal no longer gives (a dry run of a
+    workflow with inputs) must really be refused. Covers the selection
+    refusal (with and without inputs) and the Downloads test refusal (with
+    and without inputs). Launches are stubbed: nothing runs."""
+    with _sandbox(libs=_TEST_WF_LIBS) as d:
+        def mk(base, *lines):
+            (d / "workflows" / f"{base}.steps.txt").write_text(
+                "; probe\n" + "\n".join(lines) + "\n", encoding="utf-8")
+            (d / "macros" / f"{base}.ahk").write_text("; stub\n", encoding="utf-8")
+        inbox = d / "Inbox"
+        inbox.mkdir()
+        mk("RenFixedZz", "renamefile|{{selected_file}}|Fixed Name|")
+        mk("RenSelZz", "renamefile|{{selected_file}}|{{Client}} W-2|")
+        mk("RenSelCopyZz", "set|Client|Smith|", "renamefile|{{selected_file}}|{{Client}} W-2|")
+        mk("DlRenZz", "waitfile|Download||1", "renamefile|{{Download}}|James Statement|")
+        mk("DlRenCopyZz", f"waitfile|Download|{inbox}\\*.pdf|1",
+           "renamefile|{{Download}}|James Statement|")
+        mk("DlAskZz", "waitfile|Download||1", "renamefile|{{Download}}|{{Client}} Statement|")
+        mk("DlAskCopyZz", "set|Client|Smith|", f"waitfile|Download|{inbox}\\*.pdf|1",
+           "renamefile|{{Download}}|{{Client}} Statement|")
+        # The selection AND a wait in Downloads: a test run of it is refused
+        # on both counts, so its advice may name only a dry run or a copy
+        # that watches %TEMP% (with set steps when it has inputs).
+        sel_dl = ("renamefile|{{selected_file}}|Fixed Name|", "waitfile|Download||1",
+                  r"movefile|{{Download}}|C:\Zz Never|")
+        mk("SelDlZz", *sel_dl)
+        mk("SelDlCopyZz", sel_dl[0], f"waitfile|Download|{inbox}\\*.pdf|1", sel_dl[2])
+        mk("SelDlAskZz", "renamefile|{{selected_file}}|{{Client}} W-2|", *sel_dl[1:])
+        mk("SelDlAskCopyZz", "set|Client|Smith|", "renamefile|{{selected_file}}|{{Client}} W-2|",
+           f"waitfile|Download|{inbox}\\*.pdf|1", sel_dl[2])
+        fx = d / "Zebra Holdings.pdf"
+        fx.write_bytes(b"%PDF fixture")
+        launched: list = []
+
+        def fake_launch(cmd, launched_as, file, wait, cwd=None, tokens=()):
+            launched.append(cmd)
+            return {"launched": launched_as, "file": file, "finished": False, "note": ""}
+
+        def fake_test(macro, argv, *a, **k):
+            launched.append([str(macro), *argv])
+            return {"launched": "test", "finished": False, "note": ""}
+
+        def allowed(call):
+            n = len(launched)
+            call()
+            assert len(launched) == n + 1, "the advised call must launch"
+        with _patched(_launch_and_report=fake_launch, _test_run=fake_test,
+                      _ahk_processes=lambda: [], _ahk_script_running=lambda *a, **k: False,
+                      _attach_outcome=lambda r, *a, **k: r):
+            # The selection refusal, no inputs: a fixture under test=True, or a dry run.
+            e = _raises(lambda: vk.run_automation("Ren Fixed Zz"), "a run started from here")
+            assert "run_automation('Ren Fixed Zz', args=['<that file>'], test=True)" in e, e
+            assert "dry_run=True logs its steps" in e, e
+            allowed(lambda: vk.run_automation("Ren Fixed Zz", args=[str(fx)], test=True))
+            allowed(lambda: vk.run_automation("Ren Fixed Zz", dry_run=True))
+            # ...with inputs: a copy whose inputs are set steps, with a fixture.
+            e = _raises(lambda: vk.run_workflow_batch("Ren Sel Zz", [{"Client": "Smith"}]), "a batch")
+            assert ("make a copy whose inputs are set steps" in e
+                    and "run_automation('<copy>', args=['<that file>'], test=True)" in e
+                    and "dry_run" not in e), e
+            allowed(lambda: vk.run_automation("Ren Sel Copy Zz", args=[str(fx)], test=True))
+            # The advice it no longer gives is refused.
+            _raises(lambda: vk.run_automation("Ren Sel Zz", dry_run=True), "has inputs (Client)")
+            # The Downloads test refusal, no inputs: a dry run, or a copy watching %TEMP%.
+            e = _raises(lambda: vk.run_automation("Dl Ren Zz", test=True),
+                        "waits for a new file in Downloads")
+            assert "run_automation('Dl Ren Zz', dry_run=True)" in e and "under %TEMP%" in e, e
+            allowed(lambda: vk.run_automation("Dl Ren Zz", dry_run=True))
+            allowed(lambda: vk.run_automation("Dl Ren Copy Zz", test=True))
+            # ...with inputs: the inputs refusal comes first; the Downloads
+            # text for it offers no dry run, only the copy.
+            _raises(lambda: vk.run_automation("Dl Ask Zz", test=True), "has inputs (Client)")
+            e = vk._real_files_test_refusal("DlAskZz", vk.read_workflow("Dl Ask Zz")["steps"])
+            assert "dry_run" not in e and "Test a copy" in e and "under %TEMP%" in e \
+                and "set steps" in e, e
+            allowed(lambda: vk.run_automation("Dl Ask Copy Zz", test=True))
+            _raises(lambda: vk.run_automation("Dl Ask Zz", dry_run=True), "has inputs (Client)")
+            # The selection and a wait in Downloads, no inputs: the fixture
+            # test of the original is refused (it would wait in Downloads),
+            # so the advice is a dry run, or a copy watching %TEMP%.
+            e = _raises(lambda: vk.run_automation("Sel Dl Zz"), "a run started from here")
+            assert "run_automation('Sel Dl Zz', args=['<that file>'], test=True)" not in e, e
+            assert "run_automation('Sel Dl Zz', dry_run=True)" in e, e
+            assert "watches a folder under %TEMP%" in e \
+                and "run_automation('<copy>', args=['<that file>'], test=True)" in e, e
+            _raises(lambda: vk.run_automation("Sel Dl Zz", args=[str(fx)], test=True),
+                    "waits for a new file in Downloads")
+            allowed(lambda: vk.run_automation("Sel Dl Zz", dry_run=True))
+            allowed(lambda: vk.run_automation("Sel Dl Copy Zz", args=[str(fx)], test=True))
+            # ...with inputs: the copy takes set steps AND watches %TEMP%.
+            for call, refusal in ((lambda: vk.run_workflow_batch("Sel Dl Ask Zz", [{"Client": "Smith"}]),
+                                   "a batch"),
+                                  (lambda: vk.run_automation("Sel Dl Ask Zz", test=True),
+                                   "has inputs (Client)")):
+                e = _raises(call, refusal)
+                assert "set steps" in e and "watch" in e and "under %TEMP%" in e \
+                    and "dry_run" not in e, e
+            _raises(lambda: vk.run_automation("Sel Dl Ask Zz", args=[str(fx)], test=True),
+                    "has inputs (Client)")
+            allowed(lambda: vk.run_automation("Sel Dl Ask Copy Zz", args=[str(fx)], test=True))
+
+
+def test_file_steps_really_run_under_test_and_are_logged_under_dry_run():
+    """The recommended path, end to end through the real engine: under
+    test=True with a fixture in args, renamefile / movefile really act on
+    THAT file (and the selection value follows it); a waitfile really waits
+    and fails by its fixed reason; under dry_run=True the three file steps
+    come back as `actions` carrying only fn + step number, nothing is done,
+    and the note says so. Every path is a sandbox fixture."""
+    with _sandbox(libs=_TEST_WF_LIBS + ("DryRunShim.ahk",)) as d, _patched(
+            RUNS_ROOT=None, make_shortcut=lambda *a, **k: None,
+            make_loop_shortcut=lambda *a, **k: ""):
+        vk.RUNS_ROOT = d / "runs"
+        fx_dir = d / "Zebra Holdings"
+        fx_dir.mkdir()
+        fx = fx_dir / "Quokka 1099.pdf"
+        fx.write_bytes(b"%PDF fixture")
+        out = fx_dir / "Filed"
+        vk.create_workflow("Ren Fx Zz", [("renamefile", "{{selected_file}}", "Renamed {{date:YYYY}}", ""),
+                                         ("movefile", "{{selected_file}}", str(out), "create")])
+        r = vk.run_automation("Ren Fx Zz", test=True, args=[str(fx)])
+        assert r["ok"] is True and r["run"]["outcome"] == "ok", r
+        year = time.strftime("%Y")
+        assert (out / f"Renamed {year}.pdf").is_file() and not fx.exists(), list(fx_dir.rglob("*"))
+        # waitfile really waits (here 1 s), then fails by its fixed reason.
+        inbox = fx_dir / "Inbox"
+        inbox.mkdir()
+        where = str(inbox) + "\\*.pdf"
+        vk.create_workflow("Wait Fx Zz", [("waitfile", "Download", where, "1")])
+        t0 = time.time()
+        r = vk.run_automation("Wait Fx Zz", test=True)
+        assert time.time() - t0 >= 1, "the waitfile returned before its time limit"
+        assert r["run"]["outcome"] == "failed" and r["run"]["failed_step"] == 1, r["run"]
+        assert r["run"]["reason"] == f'No new file matching "{where}" showed up within 1 s.', r["run"]
+        assert all(x["text"].startswith("(withheld") for x in r["dialogs"]), r["dialogs"]
+        # dry run: logged with the step number only, nothing done.
+        dest = fx_dir / "Never Made"
+        vk.create_workflow("Dry Files Zz", [("waitfile", "Download", where, ""),
+                                            ("renamefile", "{{Download}}", "New Name", ""),
+                                            ("movefile", "{{Download}}", str(dest), "create")])
+        with _dry_launch_only() as launched:
+            r = vk.run_automation("Dry Files Zz", dry_run=True)
+        assert launched
+        assert r["ok"] is True and r["run"]["outcome"] == "ok", r
+        assert r["actions"] == [{"fn": "waitfile", "step": 1}, {"fn": "renamefile", "step": 2},
+                                {"fn": "movefile", "step": 3}], r["actions"]
+        assert not dest.exists() and not any(inbox.iterdir())
+        assert vk._DRY_WORKFLOW_NOTE in r["note"], r["note"]
+        assert r["duration_s"] < 30, "a dry run's waitfile must not wait"
+        # A TEST run (not a dry run) really renames: one whose waitfile
+        # watches Downloads, a {{value}} folder or a folder outside %TEMP%
+        # is refused before anything launches; one watching %TEMP% is not.
+        st = lambda *ss: [{"type": t, "a": a, "b": b, "c": ""} for t, a, b in ss]  # noqa: E731
+        assert not vk._test_moves_real_files(vk.read_workflow("Dry Files Zz")["steps"])
+        assert vk._test_moves_real_files(st(("waitfile", "D", ""), ("renamefile", "{{D}}", "n")))
+        assert vk._test_moves_real_files(st(("waitfile", "D", r"{{documents}}\x\*.pdf"),
+                                            ("movefile", "{{D}}", r"C:\y")))
+        assert vk._test_moves_real_files(st(("waitfile", "D", r"Q:\Scans\*.pdf"),
+                                            ("renamefile", "{{D}}", "n")))
+        assert not vk._test_moves_real_files(st(("waitfile", "D", ""), ("text", "{{D}}", "")))
+        vk.create_workflow("Dl Files Zz", [("waitfile", "Download", "*.pdf", "1"),
+                                           ("renamefile", "{{Download}}", "New Name", "")])
+        with _dry_launch_only() as launched:
+            _raises(lambda: vk.run_automation("Dl Files Zz", test=True),
+                    "waits for a new file in Downloads", "dry_run=True", "under %TEMP%")
+            assert not launched
 
 
 _DRY_LIBS = _TEST_LIBS + ("DryRunShim.ahk", "UIA.ahk")
@@ -5988,6 +7242,72 @@ def test_server_schema_matches_the_writer():
         assert False
     except vk.VoiceKitError as e:
         assert "needs a command" in str(e), e
+    # The file steps: waitfile's separate folder + pattern join into <where>
+    # (and the two joins the engine would read differently are refused while
+    # the halves are still apart); rename/move map their own fields.
+    W = server.WorkflowStep
+    assert W(type="waitfile", label="Download").to_abc() == ("waitfile", "Download", "", "")
+    assert W(type="waitfile", label="D", pattern="*.pdf", seconds=30).to_abc() == \
+        ("waitfile", "D", "*.pdf", "30")
+    assert W(type="waitfile", label="D", folder=r"C:\Scans").to_abc() == ("waitfile", "D", r"C:\Scans", "")
+    assert W(type="waitfile", label="D", folder="C:\\Scans\\", pattern="st?.pdf").to_abc() == \
+        ("waitfile", "D", r"C:\Scans\st?.pdf", "")
+    assert W(type="waitfile", label="D", folder='"C:\\Scans"', pattern="*").to_abc()[2] == \
+        "C:\\Scans\\*", "one pair of quotes around the folder is dropped before the join"
+    assert W(type="waitfile", label="D", folder="C:\\", pattern="*.pdf").to_abc()[2] == r"C:\*.pdf"
+    for folder, pattern, needle in ((r"C:\Scans", "statement.pdf", "statement*.pdf"),
+                                    (r"C:\Scans\*.pdf", None, "`pattern`")):
+        try:
+            W(type="waitfile", label="D", folder=folder, pattern=pattern).to_abc()
+            assert False, (folder, pattern)
+        except ValueError as e:
+            assert needle in str(e), e
+    assert vk.where_parts(W(type="waitfile", label="D", folder=r"C:\A b", pattern="*.pdf")
+                          .to_abc()[2]) == {"folder": r"C:\A b", "pattern": "*.pdf", "downloads": False}
+    assert W(type="renamefile", file="{{Download}}", new_name="{{date}} W-2").to_abc() == \
+        ("renamefile", "{{Download}}", "{{date}} W-2", "")
+    assert W(type="movefile", file="{{Download}}", folder=r"C:\C\{{Client}}", create=True).to_abc() == \
+        ("movefile", "{{Download}}", r"C:\C\{{Client}}", "create")
+    assert W(type="movefile", file="{{Download}}", folder=r"C:\C").to_abc() == \
+        ("movefile", "{{Download}}", r"C:\C", "")
+    abc = W(type="renamefile", file="{{Download}}").to_abc()               # no new name
+    try:
+        vk.create_workflow("Schema Probe Zz", [abc])
+        assert False
+    except vk.VoiceKitError as e:
+        assert str(e).startswith("Step 1: Type the new name"), e
+    # A field a file step doesn't use is refused by NAME (a rename given a
+    # folder must not silently become a rename in place), never echoing a
+    # value; a waitfile folder error never echoes the folder.
+    for kw, needle in (({"type": "renamefile", "file": "{{D}}", "new_name": "n",
+                         "folder": r"C:\Zebra"}, "a 'renamefile' step doesn't take folder"),
+                       ({"type": "movefile", "file": "{{D}}", "folder": r"C:\x",
+                         "new_name": "Quokka"}, "a 'movefile' step doesn't take new_name"),
+                       ({"type": "waitfile", "label": "D", "file": r"C:\Zebra\a.pdf",
+                         "create": True}, "a 'waitfile' step doesn't take file, create"),
+                       ({"type": "waitfile", "label": "D", "folder": r"C:\Zebra\Quokka*"},
+                        "`pattern`")):
+        try:
+            W(**kw).to_abc()
+            assert False, kw
+        except ValueError as e:
+            assert needle in str(e) and "Zebra" not in str(e) and "Quokka" not in str(e), e
+    assert W(type="movefile", file="{{D}}", folder=r"C:\x", create=False).to_abc() == \
+        ("movefile", "{{D}}", r"C:\x", "")
+    # The tool's own step errors go through the privacy pipeline.
+    sp = server._protect_error
+    seen = []
+    server._protect_error = lambda msg, fn, known=None: seen.append((msg, fn)) or "PROTECTED"
+    try:
+        try:
+            getattr(server.create_workflow, "fn", server.create_workflow)("Schema Probe Zz", [W(type="renamefile", file="{{D}}",
+                                                            new_name="n", folder=r"C:\x")])
+            assert False
+        except Exception as e:      # noqa: BLE001
+            assert str(e) == "PROTECTED", e
+    finally:
+        server._protect_error = sp
+    assert seen and seen[0][1] == "create_workflow" and seen[0][0].startswith("Step 1: "), seen
 
 
 def test_master_liveness_reads_the_status_file():
@@ -7752,6 +9072,437 @@ def test_batch_header_errors_never_quote_a_data_row():
     assert vk._value_like("1,234.50") and vk._value_like("2025-10-15") and \
         vk._value_like("123-45-6789") and not vk._value_like("Amount") and \
         not vk._value_like("Box 1")
+
+
+# ---------------------------------------------------------------------------
+# Passwords (secret inputs) on the Claude Desktop side: the rule mirrored from
+# lib\Workflow.ahk WfIsSecretInput, and every tool that could show, take or
+# write one. The made-up password is a long unusual word, easy to search for.
+# ---------------------------------------------------------------------------
+_PW = "Zanzibarquokka77"
+_PIN = "Quillfeather"
+
+# Label -> what the engine answers (measured through the real engine; the
+# test below re-measures it every run). AutoHotkey's PCRE folds A-Z only and
+# its \b is ASCII: the long s, Kelvin sign, dotless/dotted I and full-width
+# letters never match, and a non-ASCII letter next to "pin" is no word
+# character, so "épin" is the word PIN there.
+_SECRET_CORPUS = [
+    ("Password", True), ("password", True), ("PASSWORD", True), ("PassWord", True),
+    ("Password 2", True), ("Portal PASSWORD", True), ("My password hint", True),
+    ("Pass", False), ("Pass word", False), ("Pass-word", False), ("Passwort", False),
+    ("Passcode", True), ("State passcode", True), ("Passphrase", True), ("PASSCODE", True),
+    ("PIN", True), ("pin", True), ("Self-Select PIN", True), ("ERO PIN", True),
+    ("PIN 2", True), ("PIN2", False), ("PIN_code", False), ("PIN-code", True), ("(PIN)", True),
+    ("Pinned", False), ("Spin", False), ("Shipping", False), ("Opinion", False),
+    ("Passport number", False), ("épin", True), ("pinñ", True), ("àpin", True),
+    ("PIN code", True), ("pin​", True), ("", False), ("   ", False),
+    ("ＰＡＳＳＷＯＲＤ", False), ("ＰＩＮ", False),
+    ("paſſword", False), ("PASſWORD", False), ("paſſcode", False),
+    ("Kelvin PIN", True), ("PINK", True), ("PAKSWORD", False),
+    ("pın", False), ("PİN", False), ("İpin", True), ("pinı", True),
+    ("pa​ssword", False), ("pass\tword", False), ("{{Password}}", True),
+    ("9pin", False), ("pin9", False), ("_pin", False), ("pinK", False),
+    ("pin\U0001F511", True), ("\U0001D40FIN", False),
+]
+
+
+def test_secret_input_rule_matches_the_engine():
+    """is_secret_input answers exactly what the engine's WfIsSecretInput
+    answers, for every label of one corpus run through the real engine — and
+    the answers themselves are pinned, so a change to the rule shows on both
+    sides."""
+    labels = [l for l, _ in _SECRET_CORPUS]
+    got = _wf_probe("for r in recs\n    cfEmit(WfIsSecretInput(r[1]) ? '1' : '0')\n",
+                    [[l] for l in labels])
+    ahk = [g[0] == "1" for g in got]
+    py = [vk.is_secret_input(l) for l in labels]
+    diff = [(ascii(l), a, p) for l, a, p in zip(labels, ahk, py) if a != p]
+    assert not diff and len(ahk) == len(labels), diff
+    wrong = [ascii(l) for (l, want), a in zip(_SECRET_CORPUS, ahk) if a != want]
+    assert not wrong, f"the engine's answers changed: {wrong}"
+
+
+def _pw_workflow(d: Path, base: str = "SignInZz", suggestion: str = "") -> str:
+    """Client (ask), Portal password (ask, maybe with a stored suggestion, as
+    an older version could leave it), PIN (a {{Name}} input in a fill) and a
+    collect step."""
+    (d / "workflows" / f"{base}.steps.txt").write_text(
+        "; probe\nask|Client||\n"
+        f"ask|Portal password|{suggestion}|\ntext|{{{{Client}}}}||\n"
+        "fill|w|Box|{{PIN}}\ncollect|Result||\n", encoding="utf-8")
+    return base
+
+
+def _files_holding(root: Path, *words) -> list:
+    """Every file under root holding any of words, as UTF-8 or UTF-16."""
+    hits = []
+    for p in root.rglob("*"):
+        if p.is_file():
+            b = p.read_bytes()
+            if any(w.encode("utf-8") in b or w.encode("utf-16-le") in b for w in words):
+                hits.append(str(p.relative_to(root)))
+    return hits
+
+
+def test_read_workflow_lists_secret_inputs_and_hides_a_stored_suggestion():
+    """read_workflow's secret_inputs: the inputs that are passwords, in input
+    order, always present. A password's suggestion an older steps file still
+    holds reads (hidden), with one note; an empty one stays empty, and an
+    ordinary suggestion is shown as it is."""
+    with _sandbox() as d:
+        _pw_workflow(d, suggestion=_PW)
+        r = vk.read_workflow("Sign In Zz")
+        assert r["inputs"] == ["Client", "Portal password", "PIN"], r
+        assert r["secret_inputs"] == ["Portal password", "PIN"], r
+        assert r["steps"][1]["b"] == "(hidden)", r["steps"]
+        assert _PW not in json.dumps(r), r
+        assert "(hidden)" in r["note"] and "empty" in r["note"], r
+        _pw_workflow(d)
+        r = vk.read_workflow("Sign In Zz")
+        assert r["steps"][1]["b"] == "" and "note" not in r, r
+        (d / "workflows" / "PlainZz.steps.txt").write_text("ask|Client|Smith|\n", encoding="utf-8")
+        r = vk.read_workflow("Plain Zz")
+        assert r["secret_inputs"] == [] and r["steps"][0]["b"] == "Smith" and "note" not in r, r
+        # A hand-edited type in another case is still an ask to the engine
+        # (WfAskLabels folds A-Z), and a suggestion of a single space is a
+        # suggestion all the same.
+        (d / "workflows" / "CaseZz.steps.txt").write_text(
+            f"ASK|Password|{_PW}|\nAsk|PIN|4455|\nask|Portal password| |\n", encoding="utf-8")
+        r = vk.read_workflow("Case Zz")
+        assert [s["b"] for s in r["steps"]] == ["(hidden)"] * 3, r["steps"]
+        assert r["inputs"] == r["secret_inputs"] == ["Password", "PIN", "Portal password"], r
+        assert _PW not in json.dumps(r) and "4455" not in json.dumps(r), r
+
+
+def test_create_workflow_refuses_a_password_suggestion():
+    """create_workflow refuses an ask step whose label is a password and whose
+    suggestion isn't empty — by step number, saying why and what to do,
+    never repeating the suggestion; steps sent back as read_workflow showed
+    them ("(hidden)") get the same answer. Nothing is written. An empty
+    suggestion, an ordinary label's suggestion, a set step named Password
+    and a text step are all fine. Through the server too."""
+    with _sandbox(libs=_TEST_WF_LIBS) as d:
+        for sug in (_PW, "(hidden)", " "):
+            e = _refused(lambda: vk.create_workflow("Pw Zz", [("text", "x", "", ""),
+                                                              ("ask", "Portal password", sug, "")]),
+                         "Step 2:", "password", "never saved", "Leave the suggestion empty")
+            assert _PW not in e
+        e = _refused(lambda: vk.create_workflow("Pw Zz", [("ask", "ERO PIN", "1234", "")]),
+                     "Step 1:", "'ERO PIN'")
+        assert "1234" not in e
+        assert not (d / "workflows" / "PwZz.steps.txt").exists()
+        vk.create_workflow("Pw Zz", [("ask", "Portal password", "", ""), ("ask", "Client", "Smith", ""),
+                                     ("set", "Password", "{{Portal password}}", ""),
+                                     ("text", "Password: {{Password}}", "", "")])
+        r = vk.read_workflow("Pw Zz")
+        assert r["steps"][1]["b"] == "Smith" and r["secret_inputs"] == ["Portal password"], r
+        try:
+            import server
+        except ImportError:
+            return
+        fn = server.create_workflow.fn if hasattr(server.create_workflow, "fn") else server.create_workflow
+        try:
+            fn("Pw Zz", [server.WorkflowStep(type="ask", label="Password", suggestion=_PW)])
+            raise AssertionError("the server let a password suggestion through")
+        except Exception as e:      # noqa: BLE001 — a ToolError
+            assert "never saved" in str(e) and _PW not in str(e), str(e)
+
+
+def test_read_workflow_sheet_hides_password_columns():
+    """In both files read_workflow_sheet reads, a column whose HEADER is a
+    password keeps its place, every filled cell reads (hidden) and an empty
+    one stays empty; hidden_columns lists them and one note says why. The
+    header alone decides (the workflow's steps don't matter)."""
+    with _sandbox() as d:
+        (d / "workflows" / "SheetZz.steps.txt").write_text("ask|Client||\n", encoding="utf-8")
+        (d / "workflows" / "SheetZz.inputs.csv").write_text(
+            f"Client,Portal password,PIN,Result\nSmith,{_PW},{_PIN},ok\nJames,,,\n", encoding="utf-8")
+        (d / "workflows" / "SheetZz.results.csv").write_text(
+            f"Client,State Passcode,Result\nSmith,{_PW},ok\n", encoding="utf-8")
+        r = vk.read_workflow_sheet("Sheet Zz")
+        assert _PW not in json.dumps(r) and _PIN not in json.dumps(r), r
+        s = r["sheet"]
+        assert s["columns"] == ["Client", "Portal password", "PIN", "Result"], s
+        assert s["rows"] == [{"Client": "Smith", "Portal password": "(hidden)", "PIN": "(hidden)",
+                              "Result": "ok"},
+                             {"Client": "James", "Portal password": "", "PIN": "", "Result": ""}], s
+        assert s["hidden_columns"] == ["Portal password", "PIN"], s
+        assert r["results"]["rows"][0]["State Passcode"] == "(hidden)", r["results"]
+        assert r["results"]["hidden_columns"] == ["State Passcode"], r["results"]
+        assert "never shown" in r["note"], r
+        (d / "workflows" / "SheetZz.results.csv").unlink()
+        (d / "workflows" / "SheetZz.inputs.csv").write_text("Client,Result\nSmith,ok\n", encoding="utf-8")
+        r = vk.read_workflow_sheet("Sheet Zz")
+        assert r["sheet"]["hidden_columns"] == [] and "note" not in r, r
+
+
+def test_collected_password_values_stay_hidden_and_the_notes_say_so():
+    """A COLLECTED value whose name matches the rule ('IP PIN') is hidden by
+    read_workflow_sheet like a password input's column, and every note says
+    only what is true for it: the sheet's note doesn't claim the loop asks
+    for an empty one, and a batch reply doesn't tell the caller to read it
+    back (only the other collected values)."""
+    with _sandbox() as d, _fake_batch_launch():
+        (d / "workflows" / "CollectZz.steps.txt").write_text(
+            "ask|Client||\ncollect|IP PIN||\ncollect|Result||\n", encoding="utf-8")
+        (d / "workflows" / "CollectZz.inputs.csv").write_text(
+            "Client,IP PIN,Result\nSmith,445566,ok\nJames,,\n", encoding="utf-8")
+        r = vk.read_workflow_sheet("Collect Zz")
+        assert "445566" not in json.dumps(r), r
+        assert r["sheet"]["rows"][0]["IP PIN"] == "(hidden)" and r["sheet"]["rows"][1]["IP PIN"] == ""
+        assert "stays in the sheet for the user" in r["note"], r["note"]
+        assert "asks the user" not in r["note"], r["note"]
+        r = vk.run_workflow_batch("Collect Zz", [{"Client": "Smith"}])
+        n = r["results_note"]
+        assert "read the 'Result' values back" in n and "'IP PIN' is kept in the sheet" in n, n
+        assert "never shown to you" in n, n
+        # A password input and a collected PIN together: both sentences.
+        (d / "workflows" / "CollectZz.steps.txt").write_text(
+            "ask|Client||\nask|Portal password||\ncollect|IP PIN||\n", encoding="utf-8")
+        (d / "workflows" / "CollectZz.inputs.csv").write_text(
+            "Client,Portal password,IP PIN\nSmith,,445566\n", encoding="utf-8")
+        r = vk.read_workflow_sheet("Collect Zz")
+        assert "asks the user" in r["note"] and "stays in the sheet" in r["note"], r["note"]
+        r = vk.run_workflow_batch("Collect Zz", [{"Client": "Smith"}])
+        assert "read_workflow_sheet" not in r["results_note"], r["results_note"]
+
+
+def test_batch_rows_never_take_a_password():
+    """rows=: a password is not required; a row that gives one a value is
+    refused — the whole call, by label and row number, never repeating the
+    value, before anything is written or launched; the batch file has no
+    password column; "every input is blank" is judged on the other inputs;
+    the launch reply names what the loop asks for on screen and says the
+    batch waits for it. A workflow whose only input is a password is
+    refused like one with no inputs."""
+    with _sandbox() as d, _fake_batch_launch() as launched:
+        _pw_workflow(d)
+        for row in ({"Client": "Smith", "Portal password": _PW},
+                    {"Client": "Smith", "pin": _PW},                 # any case
+                    {"Client": "Smith", "Bank password": _PW}):      # not even an input
+            e = _refused(lambda: vk.run_workflow_batch("Sign In Zz", [{"Client": "James"}, row]),
+                         "Row 2", "password", "never passed through a batch", "on their screen")
+            assert _PW not in e
+        assert not launched and not list((d / "logs").glob("mcp-batch*.csv"))
+        _refused(lambda: vk.run_workflow_batch("Sign In Zz", [{"Client": "", "PIN": ""}]),
+                 "Row 1 has no values", "(Client)")
+        r = vk.run_workflow_batch("Sign In Zz", [{"Client": "Smith"}, {"client": "James", "PIN": ""}])
+        assert Path(launched[-1][3]).read_bytes() == b'\xef\xbb\xbfClient\r\nSmith\r\nJames\r\n'
+        assert r["asks_on_screen"] == ["Portal password", "PIN"], r
+        assert "waits" in r["asks_note"] and "'Portal password' and 'PIN'" in r["asks_note"], r
+        (d / "workflows" / "OnlyPwZz.steps.txt").write_text("ask|Password||\ntext|{{Password}}||\n",
+                                                            encoding="utf-8")
+        _refused(lambda: vk.run_workflow_batch("Only Pw Zz", [{"Password": ""}]),
+                 "only input is a password", "run_automation('loop Only Pw Zz')")
+        (d / "workflows" / "NoPwZz.steps.txt").write_text("ask|Client||\n", encoding="utf-8")
+        r = vk.run_workflow_batch("No Pw Zz", [{"Client": "Smith"}])
+        assert "asks_on_screen" not in r and "asks_note" not in r, r
+
+
+def test_batch_source_never_reads_a_password_column():
+    """source= another file: a password input is never mapped (no header
+    match, so the batch file and the dry-run preview never have it);
+    `columns` naming a password as the input or as the header it reads,
+    `require` naming one and `skip_if_filled` naming a password header (by
+    name, or by letter under a real header row) are refused with the reason;
+    an Excel error in the unread password column refuses nothing."""
+    with _sandbox() as d, _fake_batch_launch() as launched:
+        _pw_workflow(d)
+        src = d / "clients.csv"
+        src.write_text(f"Client,Portal password,PIN,Done\nSmith,{_PW},{_PIN},\nJames,#N/A,#REF!,\n",
+                       encoding="utf-8")
+        r = vk.run_workflow_batch("Sign In Zz", source=str(src), dry_run=True)
+        assert r["preview"] == [{"source_row": 2, "Client": "Smith"},
+                                {"source_row": 3, "Client": "James"}], r["preview"]
+        assert list(r["columns"]) == ["Client"], r["columns"]
+        assert r["asks_on_screen"] == ["Portal password", "PIN"] and "waits" in r["note"], r
+        for kw in ({"columns": {"Portal password": "col:B"}}, {"columns": {"pin": "PIN"}},
+                   {"columns": {"Client": "Portal password"}}, {"require": ["PIN"]},
+                   {"skip_if_filled": ["Portal password"]}, {"skip_if_filled": ["col:B"]},
+                   {"columns": {"Client": "col:C"}}, {"columns": {"Client": 2}}):
+            e = _refused(lambda: vk.run_workflow_batch("Sign In Zz", source=str(src), dry_run=True,
+                                                       **kw),
+                         "password", "never reads a password", "Nothing was run")
+            assert _PW not in e and _PIN not in e, (kw, e)
+        # A source whose first row is a client's, not titles: it still reads
+        # as a header row (a date below), and a cell there that matches the
+        # rule is a password -- no reply quotes it, the header list included.
+        nohdr = d / "nohdr.csv"
+        nohdr.write_text("Smith,Password1!,Pending\nJames,Quokka,2026-02-07\n", encoding="utf-8")
+        for kw, want in (({}, "(a password column) (B)"),
+                         ({"columns": {"Client": "Name"}}, "(a password column) (B)"),
+                         ({"columns": {"Client": "col:B"}}, "never reads a password"),
+                         ({"columns": {"Client": "col:A"}, "skip_if_filled": ["col:B"]},
+                          "never reads a password")):
+            e = _refused(lambda: vk.run_workflow_batch("Sign In Zz", source=str(nohdr),
+                                                       dry_run=True, **kw), want)
+            assert "Password1!" not in e, (kw, e)
+        # A first row that reads as data (an amount in it) is never judged as
+        # headers: a cell there that happens to match the rule refuses
+        # nothing, and a column picked by letter is read as asked.
+        datarow = d / "datarow.csv"
+        datarow.write_text("Smith,Pin 4455,12.50\nJames,Zebra,13.00\n", encoding="utf-8")
+        r = vk.run_workflow_batch("Sign In Zz", source=str(datarow), dry_run=True,
+                                  columns={"Client": "col:B"})
+        assert r["preview"] == [{"source_row": 2, "Client": "Zebra"}], r["preview"]
+        r = vk.run_workflow_batch("Sign In Zz", source=str(src))
+        assert _batch_records(Path(launched[-1][3])) == [["Client", "VoiceKit source row"],
+                                                         ["Smith", "2"], ["James", "3"]]
+        assert r["asks_on_screen"] == ["Portal password", "PIN"] and "waits" in r["asks_note"], r
+        assert _PW not in json.dumps(r) and _PIN not in json.dumps(r), r
+
+
+def test_batch_own_sheet_with_a_password_column():
+    """source= the workflow's own sheet: the password column is not
+    required; when it is there the loop reads it itself, so the reply and
+    the dry-run preview show only (hidden) / "" for its cells, an Excel
+    error there refuses nothing, and the reply claims the loop asks only
+    when some row leaves it empty (or the column is missing)."""
+    with _sandbox() as d, _fake_batch_launch() as launched:
+        base = _pw_workflow(d)
+        sheet = d / "workflows" / f"{base}.inputs.csv"
+        sheet.write_text("Client,Result\nSmith,\n", encoding="utf-8")
+        r = vk.run_workflow_batch("Sign In Zz", source=str(sheet), dry_run=True)
+        assert r["preview"] == [{"source_row": 2, "Client": "Smith"}], r
+        assert r["asks_on_screen"] == ["Portal password", "PIN"], r
+        sheet.write_text(f"Client,Portal password,PIN\nSmith,{_PW},#N/A\nJames,,{_PIN}\n",
+                         encoding="utf-8")
+        r = vk.run_workflow_batch("Sign In Zz", source=str(sheet), dry_run=True)
+        assert r["preview"] == [{"source_row": 2, "Client": "Smith", "Portal password": "(hidden)",
+                                 "PIN": "(hidden)"},
+                                {"source_row": 3, "Client": "James", "Portal password": "",
+                                 "PIN": "(hidden)"}], r["preview"]
+        assert r["asks_on_screen"] == ["Portal password"], r
+        r = vk.run_workflow_batch("Sign In Zz", source=str(sheet))
+        assert launched[-1][3] == os.path.abspath(sheet) and r["asks_on_screen"] == ["Portal password"]
+        assert _PW not in json.dumps(r) and _PIN not in json.dumps(r), r
+        sheet.write_text(f"Client,Portal password,PIN\nSmith,{_PW},{_PIN}\n", encoding="utf-8")
+        r = vk.run_workflow_batch("Sign In Zz", source=str(sheet))
+        assert "asks_on_screen" not in r and "asks_note" not in r, r
+        # A cell holding only a space is filled, as the engine reads it
+        # (WfLoopCsvRows keeps the raw cell, WfLoopFillSecrets asks only for
+        # an empty one): nothing is claimed to be asked, the preview hides it.
+        sheet.write_text(f"Client,Portal password,PIN\nSmith, ,{_PIN}\n", encoding="utf-8")
+        r = vk.run_workflow_batch("Sign In Zz", source=str(sheet), dry_run=True)
+        assert "asks_on_screen" not in r, r
+        assert r["preview"][0]["Portal password"] == "(hidden)", r["preview"]
+
+
+def test_batches_leave_no_password_in_any_file_or_reply():
+    """Every batch path, through the server's privacy chokepoint (replies
+    and error texts) and directly: no reply, error, batch file, created.log,
+    privacy map or other file VoiceKit writes holds the password (searched
+    in UTF-8 and UTF-16) — only the fixtures the test wrote itself do."""
+    try:
+        import server
+    except ImportError:
+        server = None
+    with _sandbox() as d, _fake_batch_launch():
+        base = _pw_workflow(d)
+        src = d / "fixture-clients.csv"
+        src.write_text(f"Client,Portal password,PIN\nSmith,{_PW},{_PIN}\n", encoding="utf-8")
+        sheet = d / "workflows" / f"{base}.inputs.csv"
+        sheet.write_text(f"Client,Portal password,PIN\nSmith,{_PW},{_PIN}\n", encoding="utf-8")
+        calls = [lambda: vk.run_workflow_batch("Sign In Zz", [{"Client": "Smith", "PIN": _PIN}]),
+                 lambda: vk.run_workflow_batch("Sign In Zz", [{"Client": "Smith"}]),
+                 lambda: vk.run_workflow_batch("Sign In Zz", source=str(src)),
+                 lambda: vk.run_workflow_batch("Sign In Zz", source=str(src), dry_run=True),
+                 lambda: vk.run_workflow_batch("Sign In Zz", source=str(src), columns={"PIN": "PIN"}),
+                 lambda: vk.run_workflow_batch("Sign In Zz", source=str(sheet), dry_run=True),
+                 lambda: vk.run_workflow_batch("Sign In Zz", source=str(sheet)),
+                 lambda: vk.read_workflow_sheet("Sign In Zz")]
+        for c in calls:
+            try:
+                out = json.dumps(c())
+            except vk.VoiceKitError as e:
+                out = str(e)
+            assert _PW not in out and _PIN not in out, out
+        if server is not None:
+            for args, kw in ((("Sign In Zz", [{"Client": "Smith", "Portal password": _PW}], 0), {}),
+                             (("Sign In Zz", None, 0), {"source": str(src), "dry_run": True}),
+                             (("Sign In Zz", None, 0), {"source": str(sheet), "dry_run": True})):
+                try:
+                    out = json.dumps(server._guard(vk.run_workflow_batch, *args, **kw))
+                except Exception as e:      # noqa: BLE001 — a ToolError
+                    out = str(e)
+                assert _PW not in out and _PIN not in out, out
+            out = json.dumps(server._guard(vk.read_workflow_sheet, "Sign In Zz"))
+            assert _PW not in out and _PIN not in out, out
+        left = [p for p in _files_holding(d, _PW, _PIN)
+                if p not in (src.name, str(sheet.relative_to(d)))]
+        assert not left, left
+
+
+def test_run_report_says_a_hand_over_is_not_a_no():
+    """A plain run with several files selected hands them to the loop and
+    records itself as cancelled with the engine's fixed reason: the report
+    says that 'cancelled' means handed over, not that the user said no. Any
+    other cancel reads as before."""
+    with _sandbox():
+        rec = {"outcome": "cancelled", "reason": vk._HANDED_OVER_REASON, "started": "1"}
+        with _patched(read_run_record=lambda base: rec):
+            run = vk._run_report("X")
+        assert run["what_happened"].startswith("Handed over to the loop") and \
+            "not that the user said no" in run["what_happened"], run
+        assert vk._HANDED_OVER_REASON in vk._run_note(run), vk._run_note(run)
+        rec = {"outcome": "cancelled", "reason": "Cancelled at the loop input chooser.", "started": "1"}
+        with _patched(read_run_record=lambda base: rec):
+            assert vk._run_report("X")["what_happened"] == "Cancelled before any step ran."
+    # The reason is the engine's own text, word for word.
+    src = (REAL_ROOT / "lib" / "Workflow.ahk").read_text(encoding="utf-8")
+    m = re.search(r'WfRunRecordSimple\(wfRunName, "cancelled", "(Several files[^"]*)"\s*\n\s*\. "([^"]*)"\)',
+                  src)
+    assert m and m.group(1) + m.group(2) == vk._HANDED_OVER_REASON, m and m.groups()
+
+
+def test_quiet_runs_never_log_a_password():
+    """run_automation(test=True) and dry_run=True of a hand-written macro
+    that runs a workflow with a password input (answered by the engine's
+    test seam, never typed): while the run holds the password the macro
+    shows popups and — under the dry run, where nothing is sent — types it
+    and pastes it; nothing in the reply (dialogs, actions, result, stdout,
+    stderr) and no file the run leaves holds the password. (A macro is not
+    a workflow, so its dialogs and actions come back in full: the shims
+    themselves hide it.)"""
+    with _sandbox(libs=_TEST_WF_LIBS + ("DryRunShim.ahk",)) as d, _patched(RUNS_ROOT=None):
+        vk.RUNS_ROOT = d / "runs"
+        vk.create_launch_macro("Pw Quiet Zz", ahk_body=(
+            '#Include "%A_ScriptDir%\\..\\lib\\Workflow.ahk"\n'
+            f'secret := "{_PW}"\n'
+            'wfLogFolder := A_ScriptDir "\\..\\logs"\n'
+            'dry := VkDryRun()\n'
+            # Fail closed: the typing calls run only when really replaced.
+            'if dry\n    for f in [Send, SendText]\n        if f.IsBuiltIn\n            ExitApp(4)\n'
+            'Answer(label, suggestion, context) => {text: secret}\n'
+            'wfFileModeSeam := {Answer: Answer}\n'
+            'Emit() {\n    global secret, dry\n    static done := false\n'
+            '    if done\n        return false\n    done := true\n'
+            '    MsgBox("Signed in as Smith with " secret, "Portal " secret)\n'
+            '    TrayTip("Tray " secret, "VoiceKit")\n'
+            '    if dry {\n        SendText("forgot " secret)\n        Send("{Text}" secret)\n    }\n'
+            '    return false\n}\n'
+            'wfRunAbortCheck := Emit\n'
+            'steps := dry ? [["ask", "Portal password", "", ""], ["text", "x {{Portal password}}", "", ""],'
+            ' ["set", "Copy", "{{Portal password}}", ""]] : [["set", "Copy", "{{Portal password}}", ""]]\n'
+            'VkResult(RunWorkflowSteps(steps))\n'))
+        for dry in (False, True):
+            if dry:
+                with _dry_launch_only():
+                    r = vk.run_automation("Pw Quiet Zz", dry_run=True)
+            else:
+                r = vk.run_automation("Pw Quiet Zz", test=True)
+            out = json.dumps(r)
+            assert r["exit_code"] == 0 and r["result"] == [1], r
+            assert _PW not in out, out
+            assert any(dl["text"] == "Signed in as Smith with (hidden)" and
+                       dl["title"] == "Portal (hidden)" for dl in r["dialogs"]), r["dialogs"]
+            if dry:
+                acts = [a.get("text", a.get("keys")) for a in r["actions"]]
+                assert "forgot (hidden)" in acts and "{Text}(hidden)" in acts and \
+                    "x (hidden)" in acts, acts
+        left = _files_holding(d, _PW)
+        assert left == [str(Path("macros") / "PwQuietZz.ahk")], left
 
 
 def _run_all():

@@ -233,7 +233,16 @@ st := [["capture", "Invoice Data", "python invoice.py {{selected_file}}", "90"],
 names := WfVarNames(st)
 Check("a capture name is a defined value", names.Length = 1 && names[1] = "Invoice Data")
 undef := WfUndefinedVars(st)
-Check("...so {{Invoice Data}} isn't flagged (only {{Nope}} is)", undef.Length = 1 && undef[1] = "Nope")
+inputs := WfAskLabels(st)
+Check("...so {{Invoice Data}} is neither flagged nor an input ({{Nope}} in a Type step is an input)",
+    undef.Length = 0 && inputs.Length = 1 && inputs[1] = "Nope", undef.Length " / " inputs.Length)
+; A command line is code: an unknown name there is never asked for (it may
+; be a program's own {{.State}} template) -- it stays a save-time warning.
+st2 := [["capture", "Out", "tool.exe --fmt {{.State}} {{Nope}}", ""]]
+undef := WfUndefinedVars(st2)
+Check("a capture command line's unknown names are flagged, never inputs",
+    undef.Length = 2 && undef[1] = ".State" && undef[2] = "Nope" && WfAskLabels(st2).Length = 0,
+    undef.Length)
 Check("capture's command counts toward the selection check", WfSelectionNeeds(st) = 2)
 Check("WfDesc shows the command, the name and the timeout",
     WfDesc(st[1]) = "Run  python invoice.py {{selected_file}}  and save its output as  {{Invoice Data}}    (up to 90s)",
@@ -266,7 +275,7 @@ Check("...and is run-local (a named value, never collected)", v.Get("Data", "") 
 ; %TEMP% and run there. A copy written here would prove nothing.
 src := FileRead(A_ScriptDir "\..\macros\NewAutomation.ahk", "UTF-8")
 funcs := ""
-for fn in ["ParseDraft", "ParseDraftInner", "DraftField", "DraftBalanceError"] {
+for fn in ["ParseDraft", "ParseDraftInner", "DraftField", "DraftBalanceError", "DraftSystemPrompt"] {
     if RegExMatch(src, "ms)^" fn "\(.*?^\}", &m)
         funcs .= m[0] "`n`n"
     else
@@ -297,6 +306,27 @@ FileAppend("#Requires AutoHotkey v2.0`n#SingleInstance Off`n#NoTrayIcon`n"
     ; module (2026-10-12): the drafter can't know module names -- refused by name
     . "s := ParseDraft('[{`"type`":`"module`",`"a`":`"send number`",`"b`":`"60`"}]', &e)`n"
     . "o .= '``n' (IsObject(s) ? 'ACCEPTED' : 'REFUSED|' e)`n"
+    ; the file steps (2026-11-10): waitfile keeps its seconds (paramC) ...
+    . "s := ParseDraft('[{`"type`":`"waitfile`",`"a`":`"Download`",`"b`":`"*.pdf`",`"c`":`"300`"}]', &e)`n"
+    . "o .= '``n' (IsObject(s) ? 'WF|' s[1][1] '|' s[1][2] '|' s[1][3] '|' s[1][4] : 'ERR|' e)`n"
+    ; ... renamefile drops model noise in paramC BEFORE the validator sees it
+    . "s := ParseDraft('[{`"type`":`"renamefile`",`"a`":`"{{Download}}`",`"b`":`"{{date}} {{Client}} W-2`",`"c`":`"junk`"}]', &e)`n"
+    . "o .= '``n' (IsObject(s) ? 'RN|' s[1][1] '|' s[1][2] '|' s[1][3] '|' s[1][4] : 'ERR|' e)`n"
+    ; bad name / bad seconds / bad new name: the validator's own sentence
+    . "s := ParseDraft('[{`"type`":`"waitfile`",`"a`":`"{{Download}}`"}]', &e)`n"
+    . "o .= '``n' (IsObject(s) ? 'ACCEPTED' : 'REFUSED|' e)`n"
+    . "s := ParseDraft('[{`"type`":`"waitfile`",`"a`":`"Download`",`"c`":`"junk`"}]', &e)`n"
+    . "o .= '``n' (IsObject(s) ? 'ACCEPTED' : 'REFUSED|' e)`n"
+    . "s := ParseDraft('[{`"type`":`"renamefile`",`"a`":`"{{selected_file}}`",`"b`":`"W-2: Smith`"}]', &e)`n"
+    . "o .= '``n' (IsObject(s) ? 'ACCEPTED' : 'REFUSED|' e)`n"
+    ; movefile: refused BY NAME, before the type check, numbered as step 2
+    . "s := ParseDraft('[{`"type`":`"text`",`"a`":`"x`"},{`"type`":`"MoveFile`",`"a`":`"{{Download}}`",`"b`":`"C:\\Clients`"}]', &e)`n"
+    . "o .= '``n' (IsObject(s) ? 'ACCEPTED' : 'REFUSED|' e)`n"
+    ; a password's suggested answer is dropped (never refused); an ordinary one is kept
+    . "s := ParseDraft('[{`"type`":`"ask`",`"a`":`"Password`",`"b`":`"Wq81zz`"},{`"type`":`"ask`",`"a`":`"Portal password`",`"b`":`"Wq81zz`"}"
+    . ",{`"type`":`"ask`",`"a`":`"PIN`",`"b`":`"4417`"},{`"type`":`"ask`",`"a`":`"Client`",`"b`":`"Smith`"}]', &e)`n"
+    . "o .= '``n' (IsObject(s) ? 'ASK|' s[1][2] '=' s[1][3] '|' s[2][2] '=' s[2][3] '|' s[3][2] '=' s[3][3] '|' s[4][2] '=' s[4][3] : 'ERR|' e)`n"
+    . "o .= '``n' (InStr(DraftSystemPrompt(), 'A password (or passcode, PIN) is always an ask step named Password with b empty, never typed as text.') ? 'PROMPT|yes' : 'PROMPT|no')`n"
     . 'FileAppend(o, "' dOut '", "UTF-8")' "`nExitApp`n", dScript, "UTF-8")
 Run('"' A_AhkPath '" /ErrorStdOut "' dScript '"', , "Hide", &dpid)
 if ProcessWaitClose(dpid, 20)           ; bounded: a runtime error dialog must not wedge the suite
@@ -319,6 +349,28 @@ Check("...and a broken one is refused with the label's own message", dl.Length >
     && InStr(dl[6], "REFUSED|") = 1 && InStr(dl[6], 'ends with ">"'), dres)
 Check("Draft With AI: a module step is refused, by name", dl.Length >= 7
     && InStr(dl[7], "REFUSED|") = 1 && InStr(dl[7], "module") && InStr(dl[7], "Workflow Studio"), dres)
+dash := Chr(0x2014)
+Check("Draft With AI: a waitfile step is accepted with its seconds (paramC) kept",
+    dl.Length >= 8 && dl[8] == "WF|waitfile|Download|*.pdf|300", dl.Length >= 8 ? dl[8] : dres)
+Check("...a renamefile step is accepted with paramC dropped",
+    dl.Length >= 9 && dl[9] == "RN|renamefile|{{Download}}|{{date}} {{Client}} W-2|", dl.Length >= 9 ? dl[9] : dres)
+Check("...a waitfile name with braces is refused with the validator's sentence",
+    dl.Length >= 10 && dl[10] == "REFUSED|Draft step 1: Just the name here " dash
+    . " no braces. Write  Download , then use  {{Download}}  in later steps.", dl.Length >= 10 ? dl[10] : dres)
+Check("...bad seconds are refused with the validator's sentence",
+    dl.Length >= 11 && dl[11] == "REFUSED|Draft step 1: The time limit must be a number of seconds "
+    . "above 0 and at most 3600 (blank = 120).", dl.Length >= 11 ? dl[11] : dres)
+Check("...a new name with a colon is refused with the validator's sentence",
+    dl.Length >= 12 && dl[12] == "REFUSED|Draft step 1: The new name isn't a valid file name "
+    . dash ' it contains ":".', dl.Length >= 12 ? dl[12] : dres)
+Check("Draft With AI: a movefile step is refused by name (any case), with the exact message",
+    dl.Length >= 13 && dl[13] == "REFUSED|Draft step 2 moves a file ('movefile') " dash
+    . " Draft With AI can't know your folders. Draft it without that step, then add it in "
+    . "Workflow Studio (Add " Chr(0x2192) " Move a file to a folder).", dl.Length >= 13 ? dl[13] : dres)
+Check("Draft With AI: a password's suggested answer is dropped (Password, Portal password, PIN), the draft kept; Client keeps its own",
+    dl.Length >= 14 && dl[14] == "ASK|Password=|Portal password=|PIN=|Client=Smith", dl.Length >= 14 ? dl[14] : dres)
+Check("...and the drafter is told a password is an ask step named Password with no suggested answer, never typed text",
+    dl.Length >= 15 && dl[15] == "PROMPT|yes", dl.Length >= 15 ? dl[15] : dres)
 
 wfRunQuiet := false
 SetWorkingDir(A_ScriptDir)

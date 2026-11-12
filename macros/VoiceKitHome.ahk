@@ -218,12 +218,16 @@ AgoText(secs) {
     return (secs // 86400) " day" ((secs // 86400) = 1 ? "" : "s") " ago"
 }
 
-; The one-line "Opens: ..." note New Automation writes into its macros.
+; The one-line "Opens: ..." note New Automation writes into its macros, or
+; the "About: ..." sentence a shipped tool (Split Pages, Sort Files) carries
+; in its header to say what it does.
 MacroDetail(file) {
     try {
         txt := FileRead(file, "UTF-8")
         if RegExMatch(txt, "m)^;\s+Opens:\s+(.+)$", &m)
             return "opens  " Trim(m[1])
+        if RegExMatch(txt, "m)^;\s+About:\s+(.+)$", &m)
+            return Trim(m[1], " `t`r")
     }
     return "runs its steps"
 }
@@ -532,7 +536,7 @@ DeleteSelected(*) {
         SB("That's part of VoiceKit itself — it can't be deleted from here.")
         return
     }
-    ; Shipped tools listed as ordinary macros (Split Pages): Edit still opens
+    ; Shipped tools listed as ordinary macros (Split Pages, Sort Files): Edit still opens
     ; them, but they aren't the user's to delete.
     if ((it.kind = "macro" || it.kind = "ai") && VkDeleteProtected(it.baseName)) {
         SB("That's part of VoiceKit itself — it can't be deleted (Edit still opens its script).")

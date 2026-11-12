@@ -52,22 +52,30 @@ Check("fill window+label substituted", sub[2] = "ahk_exe Ada.exe" && sub[3] = "A
 Check("fill VALUE (paramC) substituted", sub[4] = "Dear Ada, 1,234.50 | 100%", sub[4])
 Check("fill's text for the authoring check covers all three fields",
     WfStepSubstText(["fill", "w{{A}}", "l{{B}}", "v{{C}}"]) = "w{{A}}`nl{{B}}`nv{{C}}")
-; A name a fill VALUE uses that nothing defines is an INPUT of the workflow
-; (asked up front, a sheet column, a batch column) — that is how a batch
-; row reaches fill steps without an `ask` step typing it somewhere.
+; A name that nothing defines is an INPUT of the workflow (asked up front,
+; a sheet column, a batch column) wherever a value goes — a fill value, a
+; fill label, a Type step (the input rule, 2026-11-10; before it only a
+; fill VALUE counted). Except a keys step, a capture command line and a
+; renamefile/movefile's file: there it stays a save-time warning.
+Joined(arr) {
+    out := ""
+    for x in arr
+        out .= (A_Index > 1 ? "|" : "") x
+    return out
+}
 fsteps := [["ask", "Customer", "", ""], ["set", "Later", "x", ""],
            ["fill", "ahk_exe x.exe", "{{Label Only}}", "{{Customer}} {{Invoice Amount}} {{Later}} {{date}} {{invoice amount}}"],
-           ["fill", "ahk_exe x.exe", "Other", "{{Box 2}}"], ["text", "{{Typo}}", "", ""]]
-fin := WfFillInputNames(fsteps)
-Check("a fill value's undefined names are its inputs (not ask/set names, built-ins or repeats)",
-    fin.Length = 2 && fin[1] = "Invoice Amount" && fin[2] = "Box 2", fin.Length ": " (fin.Length ? fin[1] : ""))
+           ["fill", "ahk_exe x.exe", "Other", "{{Box 2}}"], ["text", "{{Typo}}", "", ""],
+           ["keys", "^a{{Key Name}}", "", ""], ["capture", "Out", "tool.exe {{.State}} {{Typo}}", ""]]
+fin := WfValueInputNames(fsteps)
+Check("undefined names are inputs in step order, fields a-b-c (not ask/set names, built-ins or repeats)",
+    Joined(fin) == "Label Only|Invoice Amount|Box 2|Typo", Joined(fin))
 al := WfAskLabels(fsteps)
 Check("...listed after the ask labels as the workflow's inputs",
-    al.Length = 3 && al[1] = "Customer" && al[2] = "Invoice Amount" && al[3] = "Box 2", al.Length)
+    Joined(al) == "Customer|Label Only|Invoice Amount|Box 2|Typo", Joined(al))
 fundef := WfUndefinedVars(fsteps)
-Check("...and never flagged as undefined (a label's or a text step's name still is)",
-    fundef.Length = 2 && fundef[1] = "Label Only" && fundef[2] = "Typo",
-    fundef.Length ": " (fundef.Length ? fundef[1] : ""))
+Check("...never flagged as undefined; a keys step's and a command line's names still are",
+    Joined(fundef) == "Key Name|.State", Joined(fundef))
 
 ; ---------- 3. authoring-time helpers ------------------------------------
 steps := [["ask", "Customer", "", ""], ["collect", "Price", "", ""],
@@ -77,8 +85,11 @@ names := WfVarNames(steps)
 Check("WfVarNames finds all three", names.Length = 3 && names[1] = "Customer"
     && names[2] = "Price" && names[3] = "Greeting", "got " names.Length)
 undef := WfUndefinedVars(steps)
-Check("only the undefined one is flagged", undef.Length = 1 && undef[1] = "Missing",
-    "got " (undef.Length ? undef[1] : "none") " (n=" undef.Length ")")
+Check("a Type step's unknown name is an input, not flagged", undef.Length = 0
+    && Joined(WfAskLabels(steps)) == "Customer|Missing", Joined(undef) " / " Joined(WfAskLabels(steps)))
+steps.Push(["keys", "{{Missing Key}}", "", ""])
+undef := WfUndefinedVars(steps)
+Check("only the one in a keys step is flagged", Joined(undef) == "Missing Key", Joined(undef))
 
 ; ---------- 4. end to end, through the real engine -----------------------
 ; A throwaway window with a unique title; the Edit is the only control, so

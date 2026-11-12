@@ -2,6 +2,7 @@
 #SingleInstance Force
 ; ============================================================
 ;  Split Pages — file a multi-page scan one page at a time.
+; About: splits the PDF you select into single pages and saves each one under a name you give it
 ;  Say "open split pages" with a PDF selected in File Explorer.
 ;
 ;  It splits the selected PDF into pages and cycles through them:

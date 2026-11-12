@@ -571,7 +571,8 @@ def refuse_tokens(s, what: str) -> None:
             f"{what} contains the privacy token {toks[0]}. Tokens stand for client file/folder "
             f"names that stay on this PC; they're expanded only where a tool ACTS on a path or "
             f"value (run_automation args, run_workflow_batch rows/source, create_launch_macro "
-            f"opens, a workflow run target / focus launch / capture command, string literals "
+            f"opens, a workflow run target / focus launch / capture command / waitfile folder "
+            f"/ renamefile or movefile file / movefile folder — not a new name, string literals "
             f"in run_ahk_snippet code) — never baked into saved code, steps or text. Have the "
             f"automation find the file itself (the File Explorer selection, A_Args), or ask "
             f"the user; reveal() returns a real name when you truly need it.")

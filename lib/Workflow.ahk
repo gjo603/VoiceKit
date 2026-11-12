@@ -1,4 +1,4 @@
-#Requires AutoHotkey v2.0
+﻿#Requires AutoHotkey v2.0
 ; ============================================================
 ;  Workflow engine — loads and runs the .steps.txt files that
 ;  Workflow Studio creates (say "open workflow studio").
@@ -6,8 +6,11 @@
 ;  Steps file format: one step per line,
 ;      type|paramA|paramB|paramC
 ;  Params are percent-encoded (%, |, newlines) so any text
-;  survives the pipe-delimited format. paramC is used by click
-;  steps as a recorded window-relative position fallback.
+;  survives the pipe-delimited format. paramC of a click/hover
+;  step is the recorded window-relative position: where to click
+;  when the step has no name, and where inside the named element
+;  (and which of several with that name) when it has one — never a
+;  blind fallback for a name that can't be found (WfPointerStep).
 ;
 ;  The `ask` step (ask|<label>|<suggested answer>|) collects a
 ;  text input from the user: every ask in the workflow is asked
@@ -30,15 +33,24 @@
 ;  element names. `set|<name>|<value>|` names one outright and
 ;  may itself contain {{Name}} (so values compose, and
 ;  {{clipboard}} / {{date}} / {{time}} / {{datetime}} are there
-;  as fallbacks). An unknown name is left literal, so workflows
-;  written before any of this behave exactly as they always did.
+;  as fallbacks). A name nothing defines is an INPUT of the
+;  workflow (asked before step 1, a column of its sheet and of a
+;  batch — WfValueInputNames), except in a keys step, a capture
+;  command line or a renamefile/movefile's file, where it stays
+;  literal and the Studio warns at save time (2026-11-10; until
+;  then only a fill value's names were inputs). To TYPE double
+;  braces, name the opening pair alone — set|Open|{{| — and write
+;  {{Open}}x}}: substitution is one pass, so that types {{x}} and
+;  asks for nothing ({{x}} in a Set value is an input like any).
 ;
 ;  {{selected_file}} / {{selected_files}} are the file(s) selected
 ;  in File Explorer when the run STARTED (one snapshot, taken
 ;  before any dialog or step can move focus — see wfSelection).
-;  The singular is one path and the run refuses to start unless
-;  exactly one item is selected; the plural is every path in double
-;  quotes, space-joined. In a COMMAND LINE (a capture step's command,
+;  The singular is one path: with nothing selected the run refuses
+;  to start, and with several files selected a plain run hands over
+;  to the loop (WfSelectionHandOver), which asks once and then runs
+;  it once per file — as "open loop <name>" does; the plural is
+;  every path in double quotes, space-joined. In a COMMAND LINE (a capture step's command,
 ;  a run step's target) both always arrive correctly quoted, with or
 ;  without quotes written around them — see WfSubst. A workflow
 ;  launched with arguments (run_automation(args=...), a file dropped
@@ -76,6 +88,26 @@
 ;  anything testable is waitable, and it fails with a message
 ;  naming what never happened instead of pressing on regardless.
 ;
+;  Three steps work on FILES (2026-11-10) — see "File steps" below:
+;      waitfile|<name>|<where>|<seconds, blank = 120>
+;      renamefile|<file>|<new name>|
+;      movefile|<file>|<to folder>|<blank or create>
+;  waitfile waits for a NEW, finished file (a download) and keeps
+;  its full path as {{name}}. <where> blank = the Downloads folder;
+;  "*.pdf" = that pattern in Downloads; "C:\Scans" = any new file
+;  there; "C:\Scans\*.pdf" = that pattern there. renamefile gives a
+;  file a new NAME (its extension is always kept; {{file_name}} there
+;  is its current name); movefile puts it in another folder ("create"
+;  = make the folder when it is missing). Neither ever replaces a
+;  file — a clash adds " (2)" — and when <file> is one {{Name}} that
+;  value follows the file to its new place. Their reasons never hold
+;  a resolved path or name; a dry run logs them and changes nothing.
+;
+;  Built-in values besides those above: {{downloads}}, {{documents}},
+;  {{desktop}} (the user's real folders, no trailing backslash) and
+;  {{date:FORMAT}} (YYYY YY MMMM MMM MM M DD D, any case — see
+;  WfDateFormat; any other letter leaves it as written).
+;
 ;  Finding things on screen: Acc (MSAA) FIRST, then UIA. Current
 ;  Chrome publishes no web page content over MSAA at all — only
 ;  its own toolbars and tabs — so anything that clicked or read
@@ -89,8 +121,8 @@
 ;  Both exist because a workflow looping against a website with
 ;  metronome timing and pixel-identical clicks is the easiest
 ;  pattern in the world to flag as a robot. Jitter is clamped
-;  inside the element, so it can never miss; recorded coordinate
-;  clicks stay exact (see WfClickJitter).
+;  inside the element, so it can never miss; position-only clicks
+;  stay exact (see WfClickJitter).
 ; ============================================================
 #Include "%A_LineFile%\..\Acc.ahk"
 #Include "%A_LineFile%\..\UIA.ahk"
@@ -162,6 +194,8 @@ global wfRunQuiet := false      ; headless caller: record failures, don't pop a 
 global wfRun := Map()           ; the current run's record (written to the ini)
 global wfTrayOff := false       ; self-tests: swallow tray notifications (see WfTray)
 global wfTrayLast := ""         ; the last notification's text, shown or not
+global wfRunSecrets := []       ; this run's secret input values, longest first, while
+                                ; RunWorkflowSteps runs (see WfHideSecrets), else empty
 
 ; Every engine/loop tray notification goes through here. Self-tests set
 ; wfTrayOff: Windows keeps a toast on screen for as long as the user is idle
@@ -173,6 +207,7 @@ global wfTrayLast := ""         ; the last notification's text, shown or not
 ; what would have been said.
 WfTray(text, title, icon := "") {
     global wfTrayOff, wfTrayLast
+    text := WfHideSecrets(text)
     wfTrayLast := text
     if !wfTrayOff
         TrayTip(text, title, icon)
@@ -199,10 +234,12 @@ WfOneLine(s, maxLen := 300) {
     return StrLen(s) > maxLen ? SubStr(s, 1, maxLen) "..." : s
 }
 
-; Append one timestamped line to the rolling log. Never throws.
+; Append one timestamped line to the rolling log. Never throws. A secret
+; input's value never reaches it (WfHideSecrets).
 WfLog(text) {
     global wfRunName
     try {
+        text := WfHideSecrets(text)
         path := WfLogFile()
         SplitPath(path, , &dir)
         if !DirExist(dir)
@@ -236,6 +273,15 @@ WfLogTrim(path) {
 WfRunNameFromFile(stepsFile) {
     SplitPath(stepsFile, &fname)
     return RegExReplace(fname, "i)\.steps\.txt$")
+}
+
+; The voice phrase for a workflow base ("MorningTabs" -> "Morning Tabs"),
+; the way its Start Menu shortcut is named. SpaceOut lives in _Common.ahk,
+; which a workflow stub includes; without it the base itself is the best
+; there is.
+WfRunPhrase(base) {
+    try return WfCommonFn("SpaceOut")(base)
+    return base
 }
 
 ; Start a fresh record. Called at the top of every run (so every pass of a
@@ -319,21 +365,56 @@ WfRunRecordWrite() {
 ; as written (WfUnsubst): "Window not found: {{Client}} - Excel", never the
 ; client's name — the record travels (run_automation / read_log -> MCP -> a
 ; cloud model). The local popup and tray note still show what was tried.
-WfRunFail(i, n, s, sr, reason, detail := "") {
-    global wfRun, wfRunQuiet
-    recReason := WfUnsubst(reason, s, sr)
+;
+; asBuilt: the reason holds ONLY fixed wording and as-written step text (the
+; file steps build theirs that way), so it is recorded exactly as given.
+; WfUnsubst would put a value back wherever its text appears, and a value
+; that is a common word ("file") would rewrite "The file to rename isn't
+; there." into "The {{Name}} to rename..." — nothing leaks, but the record
+; would no longer say what happened.
+;
+; Under a test run (lib\TestShim.ahk loaded — run_automation(test=True) or
+; dry_run=True) the popup is not shown but WRITTEN to the test log, which
+; travels to the MCP caller as `dialogs` — so then it says only what the
+; record says: the record-safe reason and the step AS WRITTEN, no `detail`
+; (resolved folders, a capture's stderr tail, a fill's typed-vs-held) and no
+; "with values filled in" (2026-11-10). Same for the quiet tray note, which
+; the shim logs too. The shim is found by name, inert in a normal run.
+WfRunFail(i, n, s, sr, reason, detail := "", asBuilt := false) {
+    global wfRun, wfRunQuiet, wfRunSecrets
+    recReason := asBuilt ? reason : WfUnsubst(reason, s, sr)
+    ; A secret input's value (a password) is shown nowhere, not even in the
+    ; local popup: "(hidden)" stands in for it in every text below (the
+    ; record's reason has its values put back as written already; this
+    ; catches one WfUnsubst could not place).
+    shown := WfStepDesc(s, sr)
+    if wfRunSecrets.Length {
+        reason := WfHideSecrets(reason), detail := WfHideSecrets(detail)
+        shown := WfHideSecrets(shown), recReason := WfHideSecrets(recReason)
+    }
     wfRun["failed_step"] := i
     wfRun["steps_total"] := n
     wfRun["step"] := WfOneLine(WfDesc(s))
     wfRun["reason"] := WfOneLine(recReason)
     WfLog("FAILED at step " i "/" n ": " WfOneLine(recReason))
     WfRunFinish("failed")            ; record first — the popup below blocks
+    if WfTestShimLoaded()
+        reason := recReason, detail := "", shown := WfDesc(s)
     if wfRunQuiet
         WfTray("Stopped at step " i " of " n ".`n" WfOneLine(reason, 120), "VoiceKit workflow", "Icon!")
     else
         MsgBox("Workflow stopped at step " i " of " n ".`n`n"
-            . WfStepDesc(s, sr) "`n`n" reason (detail != "" ? "`n`n" detail : ""),
+            . shown "`n`n" reason (detail != "" ? "`n`n" detail : ""),
             "VoiceKit workflow", "Icon! 262144")   ; 262144 = always-on-top
+    return false
+}
+
+; Is lib\TestShim.ahk loaded (a quiet test run, or a dry run, which includes
+; it)? Looked up by name like _VkDryRunNote in WfFileDryRun: a direct call
+; would fail to load without the shim. Its _VkTestLog writes every popup the
+; run would have shown to the test log.
+WfTestShimLoaded() {
+    try return %"_VkTestLog"% is Func
     return false
 }
 
@@ -397,7 +478,14 @@ RunWorkflow(stepsFile) {
     ; The selection is read BEFORE the ask dialogs below: a dialog (or the
     ; user alt-tabbing to answer it) must not change which file is acted on,
     ; and a run that can't have its file should say so before asking anything.
-    if (serr := WfSelectionPrecheck(steps)) {
+    ; The "say: open loop <name>" hint only for an Explorer selection: the
+    ; loop reads Explorer, not files dropped on the shortcut (or passed as
+    ; run_automation args), so those keep the "Select exactly one" text.
+    if (serr := WfSelectionPrecheck(steps, A_Args.Length ? "" : WfRunPhrase(wfRunName))) {
+        ; Several Explorer files for a one-file workflow: the loop runs it once
+        ; per file, so a plain voice run starts the loop instead of refusing.
+        if WfSelectionHandOver(steps, stepsFile)
+            return false
         WfRunRecordSimple(wfRunName, "error", serr)
         WfSelectionReport(serr)
         return false
@@ -421,9 +509,10 @@ RunWorkflow(stepsFile) {
     ; A finished run that collected values appends one row (inputs used +
     ; values collected) to the workflow's sheet — the same file loop batches
     ; read from and fill in.
+    ; A secret input (a password) is left out: never written, not even here.
     if (ok && collected.Count) {
         r := WfSheetApplyResults(WfSheetPath(stepsFile), askLabels, WfCollectLabels(steps),
-            [{src: 0, ins: IsObject(askVals) ? askVals : Map(), out: collected}])
+            [{src: 0, ins: WfInputsWithoutSecrets(askVals), out: collected}])
         WfTray(r.err = ""
             ? "Saved " collected.Count " collected value" (collected.Count = 1 ? "" : "s") " to " r.name
             : r.err, "VoiceKit", "Iconi")
@@ -454,6 +543,15 @@ WorkflowLoad(stepsFile) {
 ; working namespace, so it stays populated even when a step fails — which is
 ; exactly when you want to see what {{Name}} actually resolved to.
 RunWorkflowSteps(steps, askVals := "", collected := "", varsOut := "") {
+    ; The run itself is WfRunStepsInner; this only makes sure the run's
+    ; secret values (WfHideSecrets) are let go however it ends.
+    global wfRunSecrets
+    try return WfRunStepsInner(steps, askVals, collected, varsOut)
+    finally wfRunSecrets := []
+}
+
+WfRunStepsInner(steps, askVals, collected, varsOut) {
+    global wfRunSecrets
     ; Collect every `ask` input before anything runs, so the user answers
     ; up front and the rest of the run is hands-free. A caller (the loop
     ; runner feeding CSV rows) may pass a ready Map(label -> answer)
@@ -485,6 +583,13 @@ RunWorkflowSteps(steps, askVals := "", collected := "", varsOut := "") {
         vars.CaseSense := false         ; a caller's pre-seeded one keeps its own setting
     for k, v in askVals
         vars[k] := v
+    ; A secret input's value (a password) is typed where its steps say, and
+    ; shown or written nowhere: the log, the record and the popups hide it.
+    wfRunSecrets := WfSecretValues(askVals)
+    ; waitfile: what each watched folder holds NOW, so a file counts as new
+    ; only when it arrived (or changed) after the run started — and a fresh
+    ; claim list, so this run never hands out the same file twice.
+    WfFileRunBegin(steps, vars)
 
     i := 1, n := steps.Length
     while (i <= n) {
@@ -497,7 +602,7 @@ RunWorkflowSteps(steps, askVals := "", collected := "", varsOut := "") {
         t := sr[1]
         WfLog("step " i "/" n "  " WfOneLine(WfDesc(s)))
         if (t = "ask") {                ; type the answer collected up front
-            SendText(askVals.Get(WfAskLabel(sr), ""))
+            SendText(WfDryRunSafe(askVals.Get(WfAskLabel(sr), "")))
             Sleep(150)
             i += 1
             continue
@@ -574,7 +679,7 @@ RunWorkflowSteps(steps, askVals := "", collected := "", varsOut := "") {
             ; The as-written window and label name the box in the reason (like
             ; `run` below): the reason travels (record -> MCP), and a filled-in
             ; field may carry client data. The VALUE is never in it at all.
-            r := WfFill(sr[2], sr[3], sr[4], s[2], s[3])
+            r := WfFill(sr[2], sr[3], WfDryRunSafe(sr[4]), s[2], s[3])
             for note in r.notes
                 WfLog("       note: " WfOneLine(note))
             if (r.err != "") {
@@ -584,6 +689,60 @@ RunWorkflowSteps(steps, askVals := "", collected := "", varsOut := "") {
                 }
                 return WfRunFail(i, n, s, sr, r.err, r.detail)
             }
+            i += 1
+            continue
+        }
+        if (t = "click" || t = "dblclick" || t = "rclick" || t = "hover") {
+            ; The reason names the element AS WRITTEN (WfRunFail unsubstitutes
+            ; it); the advice about the recorded spot is local-only detail.
+            try
+                r := WfPointerStep(sr)
+            catch as e      ; e.g. WinGetPos on a window that closed mid-step
+                r := {err: "Unexpected error: " e.Message, detail: "", notes: []}
+            for note in r.notes
+                WfLog("       note: " note)
+            if (r.err != "") {
+                if WfAborted() {        ; the Stop cut this step's wait short — not a real failure
+                    WfRunFinish("stopped")
+                    return false
+                }
+                return WfRunFail(i, n, s, sr, r.err, r.detail)
+            }
+            i += 1
+            continue
+        }
+        if (t = "waitfile") {           ; wait for a new, finished file; its path becomes {{Name}}
+            r := WfWaitFileStep(i, s, vars)
+            for note in r.notes
+                WfLog("       note: " note)
+            if !r.ok {
+                if (r.aborted || WfAborted()) {     ; Stop ended the wait — quiet, like any stop
+                    WfRunFinish("stopped")
+                    return false
+                }
+                ; Fixed wording + the as-written <where> only, recorded as
+                ; built; the folder it resolved to goes to the popup alone.
+                return WfRunFail(i, n, s, sr, r.reason, r.detail, true)
+            }
+            nm := Trim(s[2])
+            if (nm != "")
+                vars[nm] := r.value     ; run-local like capture — never a sheet column
+            i += 1
+            continue
+        }
+        if (t = "renamefile" || t = "movefile") {   ; never replaces, never duplicates
+            r := WfFileChangeStep(i, s, vars)
+            for note in r.notes
+                WfLog("       note: " note)
+            if !r.ok {
+                if (r.aborted || WfAborted()) {
+                    WfRunFinish("stopped")
+                    return false
+                }
+                return WfRunFail(i, n, s, IsObject(r.sr) ? r.sr : sr, r.reason, r.detail, true)
+            }
+            if (r.newPath != "")        ; "" = a dry run: nothing moved, so no value moves
+                WfFileFollow(s[2], vars, r.newPath)
             i += 1
             continue
         }
@@ -649,10 +808,32 @@ RunWorkflowSteps(steps, askVals := "", collected := "", varsOut := "") {
 ; selected_file / selected_files only READ the run's snapshot (wfSelection)
 ; — never Explorer itself — so the authoring-time check (WfUndefinedVars)
 ; stays free of COM, and every step of a run sees the same files.
+;
+; The NAMES come from WfIsBuiltinName alone (so the two can't drift): a name
+; it doesn't know is never found here. A {{date:FORMAT}} whose format
+; WfDateFormat doesn't know is a built-in NAME but not found — it stays as
+; written, like any unknown name.
+;
+; wfBuiltinReads counts the calls, for the self-test's proof that the
+; authoring checks (WfUndefinedVars, WfValueInputNames, WfAskLabels,
+; WfFileStepProblem) never read a value — none of them may call this.
+global wfBuiltinReads := 0
 WfBuiltinVar(name, &found) {
-    global wfSelection
+    global wfSelection, wfBuiltinReads
+    wfBuiltinReads += 1
+    found := false
+    if !WfIsBuiltinName(name)
+        return ""
+    if (SubStr(StrLower(name), 1, 5) = "date:") {
+        v := WfDateFormat(SubStr(name, 6), &ok)
+        found := ok
+        return v
+    }
     found := true
     switch StrLower(name) {
+        case "downloads": return WfDownloadsDir()
+        case "documents": return WfDocumentsDir()
+        case "desktop":   return WfDesktopDir()
         case "clipboard": return A_Clipboard
         case "date":      return FormatTime(A_Now, "yyyy-MM-dd")
         case "time":      return FormatTime(A_Now, "HH:mm")
@@ -688,31 +869,48 @@ global wfSelection := ""
 ; same name (which wins, like every built-in): 0 neither, 1 only the plural,
 ; 2 the singular (with or without the plural).
 WfSelectionNeeds(steps) {
+    u := WfSelectionUsage(steps)
+    return u.single ? 2 : u.plural ? 1 : 0
+}
+
+; Which of the two names the workflow uses, each on its own: {single, plural}.
+; The loop needs the split (2026-11-10): one pass per selected file is only
+; offered when the workflow uses the singular and NOT the plural — in a pass
+; the selection is just that one file, so {{selected_files}} would quietly
+; shrink from all of them to one.
+WfSelectionUsage(steps) {
     defined := Map()
     defined.CaseSense := false
     for nm in WfVarNames(steps)
         defined[nm] := true
-    need := 0
+    single := false, plural := false
     for s in steps {
         txt := WfStepSubstText(s), pos := 1
         while (at := RegExMatch(txt, "\{\{\s*([^{}]+?)\s*\}\}", &m, pos)) {
             nm := StrLower(m[1])
             if !defined.Has(nm) {
                 if (nm = "selected_file")
-                    need := 2
-                else if (nm = "selected_files" && need < 1)
-                    need := 1
+                    single := true
+                else if (nm = "selected_files")
+                    plural := true
             }
             pos := at + StrLen(m[0])
         }
     }
-    return need
+    return {single: single, plural: plural}
 }
 
 ; "" when the run may start; otherwise the reason it can't. Takes the
 ; snapshot if the host hasn't. Never guesses: the singular with 0 or several
 ; files selected is an error, not "the first one".
-WfSelectionPrecheck(steps) {
+;
+; phrase: given only by a plain run ("open <phrase>"). With several files
+; selected and a workflow that uses the singular alone, the refusal then
+; says what to say instead — the loop runs it once per file (2026-11-10).
+; Every other caller (a Studio test, a loop, a batch) keeps the old text:
+; "open loop" would be no help there, and the loop refuses a workflow that
+; also uses the plural.
+WfSelectionPrecheck(steps, phrase := "") {
     global wfSelection
     need := WfSelectionNeeds(steps)
     if !need
@@ -720,6 +918,9 @@ WfSelectionPrecheck(steps) {
     if !IsObject(wfSelection)
         wfSelection := ExplorerSelectedFiles()
     n := wfSelection.Length
+    if (need = 2 && n > 1 && phrase != "" && !WfSelectionUsage(steps).plural)
+        return n " files are selected, and `"open " phrase "`" works on one file at a time. "
+            . "To run it once for each selected file, say:  open loop " phrase
     if (need = 2 && n != 1)
         return "Select exactly one file in File Explorer first — found " n ". "
             . "This workflow uses {{selected_file}}: the one file selected in the "
@@ -739,6 +940,97 @@ WfSelectionReport(reason) {
         WfTray(WfOneLine(reason, 200), "VoiceKit workflow", "Icon!")
     else
         MsgBox(reason, "VoiceKit workflow", "Icon! 262144")   ; 262144 = always-on-top
+}
+
+; Test seam for the hand-over below: set it to a function and it is called
+; with the loop's command line INSTEAD of starting it (a throw counts as a
+; failed launch). Nothing else sets it.
+global wfLoopHandOverSeam := ""
+
+; "open <name>" with several files selected in File Explorer, for a workflow
+; that works on one file ({{selected_file}} and not {{selected_files}}):
+; start the loop (lib\LoopRunner.ahk "<Base>"), which asks once, then runs
+; it once per file. Called by RunWorkflow at the selection refusal, after the
+; snapshot. True when the run was handled (handed over, or refused because a
+; loop is already running); false leaves the refusal to the caller.
+;
+; Only a plain run hands over, and only when the loop would run THIS steps
+; file on the files the user selected:
+;   - no command-line files (A_Args stand in for Explorer; the loop reads
+;     Explorer, so it would work on other files);
+;   - not quiet, not a test or dry run (those never start anything);
+;   - the singular alone, and more than one item in the snapshot;
+;   - the loop runner beside this engine, and the steps file the very one it
+;     loads for that base (<lib>\..\workflows\<Base>.steps.txt; a copy or a
+;     fixture elsewhere would be swapped for the installed workflow).
+; A running loop is never replaced (LoopRunner is #SingleInstance Force):
+; the run is refused with fixed words instead. The record is written BEFORE
+; the launch, so the loop's own record under the same name is the later
+; one. Nothing but the base and a fixed word goes on the command line:
+;     "<AutoHotkey>" "<lib>\LoopRunner.ahk" "<Base>" "" "handover"
+; A file name must not show in a process list, and the loop re-reads the
+; selection itself. The word (third, after an empty batch file, so the base
+; stays first and a batch file second, where every reader of a loop's
+; command line looks for them) tells the loop it was handed over: it then
+; runs one pass per selected file or nothing at all, never the ordinary
+; run-until-stopped loop (the selection may have shrunk to one file by the
+; time it reads it). An argument reaches only the loop itself, unlike an
+; environment variable, which every program a pass starts would inherit.
+WfSelectionHandOver(steps, stepsFile) {
+    global wfRunQuiet, wfSelection, wfRunName, wfLoopHandOverSeam
+    if (A_Args.Length || wfRunQuiet || WfTestShimLoaded())
+        return false
+    u := WfSelectionUsage(steps)
+    if (!u.single || u.plural || !IsObject(wfSelection) || wfSelection.Length < 2)
+        return false
+    runner := WfLongPath(A_LineFile "\..\LoopRunner.ahk")
+    attr := FileExist(runner)
+    if (attr = "" || InStr(attr, "D"))
+        return false
+    base := ""
+    Loop Files WfLongPath(stepsFile)    ; the name as stored, however it was spelled
+        base := WfRunNameFromFile(A_LoopFileName)
+    if (base = "" || WfLongPath(A_LineFile "\..\..\workflows\" base ".steps.txt") != WfLongPath(stepsFile))
+        return false                    ; != ignores case
+    if WfScriptRunning(runner) {
+        WfRunRecordSimple(wfRunName, "error", "Several files are selected, and a loop is already running.")
+        MsgBox("A loop is already running. Stop it first (the Stop Looping button, or Ctrl+Alt+Shift+X), "
+            . "then say: open " WfRunPhrase(base), "VoiceKit workflow", "Icon! 262144")   ; 262144 = always-on-top
+        return true
+    }
+    WfRunRecordSimple(wfRunName, "cancelled", "Several files are selected - handed over to the loop, "
+        . "which asks first and then runs it once for each file.")
+    cmd := '"' A_AhkPath '" "' runner '" "' base '" "" "handover"'
+    try {
+        if IsObject(wfLoopHandOverSeam) {
+            f := wfLoopHandOverSeam
+            f(cmd)
+        } else
+            Run(cmd, WfLongPath(A_LineFile "\..\.."))     ; the root, as the loop's shortcut starts it
+    } catch
+        return false                    ; the caller's refusal replaces the record above
+    return true
+}
+
+; Is the AutoHotkey script at scriptPath running? Every AutoHotkey script has
+; a hidden main window of class AutoHotkey titled "<its full path> -
+; AutoHotkey v2.x" (measured on 2.0.26: the path is the long, normalised one
+; whatever spelling started it). Only this exact path counts, case ignored:
+; another install's copy of the same script is not it.
+WfScriptRunning(scriptPath) {
+    want := WfLongPath(scriptPath) " - AutoHotkey"
+    prev := A_DetectHiddenWindows
+    DetectHiddenWindows(true)
+    try {
+        for h in WinGetList("ahk_class AutoHotkey") {
+            t := ""
+            try t := WinGetTitle("ahk_id " h)
+            if (SubStr(t, 1, StrLen(want)) = want)
+                return true
+        }
+    } finally
+        DetectHiddenWindows(prev)
+    return false
 }
 
 ; An argument as a full path (a relative one is taken against the working
@@ -1234,6 +1526,1589 @@ WfModuleChoices(root := "") {
     return out
 }
 
+; ============================================================
+;  File steps — waitfile / renamefile / movefile (2026-11-10)
+;
+;      waitfile|<name>|<where>|<seconds, blank = 120>
+;      renamefile|<file>|<new name>|
+;      movefile|<file>|<to folder>|<blank or create>
+;
+;  What it takes to make them safe on an office's client files:
+;
+;  - A reason that travels (run record, log, MCP) holds ONLY fixed
+;    wording plus the step's as-written text — never a resolved
+;    folder, file name or value. The resolved detail goes to the
+;    local popup alone (WfRunFail's detail), and the reason is
+;    recorded as built (WfRunFail asBuilt), not run through
+;    WfUnsubst.
+;  - Nothing is ever replaced and nothing is ever duplicated:
+;    MoveFileExW WITHOUT MOVEFILE_REPLACE_EXISTING, a clash adds
+;    " (2)", " (3)"... before the extension, and a move between
+;    drives copies (fail-if-exists) then deletes the source — or
+;    deletes the copy again when the source won't go.
+;  - "New" is measured, not guessed: each watched folder is listed
+;    when the run starts (WfFileRunBegin) and a file counts only if
+;    its name is not in that list or its size / last-write time
+;    (100-ns FILETIMEs from FindFirstFileExW, not FileGetTime's
+;    1-second strings) changed. A file this run already returned,
+;    renamed or moved is CLAIMED — by NTFS file identity (volume
+;    serial + file index, which survives a rename and a same-volume
+;    move — measured), by path where a file system has no IDs — and
+;    is never returned again. Without that, waitfile -> renamefile
+;    in Downloads -> waitfile returned the first download twice: its
+;    new name isn't in the start-of-run list.
+;  - "Finished" = not a partial name, no <name>.crdownload / .part
+;    beside it, it opens for reading while denying writers, and its
+;    size and write time held still across two polls (a 0-byte file
+;    must also stay 0 bytes for wfFileZeroHoldMs).
+;  - Patterns are matched HERE (WfWildRegex), never by Windows: the
+;    folder is listed with "\*", because Windows' own wildcard rules
+;    make *.pdf match "y.pdfx" (measured).
+;  - Stop is quick and quiet: every wait is WfSleep slices.
+;  - A dry run (lib\DryRunShim.ahk loaded) logs the step through
+;    _VkDryRunNote and changes nothing.
+; ============================================================
+
+; Self-tests point the Downloads folder somewhere in %TEMP%: a test must
+; never touch the real one. Read through WfDownloadsDir(), which {{downloads}}
+; uses too, so one setting redirects both.
+global wfDownloadsOverride := ""
+; The timings, as globals so the self-test can shorten them.
+global wfFilePollMs := 250          ; how often waitfile lists the folder
+global wfFileZeroHoldMs := 2000     ; a 0-byte file must stay 0 bytes this long
+global wfFileLockMs := 5000         ; how long rename/move retry a file another program has open
+global wfFileNoteMs := 2000         ; a wait longer than this shows the local "waiting" note
+; Self-test seam: take the move-between-drives path (copy, then delete the
+; source) on one volume, where MoveFileExW would never report error 17.
+global wfFileForceCopy := false
+; The current run's state (WfFileRunBegin resets it): folder -> listing,
+; and the files this run has claimed (file IDs, and paths as a fallback).
+global wfFileBases := Map()
+global wfFileClaimIds := Map()
+global wfFileClaimPaths := Map()
+
+; ---- shared helpers (Workflow Studio, Draft With AI and the MCP writer
+; ---- check steps with these; mcp\voicekit_writer.py mirrors them) -------
+
+; Why `name` can't be a file name, or "" when it can. `name` is checked
+; EXACTLY as given — no trimming (renamefile trims the typed name before it
+; adds the extension, and checks the FINAL name). Returns the tail of the
+; sentence "The new name isn't a valid file name — <tail>.", first match in
+; this order:
+;   "it is empty"                       name is ""
+;   'it contains "<c>"'                 the FIRST character (left to right)
+;                                       that is one of \ / : * ? " < > | ,
+;                                       quoted (it contains ":" — a bare
+;                                       character before the full stop was
+;                                       easy to miss, 2026-11-10); a character
+;                                       below U+0020 met first is reported as
+;                                       "it contains a control character"
+;   "it ends with a dot or a space"     last character is "." or " "
+;   "Windows reserves that name"        the part before the FIRST dot, with
+;                                       trailing spaces removed, is CON PRN
+;                                       AUX NUL COM1-COM9 LPT1-LPT9 (any case):
+;                                       "con.pdf", "COM1.txt", "CON" — not
+;                                       "COM0", not "CONSOLE"
+; A leading space is allowed (Windows allows it).
+WfFileNameProblem(name) {
+    if (name = "")
+        return "it is empty"
+    if ((c := WfBadNameChar(name)) != "")
+        return c = "control" ? "it contains a control character" : 'it contains "' c '"'
+    last := SubStr(name, -1)
+    if (last = "." || last = " ")
+        return "it ends with a dot or a space"
+    dot := InStr(name, ".")
+    stem := RTrim(dot ? SubStr(name, 1, dot - 1) : name, " ")
+    if RegExMatch(stem, "i)^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$")
+        return "Windows reserves that name"
+    return ""
+}
+
+; The first character of `s` (left to right) that no file or folder name
+; may hold: one of \ / : * ? " < > | (returned as itself), or a character
+; below U+0020 (returned as the word "control"). "" when there is none.
+WfBadNameChar(s) {
+    loop parse s {
+        if (Ord(A_LoopField) < 32)
+            return "control"
+        if InStr('\/:*?"<>|', A_LoopField)
+            return A_LoopField
+    }
+    return ""
+}
+
+; How many characters of `path` are its ROOT, judged by the text alone:
+;   X:\                 3   (a drive letter, a colon, a backslash)
+;   \\server\share      the length of that text, without a following "\":
+;                       server and share non-empty and free of \ and /,
+;                       server not "?" or "." (no \\?\ or \\.\ device paths)
+; 0 when there is no root ("C:x", "\x", "x\y", "C:/x", "", "\\srv").
+WfPathRootLen(path) {
+    if RegExMatch(path, "^[A-Za-z]:\\")
+        return 3
+    if (RegExMatch(path, "^\\\\([^\\/]+)\\([^\\/]+)(?=\\|$)", &m) && m[1] != "?" && m[1] != ".")
+        return StrLen(m[0])
+    return 0
+}
+
+; True when `path` is a FULL path, judged by its text alone (never the disk):
+; it has a root (WfPathRootLen) and the rest — the segments after the root —
+; has no empty segment (it doesn't start or end with "\" and holds no "\\";
+; a bare root may end in "\"), no segment made only of dots (".", "..",
+; "..."), and no "/", "*" or "?" anywhere: Windows takes "/" as a separator
+; and FileExist/DirExist take * and ? as wildcards, so none of them can be
+; part of a path a step names (2026-11-10: "C:\Clients\.." and
+; "C:\Clients\N/A" passed before and sent a client's file elsewhere). So
+; "C:\", "C:\x", "\\srv\share", "\\srv\share\", "\\srv\share\x" are full;
+; "C:x", "\x", "x\y", "C:/x", "C:\x\", "C:\a\\b", "C:\a\..", "C:\a/b",
+; "C:\*.pdf" are not. The caller trims and strips one pair of quotes
+; (WfCleanPath) first.
+WfIsFullPath(path) {
+    if !(n := WfPathRootLen(path)) || InStr(path, "/") || RegExMatch(path, "[*?]")
+        return false
+    rest := SubStr(path, n + 1)
+    if (n > 3) {                        ; \\server\share: the rest starts at its "\"
+        if (rest = "" || rest = "\")
+            return true
+        rest := SubStr(rest, 2)
+    }
+    if (rest = "")
+        return true
+    for seg in StrSplit(rest, "\")
+        if (seg = "" || RegExMatch(seg, "^\.+\z"))
+            return false
+    return true
+}
+
+; A FOLDER a step will create, move into or watch, after its values are
+; filled in (2026-11-10: a value must never redirect a file). `folder` is
+; the text after WfCleanPath; one trailing "\" is ignored. Returns "" when
+; the folder is usable — and `norm` then holds it NORMALISED, which is what
+; every later use must see — or the tail of "The folder to move it to /
+; The folder to watch isn't a valid folder — <tail>.":
+;   "it isn't a full path"          no root (WfPathRootLen = 0); callers
+;                                   check the root first and say "must be
+;                                   a full path" instead
+;   'it contains "/"'               a "/" anywhere
+; then, segment by segment after the root, left to right, the first of:
+;   "one of its folder names is empty"          the segment is "" or only spaces
+;   "one of its folder names is only dots"      ".", "..", "..." (after trimming spaces)
+;   'one of its folder names contains "<c>"'    WfBadNameChar's character
+;   "one of its folder names contains a control character"
+;   "Windows reserves one of its folder names"  CON, PRN, NUL.txt, ...
+; Normalising a segment = trim spaces at both ends, strip trailing dots,
+; trim spaces again — what File Explorer does to a folder named by hand,
+; so " Smith" and "Smith." are the folder "Smith", not a second folder
+; beside it (Windows itself would make " Smith"). norm = the root (with its
+; "\" for a drive) + the normalised segments joined by "\"; a bare root
+; stays "C:\" / "\\srv\share".
+WfFolderProblem(folder, &norm := "") {
+    norm := ""
+    p := WfFolderNoSlash(folder)
+    if !(n := WfPathRootLen(p))
+        return "it isn't a full path"
+    if InStr(p, "/")
+        return 'it contains "/"'
+    root := SubStr(p, 1, n), rest := SubStr(p, n + 1)
+    if (n > 3) {                        ; \\server\share
+        if (rest = "" || rest = "\") {
+            norm := root
+            return ""
+        }
+        rest := SubStr(rest, 2), root .= "\"
+    }
+    if (rest = "") {
+        norm := root
+        return ""
+    }
+    out := ""
+    for seg in StrSplit(rest, "\") {
+        t := Trim(seg, " ")
+        if (t = "")
+            return "one of its folder names is empty"
+        if RegExMatch(t, "^\.+\z")
+            return "one of its folder names is only dots"
+        ; Until it stops changing: one pass turned ".. ." into ".." (and
+        ; ". ." into "."), so C:\Clients\{{Client}} with the value ".. ."
+        ; meant C:\ (2026-11-10, found by the Python mirror's parity test).
+        ; A name that ends up empty or only dots is refused like "..".
+        loop {
+            nt := Trim(RTrim(t, "."), " ")
+            if (nt == t)
+                break
+            t := nt
+        }
+        if (t = "" || RegExMatch(t, "^\.+\z"))
+            return "one of its folder names is only dots"
+        if ((c := WfBadNameChar(t)) != "")
+            return c = "control" ? "one of its folder names contains a control character"
+                : 'one of its folder names contains "' c '"'
+        if (WfFileNameProblem(t) = "Windows reserves that name")
+            return "Windows reserves one of its folder names"
+        out .= (out = "" ? "" : "\") t
+    }
+    norm := root out
+    return ""
+}
+
+; The FILE a rename/move acts on, after its values are filled in and
+; WfCleanPath: "" when its text is a usable full path to a file, else
+;   "not full"    no root (WfPathRootLen = 0)  -> "... must be a full path."
+;   "not valid"   a root, but the rest has an empty segment (a doubled or
+;                 trailing "\"), a segment made only of dots, or one of
+;                 / : * ? " < > | or a control character
+;                                              -> "... isn't a valid file path."
+; Nothing is trimmed: a real file name may start with a space. Checked
+; BEFORE FileExist/DirExist, which take * and ? as wildcards (2026-11-10: a
+; source ending "\*" read as "That's a folder").
+WfSourcePathProblem(src) {
+    if !(n := WfPathRootLen(src))
+        return "not full"
+    rest := SubStr(src, n + 1)
+    if (n > 3)
+        rest := SubStr(rest, 2)         ; \\server\share\<rest>
+    if (rest = "")
+        return "not valid"              ; a bare root is a folder, never the file
+    for seg in StrSplit(rest, "\")
+        if (seg = "" || RegExMatch(seg, "^\.+\z") || WfBadNameChar(seg) != "")
+            return "not valid"
+    return ""
+}
+
+; A file name's EXTENSION for renamefile/movefile, "" when it has none:
+; the text after the LAST dot, when it is 1-10 characters long, holds no
+; space, and the dot isn't the name's first character. SplitPath calls
+; " final" the extension of "Smith Jr. final" and "hidden" that of
+; ".hidden" (2026-11-10: "James. final" and "new.hidden" came out of a
+; rename) — by this rule both have none. "a.pdf" -> "pdf", "a.tar.gz" ->
+; "gz", "a." -> "", "2025.11.10 Smith" -> "" ("10 Smith" holds a space).
+WfFileExt(name) {
+    dot := InStr(name, ".", , -1)
+    if (dot <= 1)
+        return ""
+    ext := SubStr(name, dot + 1)
+    return (StrLen(ext) >= 1 && StrLen(ext) <= 10 && !InStr(ext, " ")) ? ext : ""
+}
+
+; A path as written by a person: surrounding spaces/tabs trimmed, then ONE
+; surrounding pair of double quotes removed (a Windows path can't contain a
+; quote, so they can only be cmd habit), then trimmed again.
+WfCleanPath(p) {
+    p := Trim(p)
+    if (StrLen(p) >= 2 && SubStr(p, 1, 1) = '"' && SubStr(p, -1) = '"')
+        p := Trim(SubStr(p, 2, -1))
+    return p
+}
+
+; One trailing backslash removed, except from a root ("C:\").
+WfFolderNoSlash(f) {
+    if (SubStr(f, -1) = "\" && !RegExMatch(f, "^[A-Za-z]:\\$"))
+        return SubStr(f, 1, -1)
+    return f
+}
+
+; A waitfile step's timeout. raw blank -> 120. Otherwise, after trimming, it
+; must be digits with an optional fraction ("5", "0.5", ".5" — no sign, no
+; exponent: "1e3" is refused) and its value above 0 and at most 3600. Junk
+; returns 120 with `err` set to a sentence the authoring surfaces show
+; (the engine just runs with 120); a good value returns the number, err "".
+WfWaitfileSecs(raw, &err := "") {
+    err := ""
+    v := Trim(raw)
+    if (v = "")
+        return 120
+    ; \z, not $: PCRE's $ also matches before a final line feed, and "5`n"
+    ; then reached Number(), which throws (2026-11-10).
+    if RegExMatch(v, "^(\d+(\.\d+)?|\.\d+)\z") {
+        x := Number(v)
+        if (x > 0 && x <= 3600)
+            return x
+    }
+    err := "The time limit must be a number of seconds above 0 and at most 3600 (blank = 120)."
+    return 120
+}
+
+; A {{date:FORMAT}} format -> today's date in it (or `when`'s, a YYYYMMDD...
+; timestamp — the self-test pins one). The format is read left to right in
+; RUNS: each maximal run of ONE ASCII letter repeated (any case — "Mm" is
+; one run of two M's) is one token, and the run must be exactly one of
+;   YYYY 2025   YY 25   MMMM March   MMM Mar   MM 03   M 3   DD 07   D 7
+; (month names in the user's language). Any other run — "DDD", "MMMMM",
+; "YYY", "YYYYY", "Y" — or any other ASCII letter makes the format unknown:
+; returns "" and ok = false, and the caller leaves {{date:...}} as written
+; (2026-11-10: greedy matching turned "DDD" into "077" and "MMMMM" into
+; "March3" with ok = true). Every other character (digits, "-", ".",
+; spaces, non-ASCII) is copied as a separator. The format is trimmed first;
+; an empty one is {{date}} (YYYY-MM-DD).
+; AutoHotkey's own FormatTime codes are case-sensitive and mean other things
+; in the other case — "MM-DD-YYYY" gives "11-DD-YYYY", "yyyy-mm-dd" puts the
+; MINUTES in the middle (measured) — so they are never handed raw.
+WfDateFormat(fmt, &ok := false, when := "") {
+    ok := false
+    try {
+        if (when = "")
+            when := A_Now
+        fmt := Trim(fmt)
+        y := SubStr(when, 1, 4), mo := SubStr(when, 5, 2), d := SubStr(when, 7, 2)
+        if (fmt = "") {
+            ok := true
+            return y "-" mo "-" d
+        }
+        out := "", i := 1, n := StrLen(fmt)
+        while (i <= n) {
+            ch := SubStr(fmt, i, 1)
+            if !RegExMatch(ch, "^[A-Za-z]$") {
+                out .= ch, i += 1
+                continue
+            }
+            j := i + 1
+            while (j <= n && SubStr(fmt, j, 1) = ch)         ; = ignores case, on purpose
+                j += 1
+            switch StrUpper(SubStr(fmt, i, j - i)), true {
+                case "YYYY": out .= y
+                case "YY":   out .= SubStr(y, 3)
+                case "MMMM": out .= FormatTime(when, "MMMM")
+                case "MMM":  out .= FormatTime(when, "MMM")
+                case "MM":   out .= mo
+                case "M":    out .= Integer(mo)
+                case "DD":   out .= d
+                case "D":    out .= Integer(d)
+                default:     return ""
+            }
+            i := j
+        }
+        ok := true
+        return out
+    }
+    return ""
+}
+
+; A waitfile <where>, split by its TEXT alone (never the disk) — works on
+; the as-written or the resolved text. -> {folder, pattern, downloads}:
+;   ""                -> folder "", pattern "",       downloads true  (any new file in Downloads)
+;   no backslash      -> folder "", pattern = text,   downloads true  ("*.pdf", "statement.pdf")
+;   otherwise split at the LAST backslash: when the last segment holds * or ?
+;   it is the pattern and the rest the folder ("C:\Scans\*.pdf" -> "C:\Scans",
+;   "*.pdf"); when it holds neither, the WHOLE text is the folder, any file
+;   ("C:\Scans\{{Client}}" -> that folder, pattern "") — so a folder that
+;   doesn't exist yet fails as a folder instead of becoming a file name.
+; The text is cleaned first (WfCleanPath); the folder loses one trailing
+; backslash unless it is a root ("C:\*.pdf" -> "C:\"). pattern "" = any file.
+; The caller checks the folder (WfPathRootLen, then WfFolderProblem — see
+; WfWatchTarget). Pattern rules: WfWildRegex.
+WfWhereParts(where) {
+    w := WfCleanPath(where)
+    if !InStr(w, "\")
+        return {folder: "", pattern: w, downloads: true}
+    pos := InStr(w, "\", , -1)
+    last := SubStr(w, pos + 1)
+    if RegExMatch(last, "[*?]")
+        folder := SubStr(w, 1, pos), pattern := last
+    else
+        folder := w, pattern := ""
+    return {folder: WfFolderNoSlash(folder), pattern: pattern, downloads: false}
+}
+
+; A waitfile pattern as an anchored, case-insensitive regex: * = any run of
+; characters, ? = exactly one, everything else literal. "" for "" (any file).
+WfWildRegex(pat) {
+    if (pat = "")
+        return ""
+    rx := "i)^"
+    loop parse pat {
+        ch := A_LoopField
+        if (ch = "*")
+            rx .= ".*"
+        else if (ch = "?")
+            rx .= "."
+        else
+            rx .= InStr("\.^$+()[]{}|", ch) ? "\" ch : ch
+    }
+    return rx "$"
+}
+
+; THE authoring-time check of a file step (2026-11-10): Workflow Studio's
+; OK button, Draft With AI's parser (ParseDraft) and — through its mirror
+; file_step_problem — mcp\voicekit_writer.create_workflow all call it, and a
+; conformance test compares the two on one corpus, character for character.
+; t, a, b, c = the step's type and fields AS WRITTEN. Returns "" or ONE plain
+; sentence (no "Step N:" prefix; the caller adds its own). Never touches the
+; disk and never reads a value: a {{Name}} is checked as text only. Any type
+; other than waitfile/renamefile/movefile returns "". Authoring only: nothing
+; at run or load time calls it, so a saved workflow always runs as written.
+;
+; Rules, checked in this order — the first problem wins. "Trimmed" = spaces
+; and tabs at both ends removed. A {{token}} is \{\{\s*([^{}]+?)\s*\}\}; a
+; DATE token is one whose name starts "date:" (any case), its format being
+; the rest (WfDateFormat decides whether it is known). STRAY braces = a "{{"
+; or "}}" left in the text once every {{token}} is removed ("{{Client}" is
+; one brace short — at run time it would be taken literally). An EMPTY token
+; = one whose name holds nothing but spaces and characters below U+0020
+; ("{{ }}", "{{`t}}", a line break): no value can be named that, so at run
+; time the step always stops with "still has {{ }} in it".
+;   waitfile|<name>|<where>|<seconds>
+;     1 name trimmed is ""                      -> MSG_NAME_BLANK
+;     2 name holds "{" or "}"                   -> MSG_NAME_BRACES
+;     3 name holds "|"                          -> MSG_NAME_PIPE
+;     4 name holds a control character (a line break, a tab inside it)
+;                                                -> MSG_NAME_CONTROL
+;     5 name is a built-in's (WfIsBuiltinName) or "file_name", any case — it
+;       would change what that built-in means in every later step
+;                                                -> MSG_NAME_BUILTIN(name)
+;     6 <where>: each date token, left to right, whose format is unknown
+;                                                -> MSG_DATE_UNKNOWN(token)
+;     7 <where> holds an empty token            -> MSG_WATCH_EMPTY
+;     8 <where> holds stray braces              -> MSG_WATCH_BRACES
+;     9 <where> holds a "\": its folder (WfWhereParts) is checked — with no
+;       "{{" in <where>: no root -> MSG_WATCH_NOT_FULL, or a WfFolderProblem
+;       tail -> MSG_WATCH_BAD(tail); with "{{": WfFolderTextProblem says
+;       "not full" -> MSG_WATCH_NOT_FULL, or a tail -> MSG_WATCH_BAD(tail)
+;    10 <where> holds no "\": its text outside the {{tokens}} holds "/" or
+;       ":" (a folder written without a backslash: "C:/Scans", "D:")
+;                                                -> MSG_WATCH_NOT_FULL
+;       or one of " < > | or a control character, which no file name has
+;                                                -> MSG_WATCH_NEVER(c)
+;    11 WfWaitfileSecs(<seconds>) sets an error -> that error text
+;   renamefile|<file>|<new name>|  and  movefile|<file>|<folder>|<create>
+;     1 file trimmed is ""                      -> MSG_FILE_BLANK(verb)
+;     2 file holds a {{selected_files}} token (any case)
+;                                                -> MSG_FILE_PLURAL(verb)
+;     3 file holds an empty token               -> MSG_FILE_EMPTY(verb)
+;     4 file holds stray braces                 -> MSG_FILE_BRACES(verb)
+;     5 file holds no "{{": WfSourcePathProblem(WfCleanPath(file)) says
+;       "not full" -> MSG_FILE_NOT_FULL(verb), "not valid" ->
+;       MSG_FILE_NOT_VALID(verb) ("Download" without braces is no file)
+;   renamefile, then:
+;     6 new name trimmed is ""                  -> MSG_NEWNAME_BLANK
+;     7 a {{time}} or {{datetime}} token (any case) -> MSG_NEWNAME_TIME
+;     8 each date token, left to right: unknown -> MSG_DATE_UNKNOWN(token);
+;       its format holds a WfBadNameChar        -> MSG_DATE_BADCHAR(token, c)
+;     9 the new name trimmed, with every {{token}} removed, holds a WfBadNameChar
+;                                                -> MSG_NEWNAME_CHAR(c)
+;       (the character check only: a name made only of values is fine; a
+;       tab at either end is trimmed by the rename, so it is no problem)
+;    10 the new name holds an empty token       -> MSG_NEWNAME_EMPTY
+;    11 the new name holds stray braces         -> MSG_NEWNAME_BRACES
+;    12 the new name trimmed, every {{token}} standing in as "_" (a letter
+;       could complete a reserved word: "AU{{x}}" is not "AUX"), plus
+;       ".pdf", gets a WfFileNameProblem tail — in practice only
+;       "Windows reserves that name": the rename only adds the extension
+;       after the typed name, and Windows judges the part before the first
+;       dot, so "CON", "lpt1", "NUL.txt", "con .pdf" and "CON.{{Client}}"
+;       fail at every run, while "CON{{Client}}" (the value joins that
+;       part) and "{{Client}}" can work         -> MSG_NEWNAME_BAD(tail)
+;    13 the new name with every {{token}} removed, trimmed, is longer than
+;       255 characters (StrLen: UTF-16 units) — no file name is that long,
+;       whatever the folder (a shorter name can still be too long for a
+;       deep folder: the run says so)          -> MSG_NEWNAME_LONG
+;    14 the last field trimmed isn't ""         -> MSG_RENAME_C
+;   movefile, then:
+;     6 folder trimmed is ""                    -> MSG_FOLDER_BLANK
+;     7 each date token in the folder, left to right, whose format is
+;       unknown                                 -> MSG_DATE_UNKNOWN(token)
+;     8 the folder holds an empty token         -> MSG_MOVE_EMPTY
+;     9 the folder holds stray braces           -> MSG_MOVE_BRACES
+;    10 the folder after WfCleanPath, one trailing "\" off — with no "{{":
+;       no root -> MSG_MOVE_NOT_FULL, or a WfFolderProblem tail ->
+;       MSG_MOVE_BAD(tail); with "{{": WfFolderTextProblem says "not full"
+;       -> MSG_MOVE_NOT_FULL, or a tail -> MSG_MOVE_BAD(tail)
+;    11 the last field trimmed is "", or is exactly "create" (any case, NOT
+;       trimmed) -> fine; anything else          -> MSG_CREATE(c)
+; A {{selected_file}}, {{downloads}}... in a new name is NOT refused here: a
+; workflow's own value of that name wins over the built-in at run time, and
+; this check sees one step, never the workflow. (Rule 7 is the exception
+; that predates this: a workflow that sets its own "time" value is refused
+; {{time}} in a new name.)
+; The message texts are the strings in the function body, nothing else;
+; verb = "rename" or "move", token = the {{...}} exactly as written, c = the
+; character (a control character is reported in words).
+WfFileStepProblem(t, a, b, c := "") {
+    static tokRx := "\{\{\s*([^{}]+?)\s*\}\}"
+    try {
+        if (t = "waitfile") {
+            nm := Trim(a, " `t")
+            if (nm = "")
+                return "Give the new file a short name — later steps use it as {{name}}, like {{Download}}."
+            if (InStr(nm, "{") || InStr(nm, "}"))
+                return "Just the name here — no braces. Write  Download , then use  {{Download}}  in later steps."
+            if InStr(nm, "|")
+                return 'The name can`'t contain "|".'
+            if RegExMatch(nm, "[\x00-\x1F]")
+                return "The name can't contain a line break or a tab."
+            if (WfIsBuiltinName(nm) || StrLower(nm) == "file_name")
+                return '"' nm '" is one of VoiceKit`'s own values — pick another name, like Download.'
+            if ((why := WfFileStepDates(b, false)) != "")
+                return why
+            if WfEmptyToken(b)
+                return "The folder or pattern to watch has an empty {{ }} — put a name between the braces, or take them out."
+            if WfStrayBraces(b)
+                return "The folder or pattern to watch has a {{ or }} that isn't part of a {{value}} — check the braces."
+            if InStr(b, "\") {
+                folder := WfWhereParts(b).folder
+                tail := InStr(b, "{{") ? WfFolderTextProblem(folder)
+                    : !WfPathRootLen(folder) ? "not full" : WfFolderProblem(folder)
+                if (tail = "not full")
+                    return "The folder to watch must be a full path, like C:\Scans."
+                if (tail != "")
+                    return "The folder to watch isn't a valid folder — " tail "."
+            } else {
+                lit := RegExReplace(b, tokRx)
+                if RegExMatch(lit, "[/:]")
+                    return "The folder to watch must be a full path, like C:\Scans."
+                if RegExMatch(lit, '[\x00-\x1F"<>|]', &m)
+                    return "No file name can contain " (Ord(m[0]) < 32 ? "a control character" : '"' m[0] '"')
+                        . ", so nothing would ever match it."
+            }
+            WfWaitfileSecs(c, &err)
+            return err
+        }
+        if (t != "renamefile" && t != "movefile")
+            return ""
+        verb := (t = "renamefile") ? "rename" : "move"
+        if (Trim(a, " `t") = "")
+            return "Choose the file to " verb " — for example {{Download}} or {{selected_file}}."
+        if RegExMatch(a, "i)\{\{\s*selected_files\s*\}\}")
+            return "The file to " verb " can't be {{selected_files}} — use {{selected_file}}: "
+                . "this step works on one file at a time."
+        if WfEmptyToken(a)
+            return "The file to " verb " has an empty {{ }} — put a name between the braces, or take them out."
+        if WfStrayBraces(a)
+            return "The file to " verb " has a {{ or }} that isn't part of a {{value}} — check the braces."
+        if !InStr(a, "{{") {
+            switch WfSourcePathProblem(WfCleanPath(a)) {
+                case "not full":
+                    return "The file to " verb " must be a full path, or a value like {{Download}}."
+                case "not valid":
+                    return "The file to " verb " isn't a valid file path."
+            }
+        }
+        if (t = "renamefile") {
+            if (Trim(b, " `t") = "")
+                return "Type the new name — for example {{date}} {{Client}} W-2."
+            if RegExMatch(b, "i)\{\{\s*(date)?time\s*\}\}")
+                return "The new name can't use {{time}} or {{datetime}} — they contain a colon, "
+                    . "which a file name can't have. Use {{date}} instead."
+            if ((why := WfFileStepDates(b, true)) != "")
+                return why
+            if ((ch := WfBadNameChar(RegExReplace(Trim(b, " `t"), tokRx))) != "")
+                return "The new name isn't a valid file name — "
+                    . (ch = "control" ? "it contains a control character." : 'it contains "' ch '".')
+            if WfEmptyToken(b)
+                return "The new name has an empty {{ }} — put a name between the braces, or take them out."
+            if WfStrayBraces(b)
+                return "The new name has a {{ or }} that isn't part of a {{value}} — check the braces."
+            if ((why := WfFileNameProblem(Trim(RegExReplace(b, tokRx, "_"), " `t") ".pdf")) != "")
+                return "The new name isn't a valid file name — " why "."
+            if (StrLen(Trim(RegExReplace(b, tokRx), " `t")) > 255)
+                return "The new name is too long — Windows allows at most 255 characters in a file name."
+            if (Trim(c, " `t") != "")
+                return "A renamefile step has nothing in its last field — leave it blank."
+            return ""
+        }
+        if (Trim(b, " `t") = "")
+            return "Give the folder to move it to — for example C:\Clients\{{Client}}."
+        if ((why := WfFileStepDates(b, false)) != "")
+            return why
+        if WfEmptyToken(b)
+            return "The folder to move it to has an empty {{ }} — put a name between the braces, or take them out."
+        if WfStrayBraces(b)
+            return "The folder to move it to has a {{ or }} that isn't part of a {{value}} — check the braces."
+        f := WfCleanPath(b)
+        tail := InStr(b, "{{") ? WfFolderTextProblem(WfFolderNoSlash(f))
+            : !WfPathRootLen(WfFolderNoSlash(f)) ? "not full" : WfFolderProblem(f)
+        if (tail = "not full")
+            return "The folder to move it to must be a full path, like C:\Clients\Smith."
+        if (tail != "")
+            return "The folder to move it to isn't a valid folder — " tail "."
+        if !(Trim(c, " `t") = "" || c = "create")
+            return 'The last field is "create" (make the folder when it`'s missing) or blank — not "' c '".'
+        return ""
+    }
+    return ""
+}
+
+; Does `text` hold a "{{" or "}}" that isn't part of a complete {{token}}?
+WfStrayBraces(text) {
+    rest := RegExReplace(text, "\{\{\s*([^{}]+?)\s*\}\}")
+    return InStr(rest, "{{") || InStr(rest, "}}")
+}
+
+; Does `text` hold a {{token}} whose name is empty once spaces and characters
+; below U+0020 are taken out ("{{ }}", "{{`t}}", a line break)? No value can
+; be named that (names are trimmed, and the Studio refuses a control
+; character in one), so such a token never resolves.
+WfEmptyToken(text) {
+    pos := 1
+    while (at := RegExMatch(text, "\{\{\s*([^{}]+?)\s*\}\}", &m, pos)) {
+        if (RegExReplace(m[1], "[\x00-\x20]") = "")
+            return true
+        pos := at + StrLen(m[0])
+    }
+    return false
+}
+
+; A FOLDER written with {{values}} in it, judged by its text alone before
+; any value is known (WfFileStepProblem; WfFolderProblem judges it once the
+; values are in). `f` = the folder as written, cleaned (WfCleanPath), one
+; trailing "\" off. Returns "" when nothing in the TEXT is wrong yet,
+; "not full" when it neither starts with a {{token}} nor has a root
+; (WfPathRootLen: "Clients\{{Client}}", "C:/x\{{Client}}"), else a
+; WfFolderProblem tail: 'it contains "/"' for a "/" outside the tokens,
+; then segment by segment after the root (after the first segment when
+; the text starts with a token, "{{downloads}}\..."), left to right: a
+; segment holding no token is judged exactly as WfFolderProblem judges
+; one (empty, only dots, a bad character, a reserved name); a segment
+; holding one is judged by its literal characters only (the value's part
+; is unknown), so "{{Client}}*" is refused and "{{Client}} 2024" is not.
+WfFolderTextProblem(f) {
+    ph := RegExReplace(f, "\{\{\s*([^{}]+?)\s*\}\}", Chr(1))
+    if (SubStr(ph, 1, 1) = Chr(1)) {
+        p := InStr(ph, "\")
+        rest := p ? SubStr(ph, p + 1) : ""
+    } else {
+        if !(n := WfPathRootLen(ph))
+            return "not full"
+        rest := SubStr(ph, n + 1)
+        if (n > 3)
+            rest := SubStr(rest, 2)         ; \\server\share\<rest>
+    }
+    if InStr(ph, "/")
+        return 'it contains "/"'
+    if (rest = "")
+        return ""
+    for seg in StrSplit(rest, "\") {
+        if (seg = "")
+            return "one of its folder names is empty"
+        lit := StrReplace(seg, Chr(1))
+        if (lit == seg) {
+            if ((tail := WfFolderProblem("C:\" seg)) != "")
+                return tail
+        } else if ((ch := WfBadNameChar(lit)) != "")
+            return ch = "control" ? "one of its folder names contains a control character"
+                : 'one of its folder names contains "' ch '"'
+    }
+    return ""
+}
+
+; WfFileStepProblem's date-token rule over `text`: "" or the message for the
+; first {{date:...}} (left to right) whose format is unknown — or, when
+; inName, whose format holds a character no file name may have.
+WfFileStepDates(text, inName) {
+    pos := 1
+    while (at := RegExMatch(text, "\{\{\s*([^{}]+?)\s*\}\}", &m, pos)) {
+        pos := at + StrLen(m[0])
+        if (StrLower(SubStr(m[1], 1, 5)) != "date:")
+            continue
+        fmt := SubStr(m[1], 6)
+        WfDateFormat(fmt, &ok)
+        if !ok
+            return '"' m[0] '" isn`'t a date format VoiceKit knows — build it from YYYY, YY, '
+                . "MMMM, MMM, MM, M, DD and D, like {{date:MM-DD-YYYY}}."
+        if (inName && (ch := WfBadNameChar(fmt)) != "")
+            return '"' m[0] '" would put ' (ch = "control" ? "a control character" : '"' ch '"')
+                . " in the file name, which Windows doesn't allow — use - or . between the parts, "
+                . "like {{date:MM-DD-YYYY}}."
+    }
+    return ""
+}
+
+; ---- known folders -------------------------------------------------------
+
+; A Windows known folder by its FOLDERID GUID string, "" when Windows won't
+; say. No trailing backslash (except a bare root). Never throws.
+WfKnownFolder(guid) {
+    try {
+        g := Buffer(16)
+        if (DllCall("ole32\CLSIDFromString", "str", guid, "ptr", g, "int") != 0)
+            return ""
+        p := 0
+        hr := DllCall("shell32\SHGetKnownFolderPath", "ptr", g, "uint", 0, "ptr", 0, "ptr*", &p, "int")
+        out := (hr = 0 && p) ? StrGet(p, "UTF-16") : ""
+        if p
+            DllCall("ole32\CoTaskMemFree", "ptr", p)
+        return WfFolderNoSlash(out)
+    }
+    return ""
+}
+
+; The Downloads folder: the override (self-tests), else the real known folder
+; (the user may have moved it), else %USERPROFILE%\Downloads.
+WfDownloadsDir() {
+    global wfDownloadsOverride
+    if (wfDownloadsOverride != "")
+        return WfFolderNoSlash(wfDownloadsOverride)
+    d := WfKnownFolder("{374DE290-123F-4565-9164-39C4925E467B}")
+    return d != "" ? d : EnvGet("USERPROFILE") "\Downloads"
+}
+
+WfDocumentsDir() {
+    d := WfKnownFolder("{FDD39AD0-238F-46AF-ADB4-6C85480369C7}")
+    return d != "" ? d : WfFolderNoSlash(A_MyDocuments)
+}
+
+WfDesktopDir() {
+    d := WfKnownFolder("{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}")
+    return d != "" ? d : WfFolderNoSlash(A_Desktop)
+}
+
+; A LITERAL path written with the built-in for the known folder it is in, so
+; a step stays portable between PCs and keeps the Windows user name out of
+; its text (Browse for Folder in the Studio; the MCP writer's mirror,
+; known_folder_shorten, sees expanded paths). When `path` starts with the
+; user's Downloads, Documents or Desktop folder — WfDownloadsDir /
+; WfDocumentsDir / WfDesktopDir, each with any trailing "\" removed —
+; compared case-insensitively (StrLower of both), as a WHOLE segment (path
+; equals the folder, or the next character is "\"), that prefix is replaced
+; by {{downloads}} / {{documents}} / {{desktop}}: "<Documents>\Clients" ->
+; "{{documents}}\Clients". The LONGEST matching folder wins (one may sit
+; inside another; equal lengths: downloads, documents, desktop). Anything
+; else — no match, "<Documents>2", an empty path, or a known folder that is
+; a bare drive or share root ("D:\", "\\srv\share": WfPathRootLen of it plus
+; "\" covers all of it) — is returned unchanged. Never touches the disk (the
+; three folders are names, not listings).
+WfKnownFolderShorten(path) {
+    try {
+        best := "", bestLen := 0
+        for pair in [[WfDownloadsDir(), "{{downloads}}"], [WfDocumentsDir(), "{{documents}}"]
+                , [WfDesktopDir(), "{{desktop}}"]] {
+            f := RTrim(pair[1], "\"), n := StrLen(f)
+            if (n = 0 || n <= bestLen || StrLen(path) < n)
+                continue
+            ; A known folder that is a drive or share ROOT is skipped: its
+            ; built-in is "D:\", so "{{downloads}}\Clients" would mean
+            ; "D:\\Clients", which no step can use (2026-11-10).
+            if (WfPathRootLen(f "\") >= n)
+                continue
+            if (StrLower(SubStr(path, 1, n)) == StrLower(f)
+                    && (StrLen(path) = n || SubStr(path, n + 1, 1) = "\"))
+                best := pair[2], bestLen := n
+        }
+        if bestLen
+            return best SubStr(path, bestLen + 1)
+    }
+    return path
+}
+
+; ---- the run's state: baselines and claims -------------------------------
+
+; Start of RunWorkflowSteps (once per run, once per loop pass), after the
+; inputs are in `vars`: forget the last run's claims and list every folder a
+; waitfile step watches whose <where> resolves completely now. A folder that
+; is missing, or only known once a step has set its value, is listed when
+; its step starts instead (it then sees files that arrive from that moment).
+WfFileRunBegin(steps, vars) {
+    global wfFileBases, wfFileClaimIds, wfFileClaimPaths
+    wfFileBases := Map(), wfFileBases.CaseSense := false
+    wfFileClaimIds := Map()
+    wfFileClaimPaths := Map(), wfFileClaimPaths.CaseSense := false
+    for s in steps {
+        if (s[1] != "waitfile")
+            continue
+        try {
+            chk := WfFileValueCheck(s[3], vars)
+            if (chk.missing != "" || chk.blank != "" || WfValuePathProblem(s[3], vars, true) != "")
+                continue
+            w := WfWatchTarget(WfSubst(s[3], vars), s[3])
+            if (w.reason = "" && DirExist(w.folder))
+                WfFileBaseline(w.folder)
+        }
+    }
+}
+
+; Where a waitfile step watches: `where` = its <where> with values filled in,
+; `shown` = as written. -> {folder, pattern, downloads, reason, detail}; a
+; reason (record-safe: fixed wording) means the step can't watch anything.
+; The folder is NORMALISED (WfFolderProblem), so " Smith" watches "Smith" —
+; and the baseline, keyed by folder, is the same one either way.
+; A value can't turn a folder name into a pattern (2026-11-10): when the
+; text AS WRITTEN names a folder (it has a "\" and its last part holds no *
+; or ?), the whole filled-in text is the folder — so C:\Clients\{{Client}}
+; with Client = "Smith*" is refused instead of watching C:\Clients for
+; "Smith*". A <where> written as one value ({{Where}}) is split as filled in.
+WfWatchTarget(where, shown) {
+    p := WfWhereParts(where)
+    w := {folder: "", pattern: p.pattern, downloads: p.downloads, reason: "", detail: ""}
+    asW := WfWhereParts(shown)
+    if (!asW.downloads && asW.pattern = "" && p.pattern != "")
+        w.pattern := "", w.downloads := false, p := {folder: WfFolderNoSlash(WfCleanPath(where))}
+    if w.downloads {
+        w.folder := WfDownloadsDir()
+        return w
+    }
+    if !WfPathRootLen(p.folder) {
+        w.reason := "The folder to watch must be a full path, like C:\Scans."
+        return w
+    }
+    if ((tail := WfFolderProblem(p.folder, &norm)) != "") {
+        w.reason := "The folder to watch isn't a valid folder — " tail "."
+        w.detail := "The folder:  " p.folder
+        return w
+    }
+    w.folder := norm
+    return w
+}
+
+; The run's listing of `folder`, taken now if this run hasn't yet.
+WfFileBaseline(folder) {
+    global wfFileBases
+    if !wfFileBases.Has(folder)
+        wfFileBases[folder] := WfListFolder(folder)
+    return wfFileBases[folder]
+}
+
+; The FILES in `dir` (not folders): Map(name -> {name, attr, size, ctime,
+; mtime}), caseless, times as raw 100-ns FILETIMEs, attr the file's
+; attribute bits. One FindFirstFileExW walk, which
+; lists a 5000-file folder in about 6 ms (measured). An unreadable folder
+; gives an empty Map. Never throws.
+WfListFolder(dir) {
+    out := Map(), out.CaseSense := false
+    try {
+        fd := Buffer(592, 0)                     ; WIN32_FIND_DATAW
+        h := DllCall("FindFirstFileExW", "str", RTrim(dir, "\") "\*", "int", 1, "ptr", fd
+            , "int", 0, "ptr", 0, "uint", 2, "ptr")      ; FindExInfoBasic, FIND_FIRST_EX_LARGE_FETCH
+        if (h = -1)
+            return out
+        try {
+            loop {
+                if !(NumGet(fd, 0, "UInt") & 0x10) {     ; not FILE_ATTRIBUTE_DIRECTORY
+                    nm := StrGet(fd.Ptr + 44, "UTF-16")
+                    out[nm] := {name: nm, attr: NumGet(fd, 0, "UInt")
+                        , ctime: NumGet(fd, 4, "Int64"), mtime: NumGet(fd, 20, "Int64")
+                        , size: (NumGet(fd, 28, "UInt") << 32) | NumGet(fd, 32, "UInt")}
+                }
+                if !DllCall("FindNextFileW", "ptr", h, "ptr", fd)
+                    break
+            }
+        } finally
+            DllCall("FindClose", "ptr", h)
+    }
+    return out
+}
+
+; The file's NTFS identity ("<volume serial>-<file index>"), "" when the
+; file system has none or the file can't be opened. Opened for attributes
+; only, sharing everything, so it can't get in a browser's way.
+WfFileId(path) {
+    try {
+        h := DllCall("CreateFileW", "str", path, "uint", 0x80, "uint", 7, "ptr", 0
+            , "uint", 3, "uint", 0x02000000, "ptr", 0, "ptr")   ; FILE_READ_ATTRIBUTES, OPEN_EXISTING, BACKUP_SEMANTICS
+        if (h = -1)
+            return ""
+        try {
+            bi := Buffer(52, 0)                  ; BY_HANDLE_FILE_INFORMATION
+            if DllCall("GetFileInformationByHandle", "ptr", h, "ptr", bi) {
+                hi := NumGet(bi, 44, "UInt"), lo := NumGet(bi, 48, "UInt")
+                if (hi || lo)
+                    return Format("{:08X}-{:08X}{:08X}", NumGet(bi, 28, "UInt"), hi, lo)
+            }
+        } finally
+            DllCall("CloseHandle", "ptr", h)
+    }
+    return ""
+}
+
+; Mark a file as this run's: waitfile never returns it again. oldPath: where
+; it was before a rename/move (that path is free again — a new download may
+; take the name and must not be mistaken for this file).
+WfFileClaim(path, oldPath := "") {
+    global wfFileClaimIds, wfFileClaimPaths
+    if (oldPath != "" && wfFileClaimPaths.Has(oldPath))
+        wfFileClaimPaths.Delete(oldPath)
+    if ((id := WfFileId(path)) != "")
+        wfFileClaimIds[id] := true
+    wfFileClaimPaths[path] := true
+}
+
+; Has this run claimed the file? By identity when the file has one (a name
+; is reused all the time in Downloads), by path only when it has none.
+WfFileClaimed(path, id) {
+    global wfFileClaimIds, wfFileClaimPaths
+    return (id != "") ? wfFileClaimIds.Has(id) : wfFileClaimPaths.Has(path)
+}
+
+; ---- small pieces --------------------------------------------------------
+
+; A browser's or Office's half-written / scratch file, or Explorer's own.
+WfIsTempName(nm) {
+    return RegExMatch(nm, "i)\.(crdownload|part|partial|tmp|download)$")
+        || SubStr(nm, 1, 2) = "~$" || nm = "desktop.ini" || nm = "Thumbs.db"
+}
+
+; Does the file open for reading while denying writers? False while any
+; program still holds it for writing. FileOpen THROWS (OSError 32) on a
+; sharing violation rather than returning 0 (measured), hence the try. The
+; probe shares delete, so it can't break a browser's final rename (measured).
+WfFileReadable(path) {
+    try {
+        f := FileOpen(path, "r -w")
+        if !IsObject(f)
+            return false
+        f.Close()
+        return true
+    }
+    return false
+}
+
+; `dir` + "\" + `nm`, without doubling the backslash of a root.
+WfJoinPath(dir, nm) => (SubStr(dir, -1) = "\" ? dir : dir "\") nm
+
+; The folder a file is in, as a usable folder ("C:\" for a file at a root,
+; where SplitPath says "C:" — which would mean the current folder on C:).
+WfDirOf(path) {
+    SplitPath(path, , &dir)
+    return RegExMatch(dir, "^[A-Za-z]:$") ? dir "\" : dir
+}
+
+; Seconds for a reason: "120", "0.5" — never "0.50000000000000000".
+WfSecsText(x) {
+    try {
+        if (x = Floor(x))
+            return String(Integer(x))
+        return RTrim(RTrim(Format("{:.2f}", x), "0"), ".")
+    }
+    return String(x)
+}
+
+; The local "Waiting for a new file…" note (text "" removes it). A ToolTip,
+; not a toast: a toast steals the foreground when a window closes (see
+; WfTray). Self-tests (wfTrayOff) never see one; wfTrayLast keeps the text.
+; Fixed wording only — under a quiet test run the shim logs it, and that log
+; travels. wfFileNoteUp says whether it is up, kept even with the tray off,
+; so a self-test can see that a step which raised it also took it down.
+global wfFileNoteUp := false
+WfFileNote(text) {
+    global wfTrayOff, wfTrayLast, wfFileNoteUp
+    wfFileNoteUp := (text != "")
+    if wfTrayOff {
+        if (text != "")
+            wfTrayLast := text
+        return
+    }
+    try {
+        if (text = "") {
+            ToolTip(, , , 19)
+            return
+        }
+        cm := A_CoordModeToolTip
+        CoordMode("ToolTip", "Screen")
+        ToolTip(text, 16, A_ScreenHeight - 140, 19)
+        CoordMode("ToolTip", cm)
+    }
+}
+
+; Is a dry run on (lib\DryRunShim.ahk loaded)? Then log the step and say
+; true: the caller must act as if it succeeded and change nothing. The hook
+; is looked up by name, like UiaDryRun — undefined in every normal run.
+WfFileDryRun(stepType, stepNo) {
+    try note := %"_VkDryRunNote"%
+    catch
+        return false
+    if !(note is Func)
+        return false
+    try note(stepType, Map("step", stepNo))
+    return true
+}
+
+; Which {{Name}} of an AS-WRITTEN file-step field can't be used, resolved
+; the way WfSubst resolves it (a run value first, then a built-in):
+; {missing, blank} — missing = the first name that resolves to nothing
+; (WfSubst would leave it literal), blank = the first that resolved to
+; empty/whitespace; "" when none. Read from the as-written text, never the
+; resolved one: a value may itself contain braces.
+WfFileValueCheck(text, vars) {
+    out := {missing: "", blank: ""}
+    pos := 1
+    while (at := RegExMatch(text, "\{\{\s*([^{}]+?)\s*\}\}", &m, pos)) {
+        nm := m[1], val := ""
+        if (IsObject(vars) && vars.Has(nm))
+            val := vars[nm], found := true
+        else
+            val := WfBuiltinVar(nm, &found)
+        if !found {
+            if (out.missing = "")
+                out.missing := nm
+        } else if (out.blank = "" && Trim(val, " `t`r`n") = "")
+            out.blank := nm
+        pos := at + StrLen(m[0])
+    }
+    return out
+}
+
+; A value must not add folder levels, or widen what a waitfile waits for
+; (2026-11-10: C:\Clients\{{Client}} with Client = "James\Smith" filed
+; Smith's document INSIDE the James client folder, and the run said ok).
+; `text` = a folder field AS WRITTEN — movefile's folder, or waitfile's
+; <where> (isWait) — and every {{Name}} in it has a value by now
+; (WfFileValueCheck passed). A value holding "\" or "/" is refused, except
+; for a {{Name}} that is the whole field or its whole first part
+; ({{Folder}}, {{downloads}}\Scans): a built-in folder or a path an earlier
+; step saved is meant to be a path. In waitfile's PATTERN part — after the
+; last "\" when that part holds * or ? as written, or all of a <where>
+; with no "\" — a value holding * or ? is refused as well: only the
+; author's wildcards are wildcards. Read from the cleaned as-written text
+; (WfCleanPath), the way WfWhereParts splits it. Returns "" or the
+; record-safe reason, which names the value as written, never what it
+; holds.
+WfValuePathProblem(text, vars, isWait := false) {
+    try {
+        w := WfCleanPath(text)
+        patFrom := 0                                ; where the pattern part starts (0 = none)
+        if isWait {
+            if !InStr(w, "\")
+                patFrom := 1
+            else {
+                pos := InStr(w, "\", , -1)
+                if RegExMatch(SubStr(w, pos + 1), "[*?]")
+                    patFrom := pos + 1
+            }
+        }
+        pos := 1
+        while (at := RegExMatch(w, "\{\{\s*([^{}]+?)\s*\}\}", &m, pos)) {
+            nm := m[1], pos := at + StrLen(m[0])
+            if (at = 1 && (pos > StrLen(w) || SubStr(w, pos, 1) = "\"))
+                continue                            ; the whole field, or its whole first part
+            if (IsObject(vars) && vars.Has(nm))
+                val := vars[nm]
+            else
+                val := WfBuiltinVar(nm, &found)
+            if RegExMatch(val, "[\\/]", &c)
+                return "The value {{" nm "}} holds a `"" c[0] "`", which would add a folder level here."
+            if (patFrom && at >= patFrom && RegExMatch(val, "[*?]", &c))
+                return "The value {{" nm "}} holds a `"" c[0] "`", which would make this step wait for other files too."
+        }
+    }
+    return ""
+}
+
+; THE VALUE FOLLOWS THE FILE: when a rename/move's <file> is written as one
+; {{Name}} (spaces, or one pair of quotes, around it are fine), later steps
+; must find the file at its new place — a run value is set to the new path,
+; {{selected_file}} updates the run's selection snapshot.
+WfFileFollow(asWritten, vars, newPath) {
+    global wfSelection
+    if !RegExMatch(asWritten, '^\s*"?\s*\{\{\s*([^{}]+?)\s*\}\}\s*"?\s*$', &m)
+        return
+    nm := m[1]
+    if vars.Has(nm)
+        vars[nm] := newPath
+    else if (StrLower(nm) = "selected_file" && IsObject(wfSelection) && wfSelection.Length = 1)
+        wfSelection[1] := newPath
+}
+
+WfFileResult() => {ok: false, value: "", reason: "", detail: "", aborted: false, notes: []
+    , newPath: "", sr: ""}
+
+; ---- waitfile ------------------------------------------------------------
+
+; A waitfile step, from its as-written fields. -> WfFileResult (value = the
+; file's full path). i = the step number (for the dry-run note). Never throws.
+WfWaitFileStep(i, s, vars) {
+    r := WfFileResult()
+    try {
+        where := s[3]
+        chk := WfFileValueCheck(where, vars)
+        if (chk.missing != "") {
+            r.reason := '"' where '" still has {{' chk.missing '}} in it — nothing has set that value.'
+            return r
+        }
+        if (chk.blank != "") {
+            r.reason := "The value {{" chk.blank "}} is blank."
+            return r
+        }
+        if ((why := WfValuePathProblem(where, vars, true)) != "") {
+            r.reason := why
+            return r
+        }
+        if WfFileDryRun("waitfile", i) {
+            r.ok := true
+            r.value := where "\(dry run - no file)"
+            r.notes.Push("dry run: did not wait for a file")
+            return r
+        }
+        return WfWaitFile(WfSubst(where, vars), where, WfWaitfileSecs((s.Length >= 4) ? s[4] : ""))
+    } catch {
+        r.reason := "The wait for a new file couldn't run."
+    }
+    return r
+}
+
+; Wait up to `secs` for a new, finished file in the folder `where` names.
+; shown = <where> as written, the only form a reason may quote. Never throws.
+WfWaitFile(where, shown, secs) {
+    global wfFilePollMs, wfFileZeroHoldMs, wfFileNoteMs
+    r := WfFileResult()
+    noted := false
+    try {
+        p := WfWatchTarget(where, shown)
+        if (p.reason != "") {
+            r.reason := p.reason, r.detail := p.detail
+            return r
+        }
+        folder := p.folder
+        if !DirExist(folder) {
+            r.reason := p.downloads ? "The Downloads folder doesn't exist."
+                : "That folder doesn't exist: `"" shown "`"."
+            r.detail := "The folder:  " folder
+            return r
+        }
+        base := WfFileBaseline(folder)
+        rx := WfWildRegex(p.pattern)
+        prev := Map(), prev.CaseSense := false          ; name -> "size|mtime" at the last poll
+        zeroSince := Map(), zeroSince.CaseSense := false
+        unfinished := 0
+        start := A_TickCount, deadline := start + Round(secs * 1000)
+        loop {
+            list := WfListFolder(folder)
+            cur := Map(), cur.CaseSense := false
+            best := "", unfinished := 0
+            for nm, f in list {
+                sig := f.size "|" f.mtime
+                cur[nm] := sig
+                if (base.Has(nm) && base[nm].size = f.size && base[nm].mtime = f.mtime)
+                    continue                                ; there before the run, unchanged
+                ; A hidden or system file is a sync client's or an app's
+                ; bookkeeping (OneDrive and Dropbox drop them into
+                ; Downloads); a browser never saves a download hidden.
+                if (f.attr & 0x6)                          ; FILE_ATTRIBUTE_HIDDEN | SYSTEM
+                    continue
+                if WfIsTempName(nm) {               ; a download still in progress counts as unfinished
+                    stripped := RegExReplace(nm, "i)\.(crdownload|part|partial|download)$", , &partial)
+                    if (partial && (rx = "" || RegExMatch(stripped, rx)))
+                        unfinished += 1
+                    continue
+                }
+                if (rx != "" && !RegExMatch(nm, rx))
+                    continue
+                path := WfJoinPath(folder, f.name)
+                if WfFileClaimed(path, WfFileId(path))
+                    continue                                ; this run's already
+                if (list.Has(nm ".crdownload") || list.Has(nm ".part")
+                    || !prev.Has(nm) || prev[nm] != sig) {     ; still being written, or just appeared
+                    unfinished += 1
+                    continue
+                }
+                if (f.size = 0) {
+                    if !zeroSince.Has(nm)
+                        zeroSince[nm] := A_TickCount
+                    if (A_TickCount - zeroSince[nm] < wfFileZeroHoldMs) {
+                        unfinished += 1
+                        continue
+                    }
+                }
+                if !WfFileReadable(path) {
+                    unfinished += 1
+                    continue
+                }
+                cand := {path: path, name: f.name, fresh: !base.Has(nm), ctime: f.ctime}
+                if (!IsObject(best) || WfFileBefore(cand, best))
+                    best := cand
+            }
+            for nm in zeroSince.Clone()                     ; a 0-byte file that grew starts over
+                if !(list.Has(nm) && list[nm].size = 0)
+                    zeroSince.Delete(nm)
+            prev := cur
+            if IsObject(best) {
+                WfFileClaim(best.path)
+                r.ok := true, r.value := best.path
+                r.notes.Push("a new file arrived")
+                return r
+            }
+            if (A_TickCount >= deadline)
+                break
+            if (!noted && A_TickCount - start >= wfFileNoteMs) {
+                WfFileNote("Waiting for a new file…")
+                noted := true
+            }
+            if !WfSleep(Min(wfFilePollMs, Max(1, deadline - A_TickCount))) {
+                r.aborted := true
+                r.reason := "Stopped while waiting for a new file."
+                return r
+            }
+        }
+        r.reason := p.downloads && p.pattern = ""
+            ? "No new file showed up in the Downloads folder within " WfSecsText(secs) " s."
+            : "No new file matching `"" shown "`" showed up within " WfSecsText(secs) " s."
+        ; "download" only where downloads land: a scanner's file in C:\Scans
+        ; is just a file (2026-11-10).
+        what := p.downloads ? "download" : "file"
+        r.detail := "The folder it watched:  " folder
+            . (unfinished ? "`n" unfinished " " what (unfinished = 1 ? " hadn't" : "s hadn't")
+                . " finished." : "")
+            . (p.downloads ? "`nIf your browser saves somewhere else, put that folder in this step." : "")
+        return r
+    } catch {
+        r.reason := "The wait for a new file couldn't run."
+        return r
+    } finally {
+        if noted
+            WfFileNote("")
+    }
+}
+
+; waitfile's choice among several finished new files: names that weren't
+; there at all before names that changed, then the earliest created, then
+; the name.
+WfFileBefore(a, b) {
+    if (a.fresh != b.fresh)
+        return a.fresh
+    if (a.ctime != b.ctime)
+        return a.ctime < b.ctime
+    return StrCompare(a.name, b.name) < 0
+}
+
+; ---- renamefile / movefile -----------------------------------------------
+
+; A renamefile or movefile step, from its as-written fields. -> WfFileResult
+; (newPath = where the file is now; sr = the step with its values filled in,
+; for the local popup). Never throws.
+WfFileChangeStep(i, s, vars) {
+    r := WfFileResult()
+    try {
+        t := s[1], mv := (t = "movefile")
+        c := (s.Length >= 4) ? s[4] : ""
+        chk := WfFileValueCheck(s[2], vars)
+        if (chk.missing != "") {
+            r.reason := '"' s[2] '" still has {{' chk.missing '}} in it — nothing has set that value.'
+            return r
+        }
+        if (chk.blank != "") {
+            r.reason := "The value {{" chk.blank "}} is blank."
+            return r
+        }
+        src := WfSubst(s[2], vars)
+        if mv {
+            vb := vars
+            what := '"' s[3] '"'
+        } else {
+            ; {{file_name}} = the file's current name without its extension —
+            ; here only, and a user value of that name still wins.
+            ; Its extension by WfFileExt's rule, so "Smith Jr. final" is all
+            ; name and ".hidden" keeps its dot.
+            vb := vars.Clone()
+            if !vb.Has("file_name") {
+                ; From the name Windows stores (WfLongPath): a short 8.3
+                ; path would otherwise give "SMITHJ~1".
+                cp := WfCleanPath(src)
+                if (WfSourcePathProblem(cp) = "" && FileExist(cp) && !DirExist(cp))
+                    cp := WfLongPath(cp)
+                SplitPath(cp, &cur)
+                ext := WfFileExt(cur)
+                vb["file_name"] := (ext != "") ? SubStr(cur, 1, StrLen(cur) - StrLen(ext) - 1) : cur
+            }
+            what := "The new name"
+        }
+        chk := WfFileValueCheck(s[3], vb)
+        if (chk.missing != "") {
+            r.reason := what " still has {{" chk.missing "}} in it — nothing has set that value."
+            return r
+        }
+        if (chk.blank != "") {
+            r.reason := "The value {{" chk.blank "}} is blank."
+            return r
+        }
+        if (mv && (why := WfValuePathProblem(s[3], vb)) != "") {
+            r.reason := why
+            return r
+        }
+        b := WfSubst(s[3], vb)
+        r.sr := [t, src, b, c]
+        if WfFileDryRun(t, i) {
+            r.ok := true
+            r.notes.Push(mv ? "dry run: nothing was moved" : "dry run: nothing was renamed")
+            return r
+        }
+        return mv ? WfMoveFile(src, b, Trim(c) = "create", r) : WfRenameFile(src, b, r)
+    } catch {
+        r.reason := "The file step couldn't run."
+    }
+    return r
+}
+
+; The checks both steps make of <file>: "" when it is a full path to an
+; existing file, else the reason (verb: "rename" / "move"). The text is
+; judged before the disk is asked (WfSourcePathProblem): FileExist and
+; DirExist take * and ? as wildcards.
+WfFileSourceProblem(src, verb, r) {
+    switch WfSourcePathProblem(src) {
+        case "not full":  return "The file to " verb " must be a full path."
+        case "not valid":
+            r.detail := "The file it looked for:  " src
+            return "The file to " verb " isn't a valid file path."
+    }
+    if DirExist(src)                    ; first: MoveFileExW renames folders too (measured)
+        return "That's a folder — this step " verb "s a file."
+    if !FileExist(src) {
+        r.detail := "The file it looked for:  " src
+        return "The file to " verb " isn't there."
+    }
+    return ""
+}
+
+; The file `src` names, spelled the way Windows stores it: Windows drops a
+; trailing dot or space and expands a short 8.3 name ("ZEBRAH~1.PDF") when
+; it opens a file, so FileExist passes for both — but a name or extension
+; read from that TEXT would be wrong: "Smith.pdf." has no extension, and a
+; move would rename the file to its short name (2026-11-10). Call it only
+; once WfFileSourceProblem has passed. Returns `src` unchanged when
+; Windows can't say. Never throws.
+WfLongPath(src) {
+    try {
+        f := WfFullPath(src)                ; drops trailing dots and spaces
+        n := DllCall("GetLongPathNameW", "str", f, "ptr", 0, "uint", 0, "uint")
+        if n {
+            buf := Buffer(n * 2)
+            if DllCall("GetLongPathNameW", "str", f, "ptr", buf, "uint", n, "uint")
+                return StrGet(buf)
+        }
+        return f
+    }
+    return src
+}
+
+; Give `src` the name `newName` (typed; trimmed here) in its own folder,
+; keeping its extension. -> r. Never replaces another file.
+WfRenameFile(src, newName, r) {
+    src := WfCleanPath(src)
+    if ((why := WfFileSourceProblem(src, "rename", r)) != "") {
+        r.reason := why
+        return r
+    }
+    src := WfLongPath(src)
+    SplitPath(src, &curName)
+    ext := WfFileExt(curName)
+    dir := WfDirOf(src)
+    typed := Trim(newName)
+    if (typed = "") {
+        r.reason := "The new name isn't a valid file name — it is empty."
+        return r
+    }
+    ; The extension is ALWAYS kept, so a rename can never change a file's
+    ; type and a dotted name ("2025.11.10 Smith") isn't mistaken for one.
+    ; A source with no extension by WfFileExt's rule ("Smith Jr. final",
+    ; ".hidden") takes the typed name exactly as typed.
+    final := typed
+    if (ext != "" && !(StrLen(typed) > StrLen(ext) + 1 && SubStr(typed, -(StrLen(ext) + 1)) = "." ext))
+        final := typed "." ext
+    if ((why := WfFileNameProblem(final)) != "") {
+        r.reason := "The new name isn't a valid file name — " why "."
+        return r
+    }
+    if (final == curName) {             ; == : a case-only change is a real rename
+        r.ok := true, r.newPath := src
+        WfFileClaim(src)
+        r.notes.Push("the file already had that name")
+        return r
+    }
+    return WfFilePlace(src, dir, final, false, r)
+}
+
+; Put `src` into the folder `toFolder` under its own name. create: make the
+; folder (all levels) when it's missing — otherwise a missing folder stops
+; the run (a mistyped client name must not quietly start a new folder
+; tree). -> r. Never replaces another file, never leaves two copies.
+WfMoveFile(src, toFolder, create, r) {
+    src := WfCleanPath(src)
+    if ((why := WfFileSourceProblem(src, "move", r)) != "") {
+        r.reason := why
+        return r
+    }
+    src := WfLongPath(src)
+    ; The folder as text first (2026-11-10: a value of ".", "..", "/", "N/A"
+    ; or " Smith" filed the document somewhere else, or built a new tree);
+    ; from here on only its NORMALISED form is used — DirExist, the create,
+    ; the move, "already there", the value that follows the file.
+    raw := WfFolderNoSlash(WfCleanPath(toFolder))
+    if !WfPathRootLen(raw) {
+        r.reason := "The folder to move it to must be a full path, like C:\Clients\Smith."
+        return r
+    }
+    if ((tail := WfFolderProblem(raw, &folder)) != "") {
+        r.reason := "The folder to move it to isn't a valid folder — " tail "."
+        r.detail := "The folder:  " raw
+        return r
+    }
+    if !DirExist(folder) {
+        hint := "The folder:  " folder "`nCheck the name, or make the folder first. (To have "
+            . "this step make new folders, edit it and tick Create the folder if it's missing.)"
+        if (!create || FileExist(folder)) {
+            r.reason := "The folder to move it to doesn't exist."
+            r.detail := hint
+            return r
+        }
+        try DirCreate(folder)
+        if !DirExist(folder) {
+            r.reason := "The folder couldn't be created."
+            r.detail := "The folder:  " folder
+            return r
+        }
+        r.notes.Push("made the folder it was moved to")
+    }
+    SplitPath(src, &nm)
+    if (StrCompare(RTrim(WfFullPath(WfDirOf(src)), "\"), RTrim(WfFullPath(folder), "\")) = 0) {
+        r.ok := true, r.newPath := src          ; already there
+        WfFileClaim(src)
+        r.notes.Push("the file was already in that folder")
+        return r
+    }
+    return WfFilePlace(src, folder, nm, true, r)
+}
+
+; Move/rename `src` to `dir`\`nm`, numbering on a clash: "nm (2).ext" ...
+; up to 999 — before nm's own extension by WfFileExt's rule (so a dotted
+; name numbers before the real extension, and one without an extension
+; numbers at the end: "Smith Jr. final (2)"). -> r.
+WfFilePlace(src, dir, nm, isMove, r) {
+    global wfFileLockMs
+    ext := WfFileExt(nm)
+    stem := (ext != "") ? SubStr(nm, 1, StrLen(nm) - StrLen(ext) - 1) : nm
+    k := 1
+    while (k <= 999) {
+        dst := WfJoinPath(dir, k = 1 ? nm : stem " (" k ")" (ext != "" ? "." ext : ""))
+        if (!isMove && StrLen(dst) > 259) {
+            r.reason := "The new name is too long for Windows."
+            return r
+        }
+        got := WfFileMoveOnce(src, dst, isMove, r)
+        if (got = "exists") {
+            k += 1
+            continue
+        }
+        if (got != "ok")
+            return r                            ; r.reason / r.aborted set
+        r.ok := true, r.newPath := dst
+        WfFileClaim(dst, src)
+        if (k > 1) {
+            r.notes.Push((isMove ? "moved" : "renamed") " with a number added, so nothing was replaced")
+            WfTray("A file with that name was already there, so a number was added to the "
+                . (isMove ? "file's name." : "new name."), "VoiceKit workflow", "Iconi")
+        }
+        return r
+    }
+    r.reason := isMove ? "Too many files already have that name there."
+        : "Too many files already have that name."
+    return r
+}
+
+; One attempt at `dst`. -> "ok", "exists" (try the next number), "fail"
+; (r.reason set) or "aborted". A file another program has open (errors
+; 32/33/5) is retried for wfFileLockMs in WfSleep slices. Never a copy as a
+; fallback for a rename: a lock that won't clear is a failure.
+WfFileMoveOnce(src, dst, isMove, r) {
+    global wfFileLockMs, wfFileForceCopy
+    deadline := A_TickCount + wfFileLockMs
+    loop {
+        ; 17 = another drive (forced by a self-test); a self-test's fault
+        ; hook may also stand in for Windows' answer (WfFileFaultAt).
+        err := (isMove && wfFileForceCopy) ? 17 : WfFileFaultAt("move", src, dst)
+        if !err
+            err := DllCall("MoveFileExW", "str", src, "str", dst, "uint", 0, "int") ? 0 : A_LastError
+        if !err
+            return "ok"
+        if (err = 183 || err = 80)              ; ERROR_ALREADY_EXISTS / ERROR_FILE_EXISTS
+            return "exists"
+        if (err = 17 && isMove)                 ; ERROR_NOT_SAME_DEVICE: another drive
+            return WfFileCopyMove(src, dst, r)
+        if ((err = 32 || err = 33 || err = 5) && A_TickCount < deadline) {
+            if !WfSleep(100) {
+                r.aborted := true
+                r.reason := "Stopped while waiting for the file to be free."
+                return "aborted"
+            }
+            continue
+        }
+        r.reason := WfFileErrReason(err, isMove)
+        r.detail := "The file:  " src
+        return "fail"
+    }
+}
+
+; Self-test seam for the error paths a test can't make Windows produce on
+; demand ("" in every real run). A self-test sets it to a Func(stage, src,
+; dst): at stage "move" (before each MoveFileExW attempt) a nonzero return
+; is used as Windows' error code instead of trying; at stage "copied"
+; (after the copy of a move to another drive, before the source is
+; deleted) it may change the disk, and its return is ignored. Returns the
+; error code, 0 for none. Never throws.
+global wfFileFault := ""
+WfFileFaultAt(stage, src, dst) {
+    global wfFileFault
+    if !(wfFileFault is Func)
+        return 0
+    try {
+        f := wfFileFault
+        e := f(stage, src, dst)
+        return IsInteger(e) ? e : 0
+    }
+    return 0
+}
+
+; The record-safe reason for a Windows error code from a rename/move.
+WfFileErrReason(err, isMove) {
+    if (err = 32 || err = 33)
+        return "The file is open in another program, so it couldn't be " (isMove ? "moved." : "renamed.")
+    if (err = 5)
+        return isMove ? "Windows didn't allow changing that file or folder."
+            : "Windows didn't allow changing that file."
+    return "Windows wouldn't " (isMove ? "move" : "rename") " the file (error " err ")."
+}
+
+; A move to another drive: copy (fail-if-exists, so numbering still
+; applies), then delete the source. When the source won't go, the copy is
+; deleted again — a move never leaves two copies. -> as WfFileMoveOnce.
+WfFileCopyMove(src, dst, r) {
+    global wfFileLockMs
+    if !DllCall("CopyFileW", "str", src, "str", dst, "int", 1, "int") {
+        err := A_LastError
+        ; Taken: a file (80/183) — or a FOLDER of that name, which CopyFile
+        ; reports as error 5 where a same-drive move says 183 (2026-11-10:
+        ; the same step numbered on one drive and failed on another).
+        if (err = 80 || err = 183 || FileExist(dst))
+            return "exists"
+        r.reason := WfFileErrReason(err, true)
+        r.detail := "The file:  " src
+        return "fail"
+    }
+    WfFileFaultAt("copied", src, dst)
+    ; A read-only source can't be deleted until the attribute is cleared.
+    attr := DllCall("GetFileAttributesW", "str", src, "uint")
+    roCleared := (attr != 0xFFFFFFFF && (attr & 1))
+    if roCleared
+        DllCall("SetFileAttributesW", "str", src, "uint", attr & ~1)
+    deadline := A_TickCount + wfFileLockMs
+    aborted := false
+    loop {
+        if DllCall("DeleteFileW", "str", src, "int")
+            return "ok"
+        err := A_LastError
+        if (err = 2)                            ; gone already: the copy is the file now
+            return "ok"
+        if ((err = 32 || err = 33 || err = 5) && A_TickCount < deadline) {
+            if WfSleep(100)
+                continue
+            aborted := true
+        }
+        break
+    }
+    ; The source stays, so the copy must go (CopyFile copied the read-only
+    ; attribute too).
+    cattr := DllCall("GetFileAttributesW", "str", dst, "uint")
+    if (cattr != 0xFFFFFFFF && (cattr & 1))
+        DllCall("SetFileAttributesW", "str", dst, "uint", cattr & ~1)
+    copyGone := DllCall("DeleteFileW", "str", dst, "int")
+    if roCleared
+        DllCall("SetFileAttributesW", "str", src, "uint", attr)
+    r.detail := "The file:  " src (copyGone ? "" : "`nIts copy couldn't be removed either:  " dst)
+    if aborted {
+        r.aborted := true
+        r.reason := "Stopped while waiting for the file to be free."
+        return "aborted"
+    }
+    r.reason := "The file is open in another program, so it couldn't be moved."
+    return "fail"
+}
+
 ; Replace every {{Name}} in `text` with its value. An UNKNOWN name is left
 ; exactly as written, on purpose: no workflow saved before this existed can
 ; change behaviour, and a mistyped name shows up on screen instead of
@@ -1308,7 +3183,8 @@ WfSelectionQuoted(name) {
 ; Deliberately NOT substituted: `wait` milliseconds, recorded coordinates and
 ; condition types (paramC — with ONE exception, below), `move` positions, a
 ; `module` step's module and seconds (which program a run starts is fixed
-; when the workflow is written — never picked by a batch row), and an `ask`
+; when the workflow is written — never picked by a batch row), a `waitfile`
+; step's name and seconds, a `movefile` step's create flag, and an `ask`
 ; step's label or suggestion — asks are gathered before step 1, so nothing
 ; would be resolvable there anyway.
 ;
@@ -1331,6 +3207,10 @@ WfSubstStep(s, vars) {
             b := WfSubst(b, vars, true)      ; (c, the timeout, is never substituted)
         case "fill":                         ; window, label AND the value (paramC)
             a := WfSubst(a, vars), b := WfSubst(b, vars), c := WfSubst(c, vars)
+        case "waitfile":                     ; a is the name, c the seconds — never substituted
+            b := WfSubst(b, vars)
+        case "renamefile", "movefile":       ; the file, and the new name / the folder (not c)
+            a := WfSubst(a, vars), b := WfSubst(b, vars)
     }
     return [t, a, b, c]
 }
@@ -1338,17 +3218,56 @@ WfSubstStep(s, vars) {
 ; The step text {{Name}} is resolved in — the same fields WfSubstStep touches.
 ; Used by the authoring-time check below, so the two can't drift.
 WfStepSubstText(s) {
-    switch s[1] {
+    out := ""
+    for k, idx in WfSubstFieldIdx(s[1])
+        out .= (k > 1 ? "`n" : "") ((s.Length >= idx) ? s[idx] : "")
+    return out
+}
+
+; Which fields of a step type {{Name}} is resolved in, in field order
+; (2 = paramA, 3 = paramB, 4 = paramC) — the table WfStepSubstText and the
+; input rule (WfValueInputNames) both read. Must list what WfSubstStep
+; substitutes; mcp\voicekit_writer._SUBST_FIELDS mirrors it.
+WfSubstFieldIdx(t) {
+    switch t {
         case "text", "keys", "run", "waitwin", "move", "close", "drag":
-            return s[2]
-        case "focus", "click", "dblclick", "rclick", "hover", "if", "waitfor":
-            return s[2] "`n" s[3]
-        case "collect", "set", "capture":
-            return s[3]
+            return [2]
+        case "focus", "click", "dblclick", "rclick", "hover", "if", "waitfor", "renamefile", "movefile":
+            return [2, 3]
+        case "collect", "set", "capture", "waitfile":
+            return [3]
         case "fill":
-            return s[2] "`n" s[3] "`n" ((s.Length >= 4) ? s[4] : "")
+            return [2, 3, 4]
     }
-    return ""
+    return []
+}
+
+; The substituted fields where a {{Name}} nothing defines is NOT an input
+; (the input rule, 2026-11-10). It stays a save-time warning there instead
+; (WfUndefinedVars):
+;   - a keys step: its own syntax is braces ({Enter}, {{} types a brace);
+;   - a capture step's command line: it is code, and {{.State}}-style
+;     templates of the programs it runs are not questions for the user;
+;   - the FILE of a renamefile/movefile: it is almost always a run value or
+;     {{selected_file}}, so an unknown name there is a typo of a waitfile
+;     name ({{Downlaod}}) — asking "Downlaod:" for a path would hide it.
+; mcp\voicekit_writer._input_labels mirrors this table.
+WfInputExcepted(t, idx) {
+    switch t {
+        case "keys":                    return true
+        case "capture":                 return idx = 3
+        case "renamefile", "movefile":  return idx = 2
+    }
+    return false
+}
+
+; A name the step itself provides in that field — never an input, never
+; undefined. Only {{file_name}} in a renamefile's new name (the file's
+; current name without its extension; WfFileChangeStep adds it unless a
+; user value of that name exists). Anywhere else file_name is an ordinary
+; name.
+WfStepProvides(t, idx, nm) {
+    return t = "renamefile" && idx = 3 && StrLower(Trim(nm)) == "file_name"
 }
 
 ; Every name this workflow defines, in step order — what the Studio offers
@@ -1362,7 +3281,7 @@ WfVarNames(steps) {
         switch s[1] {
             case "ask":     nm := WfAskLabel(s)
             case "collect": nm := WfCollectLabel(s)
-            case "set", "capture": nm := Trim(s[2])
+            case "set", "capture", "waitfile": nm := Trim(s[2])
         }
         if (nm != "" && !seen.Has(nm)) {
             seen[nm] := true
@@ -1372,31 +3291,41 @@ WfVarNames(steps) {
     return out
 }
 
-; {{Name}} references that nothing defines and no built-in covers. An
-; authoring-time WARNING only — never a block: the reference still runs
-; (it types itself literally), and a `set` inside an if-branch is legitimate.
+; {{Name}} references that nothing defines, no built-in covers and no input
+; answers. An authoring-time WARNING only — never a block: the reference
+; still runs (it stays as written), and a `set` inside an if-branch is
+; legitimate. Since the input rule (2026-11-10) every other unknown name IS
+; an input, so what is left here are names in the excepted fields only
+; (WfInputExcepted: a keys step, a capture command line, a renamefile /
+; movefile's file).
+;
+; Names only, never values: it used to test built-ins by CALLING
+; WfBuiltinVar, which reads the clipboard — and now the known folders — at
+; authoring time, on every Studio save.
 WfUndefinedVars(steps) {
     defined := Map()
     defined.CaseSense := false
     for nm in WfVarNames(steps)
         defined[nm] := true
-    for nm in WfFillInputNames(steps)   ; a fill value's own inputs — asked, not undefined
+    for nm in WfValueInputNames(steps)  ; the workflow's inputs — asked, not undefined
         defined[nm] := true
     seen := Map()
     seen.CaseSense := false
     out := []
-    for s in steps {
-        txt := WfStepSubstText(s), pos := 1
-        while (at := RegExMatch(txt, "\{\{\s*([^{}]+?)\s*\}\}", &m, pos)) {
-            nm := m[1]
-            WfBuiltinVar(nm, &isBuiltin)
-            if (!defined.Has(nm) && !isBuiltin && !seen.Has(nm)) {
-                seen[nm] := true
-                out.Push(nm)
+    for s in steps
+        for idx in WfSubstFieldIdx(s[1]) {
+            txt := (s.Length >= idx) ? s[idx] : "", pos := 1
+            while (at := RegExMatch(txt, "\{\{\s*([^{}]+?)\s*\}\}", &m, pos)) {
+                nm := m[1]
+                ; "{{ }}" names nothing: it stays literal, never a blank-labelled input.
+                if !(defined.Has(nm) || seen.Has(nm) || WfIsBuiltinName(nm)
+                        || WfStepProvides(s[1], idx, nm) || RegExMatch(nm, "^\s+$")) {
+                    seen[nm] := true
+                    out.Push(nm)
+                }
+                pos := at + StrLen(m[0])
             }
-            pos := at + StrLen(m[0])
         }
-    }
     return out
 }
 
@@ -1408,7 +3337,7 @@ WfAskLabel(s) {
 }
 
 ; The workflow's INPUTS, in step order: every unique `ask` label, then every
-; fill-value input (WfFillInputNames). The loop runner uses this to batch
+; other input (WfValueInputNames). The loop runner uses this to batch
 ; inputs (typed-in rows or a CSV whose columns are these labels), a single
 ; run asks for each up front, and the sheet's input columns are these.
 ; Mirrored by mcp\voicekit_writer._input_labels (batch validation).
@@ -1425,7 +3354,7 @@ WfAskLabels(steps) {
             labels.Push(l)
         }
     }
-    for l in WfFillInputNames(steps)
+    for l in WfValueInputNames(steps)
         if !seen.Has(l) {
             seen[l] := true
             labels.Push(l)
@@ -1433,15 +3362,112 @@ WfAskLabels(steps) {
     return labels
 }
 
-; {{Name}}s a `fill` VALUE uses that no step defines (not an ask, collect,
-; set or capture name) and no built-in covers. They are INPUTS of the
-; workflow, exactly like an ask label — asked up front on a single run, a
-; column of the inputs sheet, a column of a batch — only nothing is typed
-; where they are declared, because a fill step types them itself, into the
-; right box. Without this, feeding a batch row into fill steps needed an
-; `ask` step per value, and an ask TYPES its answer at its own position.
-; So `fill|Billing Portal|Invoice total|{{Box 1}}` makes "Box 1" an input.
-WfFillInputNames(steps) {
+; Is this input SECRET? True when its label contains "password", "passcode"
+; or "passphrase", or the word "PIN", case ignored ("Password", "Password 2",
+; "Portal password", "Self-Select PIN"; not "Pinned"). The one rule: a
+; secret input is typed into a masked box, its value is never written to a
+; sheet, a results file, a journal, the log or the run record, and never
+; shown (the Studio's Test list says "(hidden)"). A recorded password box
+; becomes an ask step named "Password".
+WfIsSecretInput(label) {
+    return RegExMatch(label, "i)password|passcode|passphrase|\bpin\b") ? true : false
+}
+
+; labels without the secret ones, in order.
+WfLabelsWithoutSecrets(labels) {
+    out := []
+    for l in labels
+        if !WfIsSecretInput(l)
+            out.Push(l)
+    return out
+}
+
+; A copy of an inputs Map (label -> value) without the secret inputs; a
+; non-object gives an empty Map. What a run hands to anything that writes.
+WfInputsWithoutSecrets(vals) {
+    out := Map()
+    out.CaseSense := false
+    if IsObject(vals)
+        for k, v in vals
+            if !WfIsSecretInput(k)
+                out[k] := v
+    return out
+}
+
+; The non-empty values of the secret inputs in vals, longest first (so a
+; value that contains another is hidden whole).
+WfSecretValues(vals) {
+    out := []
+    if IsObject(vals)
+        for k, v in vals
+            if (WfIsSecretInput(k) && v != "") {
+                at := out.Length + 1
+                for i, x in out
+                    if (StrLen(v) > StrLen(x)) {
+                        at := i
+                        break
+                    }
+                out.InsertAt(at, v)
+            }
+    return out
+}
+
+; text with every secret value of the current run (wfRunSecrets) — or of
+; vals, a list from WfSecretValues — replaced by "(hidden)", for anything the
+; engine logs, records or shows. Unchanged outside a run, or when the run
+; has no secret input. A secret under 4 characters (a short PIN) is hidden
+; only where it stands as a word of its own: replaced inside other words it
+; would garble every line and spell out which letters it is.
+WfHideSecrets(text, vals := "") {
+    global wfRunSecrets
+    if !IsObject(vals)
+        vals := wfRunSecrets
+    if (!IsObject(vals) || !vals.Length || text = "")
+        return text
+    for v in vals {
+        if (StrLen(v) >= 4)
+            text := StrReplace(text, v, "(hidden)", true)
+        else
+            text := RegExReplace(text, "(?<![\p{L}\p{N}])\Q" StrReplace(v, "\E", "\E\\E\Q") "\E(?![\p{L}\p{N}])", "(hidden)")
+    }
+    return text
+}
+
+; Under a dry run (lib\DryRunShim.ahk loaded) the shim writes every key it
+; would have sent to its log, and that log travels to the caller: a secret
+; input's value goes there as "(hidden)". A dry run types nothing either
+; way. The shim is found by name, like WfFileDryRun — in every other run
+; this returns text unchanged.
+WfDryRunSafe(text) {
+    try {
+        if (%"_VkDryRunNote"% is Func)
+            return WfHideSecrets(text)
+    }
+    return text
+}
+
+; {{Name}}s that no step defines (not an ask, collect, set, capture or
+; waitfile name) and no built-in covers, in step order (fields a, b, c within
+; a step), each once. They are INPUTS of the workflow, exactly like an ask
+; label — asked up front on a single run, a column of the inputs sheet, a
+; column of a batch — only nothing is typed where they are declared: the
+; step that uses them does that itself.
+;
+; History: until 2026-11-10 only a FILL VALUE's names counted (fill types
+; them into the right box, so a batch row reached fill steps without an
+; `ask` typing it somewhere). The rule is "a {{Column}} is a
+; column", so now every substituted field counts — a Type step's
+; {{Client}}, a folder's C:\Clients\{{Client}}, a renamed file's
+; "{{Client}} W-2" — EXCEPT the fields in WfInputExcepted, and
+; {{file_name}} inside a renamefile's new name (WfStepProvides). A
+; deliberate change: a workflow that used to type a literal {{x}} now asks
+; for x — and so does `set|Braces|{{x}}` (a Set value is a value field: a
+; value built from inputs must ask for them). To type braces, set the
+; opening pair ALONE — `set|Open|{{` — and write `{{Open}}x}}`: "{{" holds
+; no name, and substitution is single-pass, so this types {{x}} and asks
+; nothing (the self-test pins the recipe).
+; mcp\voicekit_writer._input_labels mirrors this.
+WfValueInputNames(steps) {
     defined := Map()
     defined.CaseSense := false
     for nm in WfVarNames(steps)
@@ -1449,28 +3475,41 @@ WfFillInputNames(steps) {
     seen := Map()
     seen.CaseSense := false
     out := []
-    for s in steps {
-        if (s[1] != "fill")
-            continue
-        txt := (s.Length >= 4) ? s[4] : "", pos := 1
-        while (at := RegExMatch(txt, "\{\{\s*([^{}]+?)\s*\}\}", &m, pos)) {
-            nm := m[1]
-            if !(defined.Has(nm) || seen.Has(nm) || WfIsBuiltinName(nm)) {
-                seen[nm] := true
-                out.Push(nm)
+    for s in steps
+        for idx in WfSubstFieldIdx(s[1]) {
+            if WfInputExcepted(s[1], idx)
+                continue
+            txt := (s.Length >= idx) ? s[idx] : "", pos := 1
+            while (at := RegExMatch(txt, "\{\{\s*([^{}]+?)\s*\}\}", &m, pos)) {
+                nm := m[1]
+                ; "{{ }}" names nothing: it stays literal, never a blank-labelled input.
+                if !(defined.Has(nm) || seen.Has(nm) || WfIsBuiltinName(nm)
+                        || WfStepProvides(s[1], idx, nm) || RegExMatch(nm, "^\s+$")) {
+                    seen[nm] := true
+                    out.Push(nm)
+                }
+                pos := at + StrLen(m[0])
             }
-            pos := at + StrLen(m[0])
         }
-    }
     return out
 }
 
-; True for a built-in value name (clipboard, date, ... — WfBuiltinVar's list),
-; without reading any of them.
+; True for a built-in value name, without reading any of them. THE list of
+; built-in names: WfBuiltinVar resolves exactly these, and
+; mcp\voicekit_writer._is_builtin_value_name mirrors it — the set below
+; (any case) plus every name starting "date:" (any case). {{file_name}} is
+; not here: it exists only inside a renamefile step's new name.
+WfBuiltinNames() => ["clipboard", "date", "time", "datetime", "selected_file", "selected_files"
+    , "downloads", "documents", "desktop"]
+
 WfIsBuiltinName(nm) {
     n := StrLower(nm)
-    return n = "clipboard" || n = "date" || n = "time" || n = "datetime"
-        || n = "selected_file" || n = "selected_files"
+    if (SubStr(n, 1, 5) = "date:")
+        return true
+    for b in WfBuiltinNames()
+        if (n == b)
+            return true
+    return false
 }
 
 ; The label a `collect` step saves its value under ("Collected" if somehow
@@ -1513,24 +3552,33 @@ WfCopySelection(&err) {
 ; typed at both spots). Returns Map(label -> answer), or "" if the user
 ; cancelled any dialog. Asks even for `ask` steps inside an if-branch that
 ; may later be skipped — branch outcomes aren't knowable before the run.
-WfGatherInputs(steps) {
+;
+; context: one LOCAL line shown above each question ("File 2 of 5: W-2.pdf"
+; in the loop's one-pass-per-file mode) — on screen only, never recorded.
+; prefill: a Map of earlier answers (the previous file's) that replaces each
+; box's starting text, so "the same client for all five" is Enter, Enter
+; and "a different one each" is just typing.
+WfGatherInputs(steps, context := "", prefill := "") {
     vals := Map()
     vals.CaseSense := false
+    Start(label, suggestion) => (IsObject(prefill) && prefill.Has(label)) ? prefill[label] : suggestion
     for s in steps {
         if (s[1] != "ask")
             continue
         label := WfAskLabel(s)
         if vals.Has(label)
             continue
-        ans := WfAskInputDialog(label, s[3])
+        ; a secret input never takes a suggestion: one stored in an older
+        ; workflow would be a password in plain text, offered every run
+        ans := WfAskInputDialog(label, Start(label, WfIsSecretInput(label) ? "" : s[3]), context)
         if !IsObject(ans)
             return ""
         vals[label] := ans.text
     }
-    for label in WfFillInputNames(steps) {      ; a fill value's inputs (no suggestion)
+    for label in WfValueInputNames(steps) {     ; the other inputs (no suggestion of their own)
         if vals.Has(label)
             continue
-        ans := WfAskInputDialog(label, "")
+        ans := WfAskInputDialog(label, Start(label, ""), context)
         if !IsObject(ans)
             return ""
         vals[label] := ans.text
@@ -1538,17 +3586,41 @@ WfGatherInputs(steps) {
     return vals
 }
 
-; One input dialog: label as the prompt, optional prefilled suggestion.
-; Returns {text: answer} or "" on cancel. Deliberately a plain Gui — the
-; engine has no Theme dependency — with native controls so Voice Access
-; can click OK/Cancel by name; always-on-top because a run's dialogs
-; appear over arbitrary apps.
-WfAskInputDialog(label, suggestion := "") {
+; Test seam for the loop's one-pass-per-file mode (and the input dialogs it
+; opens). "" in every real run. A selftest sets an object:
+;   confirm   true/false — answers "Run it once for each file?" (the loop
+;             writes what it would have asked to .asked, and .defaultNo)
+;   pauseMs   the pause between files, instead of the remembered one
+;             (which lives in logs\settings.ini — a test must not depend
+;             on it, let alone write it)
+;   Answer    optional Func(label, suggestion, context) -> {text} or "" to
+;             cancel — stands in for every WfAskInputDialog
+; While it is set the loop is quiet like a headless batch (wfRunQuiet), so
+; a failing file is a tray note, never a MsgBox that blocks the suite.
+global wfFileModeSeam := ""
+
+; One input dialog: label as the prompt, optional prefilled suggestion and
+; an optional context line above it (local only). Returns {text: answer} or
+; "" on cancel. Deliberately a plain Gui — the engine has no Theme
+; dependency — with native controls so Voice Access can click OK/Cancel by
+; name; always-on-top because a run's dialogs appear over arbitrary apps.
+WfAskInputDialog(label, suggestion := "", context := "") {
+    global wfFileModeSeam
+    if (IsObject(wfFileModeSeam) && wfFileModeSeam.HasProp("Answer")) {
+        f := wfFileModeSeam.Answer                ; fetched, not called as a method: no `this`
+        return f(label, suggestion, context)
+    }
     result := ""
     d := Gui("+AlwaysOnTop", "VoiceKit — " label)
     d.SetFont("s10", "Segoe UI")
+    if (context != "") {
+        d.SetFont("s10 bold")
+        d.AddText("xm w380", context)
+        d.SetFont("s10 norm")
+    }
     d.AddText("xm w380", label ":")
-    ed := d.AddEdit("xm y+8 w380", suggestion)
+    ; A secret input (a password) is typed into a masked box.
+    ed := d.AddEdit("xm y+8 w380" (WfIsSecretInput(label) ? " Password" : ""), suggestion)
     btnOK := d.AddButton("xm y+14 w120 Default", "OK")
     btnCancel := d.AddButton("x+8 w120", "Cancel")
     btnOK.OnEvent("Click", (*) => (result := {text: ed.Value}, d.Destroy()))
@@ -1826,6 +3898,232 @@ WfUiaRect(hwnd, name, budgetMs := 400) {
         if IsObject(r := UiaRect(e))
             return r
     return ""
+}
+
+; ============================================================
+;  Finding a named element NEAR where it was recorded.
+;
+;  A recorded click stores the element's name AND the spot it was
+;  clicked at. The name says which thing; the spot says which one
+;  of several things with that name, and where inside it. So when
+;  several elements share a name (two "Edit" buttons, a row and a
+;  heading with the same client name), the one at the recorded
+;  spot wins, and failing that the nearest.
+;
+;  Same pacing as WfFindElement: MSAA first (the 400 ms turn with
+;  retries for a desktop window, one walk for a browser), then UIA,
+;  repeated until the budget runs out. What differs is only which
+;  match is chosen. A first match that contains the point costs
+;  nothing extra; a match elsewhere makes the MSAA walk run to its
+;  end (or its 400 ms) and asks UIA for its matches too, so a
+;  same-named element at the spot that only UIA can see (a link on
+;  a web page beside a browser tab MSAA listed first) still wins.
+; ============================================================
+
+; {loc, at, several} for the element named `name` in window `win` chosen by
+; the screen point (px, py), or "" when neither tree has a match in time.
+; at: its rectangle contains the point. several: it was the nearest of two
+; or more matches, none of which contained the point.
+WfFindElementNear(win, name, px, py, budgetMs := 3000) {
+    hwnd := WinExist(win)
+    name := Trim(name)
+    if (!hwnd || name = "")
+        return ""
+    deadline := A_TickCount + budgetMs
+    web := WfIsBrowserWindow(hwnd)
+    loop {
+        if IsObject(r := WfNearRound(hwnd, name, px, py, web, budgetMs > 0 ? deadline : 0))
+            return r
+        if (A_TickCount >= deadline || WfAborted())
+            return ""
+    }
+}
+
+; One round of WfFindElementNear: one MSAA turn, then one UIA turn.
+; deadline 0 = a single round (the long wait's), which gets the full turn.
+; A container never counts as the match, in either tree (AccIsContainer,
+; WfUiaIsContainer): a window, client, dialog, pane or document is named
+; after a window's or a page's title (old recordings hold the page title or
+; "Chrome Legacy Window"), a list, table or tree after its label, and
+; "found" there would click whatever control or row sits at the spot in it.
+WfNearRound(hwnd, name, px, py, web, deadline) {
+    if web {            ; one MSAA walk (browser chrome is already drawn)
+        turnEnd := A_TickCount + 400
+        acc := AccNodesNear(hwnd, name, deadline ? Min(deadline, turnEnd) : turnEnd, px, py)
+    } else {            ; AccFindByName's turn: walk, and retry every 250 ms for 400 ms
+        turnEnd := A_TickCount + 400
+        loop {
+            acc := AccNodesNear(hwnd, name, turnEnd, px, py)
+            if (acc.Length || A_TickCount > turnEnd)
+                break
+            Sleep(250)
+        }
+    }
+    ; A rect already listed is the same thing seen twice — MSAA lists every
+    ; Win32 control as its window object AND its client object, same name,
+    ; same rect — and must not count as "several things have that name".
+    accRects := []
+    for nd in acc {
+        if WfRectHas(nd.loc, px, py)
+            return {loc: nd.loc, at: true, several: false}
+        if !WfRectListed(accRects, nd.loc)
+            accRects.Push(nd.loc)
+    }
+    ; UIA is asked even when MSAA has matches elsewhere. Its first match is
+    ; one call; only when that one is not at the spot are all of them read.
+    ; With MSAA matches in hand there is no point retrying UIA for 400 ms.
+    uiaRects := []
+    if UiaAvailable() {
+        el := UiaFind(hwnd, name, accRects.Length ? 0 : 400)
+        if el {
+            r := WfUiaIsContainer(el) ? "" : UiaRect(el)
+            if (IsObject(r) && WfRectHas(r, px, py))
+                return {loc: r, at: true, several: false}
+            for e in UiaFindAll(hwnd, name, 0, 64) {
+                if (WfUiaIsContainer(e) || !IsObject(r2 := UiaRect(e)))
+                    continue
+                if WfRectHas(r2, px, py)
+                    return {loc: r2, at: true, several: false}
+                if !WfRectListed(uiaRects, r2)
+                    uiaRects.Push(r2)
+            }
+            if (!uiaRects.Length && IsObject(r))
+                uiaRects.Push(r)
+        }
+    }
+    ; Nothing at the spot: MSAA's matches if it had any (the tree recorded
+    ; desktop workflows were built against), else UIA's — the nearest wins,
+    ; ties to the earlier.
+    cands := accRects.Length ? accRects : uiaRects
+    if !cands.Length
+        return ""
+    best := 1, bestD := WfRectDist2(cands[1], px, py)
+    k := 2
+    while (k <= cands.Length) {
+        if ((d := WfRectDist2(cands[k], px, py)) < bestD)
+            best := k, bestD := d
+        k += 1
+    }
+    return {loc: cands[best], at: false, several: cands.Length >= 2}
+}
+
+; True when `list` already holds a rect identical to r.
+WfRectListed(list, r) {
+    for q in list
+        if (q.x = r.x && q.y = r.y && q.w = r.w && q.h = r.h)
+            return true
+    return false
+}
+
+; True when the screen point lies inside rect r ({x, y, w, h}).
+WfRectHas(r, px, py) {
+    return px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h
+}
+
+; The squared distance from the point to the nearest pixel of rect r
+; (0 inside it).
+WfRectDist2(r, px, py) {
+    dx := px < r.x ? r.x - px : (px > r.x + r.w - 1 ? px - (r.x + r.w - 1) : 0)
+    dy := py < r.y ? r.y - py : (py > r.y + r.h - 1 ? py - (r.y + r.h - 1) : 0)
+    return dx * dx + dy * dy
+}
+
+; Where a click on rect r lands when r contains the recorded point: that
+; point, pulled at least 2 px inside the rect, with the usual jitter around
+; it, clamped inside the rect again. A rect too small for a 2 px margin
+; (under 5 px) is clicked at its centre on that axis. jitterPx 0 = exact.
+; Returns {x, y}.
+WfSpotPoint(r, px, py, jitterPx := 0) {
+    return {x: WfSpotAxis(r.x, r.w, px, jitterPx), y: WfSpotAxis(r.y, r.h, py, jitterPx)}
+}
+
+WfSpotAxis(lo, extent, p, jitterPx) {
+    a := lo + 2, b := lo + extent - 3
+    if (a > b)
+        return lo + extent // 2
+    v := Min(Max(p, a), b)
+    if (jitterPx > 0)
+        v := Min(Max(v + UiaJitter(jitterPx, extent), a), b)
+    return v
+}
+
+; A name as compared at the recorded spot: trimmed, runs of white space as
+; one space, lower case.
+WfNameKey(s) => StrLower(Trim(RegExReplace(s, "\s+", " ")))
+
+; True when a UIA element is a container rather than a thing to click: a
+; Document, Window or Pane (control types 50030 / 50032 / 50033) or a List,
+; DataGrid, Table or Tree (50008 / 50028 / 50036 / 50023) — the UIA side of
+; AccIsContainer, and the same types the recorder refuses.
+WfUiaIsContainer(el) {
+    ct := UiaControlType(el)
+    return ct = 50030 || ct = 50032 || ct = 50033
+        || ct = 50008 || ct = 50028 || ct = 50036 || ct = 50023
+}
+
+; May the engine act at screen point (px, py) on behalf of window `win`?
+; True only when the top-level window under the point (the one a click
+; there would reach) belongs to win's process and NOT to this script's
+; process. Another program on top, a VoiceKit window (the loop's Stop bar, a
+; note) or a point outside the app is false.
+WfSpotOwned(win, px, py) {
+    try wpid := WinGetPID(win)
+    catch
+        return false
+    pt := (py << 32) | (px & 0xFFFFFFFF)
+    h := DllCall("WindowFromPoint", "int64", pt, "ptr")
+    top := h ? DllCall("GetAncestor", "ptr", h, "uint", 2, "ptr") : 0     ; GA_ROOT
+    if !top
+        return false
+    tpid := 0
+    DllCall("GetWindowThreadProcessId", "ptr", top, "uint*", &tpid)
+    return tpid = wpid && tpid != DllCall("GetCurrentProcessId", "uint")
+}
+
+; Is the thing at the recorded spot the thing the step names? Asked only
+; after the name search came up empty. The spot counts only when the
+; top-level window under it belongs to the step window's process and NOT to
+; this script's process: another program on top, a VoiceKit window (the
+; loop's Stop bar, a note) or a point now outside the app is "something
+; else" — and no point lookup is ever made on a window of this process (the
+; Studio's Test runs the engine inside the Studio). Then the element at the
+; point and up to three parents are read in each tree (a point lookup may
+; answer with the text inside a button, or in Chrome with an ancestor). A
+; container is never a candidate (AccIsContainer / WfUiaIsContainer: a
+; window, panel or page is named after its title — a popup titled like a
+; client must not vouch for its Delete button — and a list's label must not
+; vouch for whichever row is now at the spot), and the walk stops at the
+; top-level window. True only for the SAME name —
+; a row or a tab with another name at the spot is never accepted for a named
+; step: in an office that name is another client, another file, another
+; year.
+WfSpotHasName(win, name, px, py) {
+    want := WfNameKey(name)
+    if (want = "" || !WfSpotOwned(win, px, py))
+        return false
+    node := AccFromPoint(px, py)
+    hops := 0
+    while (IsObject(node) && hops <= 3) {
+        if AccIsContainer(node.acc, node.child) {
+            w := AccWindowOf(node.acc)
+            if (w && DllCall("GetAncestor", "ptr", w, "uint", 2, "ptr") = w)
+                break                   ; the top-level window (or its client area)
+        } else if (WfNameKey(AccName(node.acc, node.child)) == want)
+            return true
+        node := AccParent(node)
+        hops += 1
+    }
+    el := UiaElementAtPoint(px, py)
+    hops := 0
+    while (el && hops <= 3) {
+        if UiaIsWindowRoot(el)
+            break
+        if (!WfUiaIsContainer(el) && WfNameKey(UiaName(el)) == want)
+            return true
+        el := UiaParent(el)
+        hops += 1
+    }
+    return false
 }
 
 ; ============================================================
@@ -2789,7 +5087,7 @@ WfRunStep(s) {
             w := WfWaitParts(c)
             return WfWaitFor(a, b, w.cond, w.secs)
         case "text":
-            SendText(a)
+            SendText(WfDryRunSafe(a))
             Sleep(150)          ; same beat the ask/click steps give the app
         case "fill":
             ; a = window, b = label (optionally "#N"), c = value. RunWorkflowSteps
@@ -2797,7 +5095,7 @@ WfRunStep(s) {
             ; notes); this branch serves direct callers.
             return WfFill(a, b, c).err
         case "keys":
-            try Send(a)
+            try Send(WfDryRunSafe(a))
             catch
                 return "Bad key syntax (see AHK v2 Send docs): " a
             ; Recorded keystroke steps replay machine-fast: without a beat
@@ -2805,70 +5103,12 @@ WfRunStep(s) {
             ; (an autocomplete list that hasn't populated yet). Bigger gaps
             ; the user actually took are recorded as Wait steps.
             Sleep(150)
-        case "click", "dblclick", "rclick":
-            ; a = window, b = element name (may be ""), c = "x,y" window-relative fallback
-            if (!WinExist(a) && !WfWinWait(a, 10))   ; same grace as focus/waitwin
-                return "Window not found: " a
-            WinActivate(a)
-            if (b = "")
-                WfPosOnlySettle(a)    ; blind click — wait for the app to be ready
-            else
-                WfSleep(400)
-            CoordMode("Mouse", "Screen")
-            btn := (t = "rclick") ? "Right" : "Left"
-            n := (t = "dblclick") ? 2 : 1
-            if (b != "") {
-                loc := WfFindElement(a, b)      ; MSAA first, then UIA
-                if IsObject(loc) {
-                    p := WfClickPoint(loc)
-                    MouseClick(btn, p.x, p.y, n)
-                    Sleep(150)
-                    return ""
-                }
-                if (c = "")
-                    return "Couldn't find anything named `"" b "`" in that window."
-            }
-            if (c = "")
-                return "Nothing to click — no element name and no recorded position."
-            xy := StrSplit(c, ",")
-            if (xy.Length != 2 || !IsInteger(Trim(xy[1])) || !IsInteger(Trim(xy[2])))
-                return "Bad click position: " c
-            WinGetPos(&wx, &wy, , , a)
-            MouseClick(btn, wx + Trim(xy[1]), wy + Trim(xy[2]), n)
-            Sleep(150)
-        case "hover":
+        case "click", "dblclick", "rclick", "hover":
             ; a = window, b = element name (may be ""), c = "x,y" window-relative
-            ; fallback. Move the pointer there and dwell so hover-triggered UI
-            ; (submenus, tooltips) has time to appear; the next step acts on it.
-            if (!WinExist(a) && !WfWinWait(a, 10))   ; same grace as click/focus
-                return "Window not found: " a
-            WinActivate(a)
-            if (b = "")
-                WfPosOnlySettle(a)    ; blind hover — same readiness wait as clicks
-            else
-                WfSleep(400)
-            CoordMode("Mouse", "Screen")
-            if (b != "") {
-                loc := WfFindElement(a, b)           ; MSAA first, then UIA
-                if IsObject(loc) {
-                    ; No jitter here on purpose: a hover is aimed at a menu
-                    ; strip or a tooltip target, and the centre is the point
-                    ; least likely to slip onto a neighbouring item.
-                    MouseMove(loc.x + loc.w // 2, loc.y + loc.h // 2, 0)
-                    WfSleep(700)                     ; dwell so the hover registers
-                    return ""
-                }
-                if (c = "")
-                    return "Couldn't find anything named `"" b "`" to hover over in that window."
-            }
-            if (c = "")
-                return "Nothing to hover over — no element name and no recorded position."
-            xy := StrSplit(c, ",")
-            if (xy.Length != 2 || !IsInteger(Trim(xy[1])) || !IsInteger(Trim(xy[2])))
-                return "Bad hover position: " c
-            WinGetPos(&wx, &wy, , , a)
-            MouseMove(wx + Trim(xy[1]), wy + Trim(xy[2]), 0)
-            WfSleep(700)
+            ; position (may be ""). RunWorkflowSteps runs these itself (for the
+            ; local-only popup detail and the log notes); this serves direct
+            ; callers.
+            return WfPointerStep([t, a, b, c]).err
         case "drag":
             ; a = window, c = "x1,y1,x2,y2" window-relative press/release points
             ; (paramB is reserved — a drag has no element name; it's inherently
@@ -2931,6 +5171,304 @@ WfRunStep(s) {
             return "Unknown step type: " t
     }
     return ""
+}
+
+; ============================================================
+;  Pointer steps: click / dblclick / rclick / hover
+;
+;  click|<window>|<element name>|<x,y>  (the name or the position
+;  may be empty; the position is relative to the window's top-left
+;  corner, as the recorder stores it).
+;
+;  - No name: the recorded position, exactly, after the readiness
+;    wait (WfPosOnlySettle).
+;  - A name, no position: the first element of that name (one 3 s
+;    lookup, WfFindElement), at its jittered centre — or a failure.
+;    Found but covered by another window: it waits for the point to
+;    be uncovered, then fails (WfPointerNamedFound).
+;  - A name AND a position: the element of that name at the spot
+;    clicked when recording wins (WfFindElementNear), and the click
+;    lands on that spot inside it — so a name that belongs to a big
+;    thing (a grid, a list, a page) no longer sends the click to its
+;    middle. An element that has moved away from the spot is clicked
+;    at its jittered centre. When the name can't be found, the step
+;    looks at the spot (WfSpotHasName) and clicks it only when the
+;    same name is there; otherwise it keeps looking until the give-up
+;    time and then FAILS. It never clicks a spot nobody checked: in a
+;    client list whatever is there now may be another client's row.
+; ============================================================
+
+; How long a named step with a recorded position looks for its name before
+; it starts checking the spot, and how long (from the same start, after the
+; 400 ms settle) it keeps looking before it fails; the give-up time also
+; bounds how long a named step WITHOUT a position waits for a covered element
+; (from its first lookup). Read when the step runs.
+; Globals only so a self-test can shorten them; nothing else changes them.
+global wfPointerFindMs := 3000
+global wfPointerGiveUpMs := 10000
+
+; The line the LOCAL popup adds when a named step with a recorded position
+; fails (WfRunFail's detail — never recorded, logged or sent anywhere).
+; covered: the element WAS found, but another window sat in front of it;
+; "offscreen": it was found, but the point to click lies off every screen.
+WfSpotMissDetail(covered := false) {
+    if (covered = "offscreen")
+        return "It is in that window, but off the edge of the screen. Move the window so all "
+            . "of it is on the screen, then run the workflow again."
+    if covered
+        return "It is on the screen, but another window is in front of it. Move or close "
+            . "that window, then run the workflow again."
+    return "Something else is at the spot where this was recorded. If you want whatever "
+        . "is at that spot, edit the step and clear the name. If you want this exact thing, "
+        . "record the click again while it is on the screen."
+}
+
+; Run one pointer step (s already has its {{Name}} values filled in).
+; Returns {err, detail, notes}: err "" on success, else the reason; detail
+; for the local popup only; notes are fixed-wording run-log lines.
+WfPointerStep(s) {
+    t := s[1], a := s[2], b := s[3]
+    c := (s.Length >= 4) ? s[4] : ""
+    hover := (t = "hover")
+    out := {err: "", detail: "", notes: []}
+    if (!WinExist(a) && !WfWinWait(a, 10)) {     ; same grace as focus/waitwin
+        out.err := "Window not found: " a
+        return out
+    }
+    WinActivate(a)
+    if (b = "")
+        WfPosOnlySettle(a)      ; a position-only step: wait for the app to be ready
+    else
+        WfSleep(400)
+    CoordMode("Mouse", "Screen")
+    rel := WfPointParse(c)
+    if (b != "" && IsObject(rel))
+        return WfPointerNamedAtSpot(t, a, b, rel, out)
+    if (b != "") {
+        start := A_TickCount
+        loc := WfFindElement(a, b)      ; MSAA first, then UIA
+        if IsObject(loc)
+            return WfPointerNamedFound(t, a, b, loc, start, out)
+        if (c = "") {
+            out.err := hover ? "Couldn't find anything named `"" b "`" to hover over in that window."
+                : "Couldn't find anything named `"" b "`" in that window."
+            return out
+        }
+    }
+    if (c = "") {
+        out.err := hover ? "Nothing to hover over — no element name and no recorded position."
+            : "Nothing to click — no element name and no recorded position."
+        return out
+    }
+    if !IsObject(rel) {
+        out.err := (hover ? "Bad hover position: " : "Bad click position: ") c
+        return out
+    }
+    WinGetPos(&wx, &wy, , , a)
+    WfPointerAct(t, wx + rel.x, wy + rel.y)
+    return out
+}
+
+; A named step without a usable position whose element was found (loc,
+; after the lookup that began at `start`). The point is the one it always
+; was: a hover's centre (never jittered: it is aimed at a menu strip or a
+; tooltip target, and the centre is least likely to slip onto a neighbour),
+; a click's jittered centre. It is acted on only when the point reaches the
+; window itself (WfSpotClear): another program's window, another window of
+; the same program, or one of VoiceKit's own (the loop's Stop bar) in front
+; of it is never clicked. Covered (or off the screen), the step looks again
+; every 150 ms until the point is clear or the give-up time (from `start`)
+; has passed, then fails with the not-found reason and a local line saying
+; why ("in front of it" / "off the edge of the screen"). A dry run notes a
+; cover and carries on.
+WfPointerNamedFound(t, a, b, loc, start, out) {
+    global wfPointerGiveUpMs
+    hover := (t = "hover")
+    loop {
+        covered := false        ; the last round decides which local line a failure gets
+        if IsObject(loc) {
+            p := hover ? {x: loc.x + loc.w // 2, y: loc.y + loc.h // 2} : WfClickPoint(loc)
+            if WfSpotClear(a, b, p.x, p.y) {
+                WfPointerAct(t, p.x, p.y)
+                return out
+            }
+            covered := WfSpotOffScreen(p.x, p.y) ? "offscreen" : true
+            if (covered = true && !WfAborted() && WfDryRunSpotNote(t, true))
+                return out
+        }
+        if (WfAborted() || A_TickCount - start >= wfPointerGiveUpMs || !WfSleep(150))
+            break
+        loc := WfFindElement(a, b, 0)
+    }
+    out.err := hover ? "Couldn't find anything named `"" b "`" to hover over in that window."
+        : "Couldn't find anything named `"" b "`" in that window."
+    out.detail := covered ? WfSpotMissDetail(covered) : ""
+    return out
+}
+
+; May a named step act at screen point (px, py) on the element it found in
+; window `win`? True when the click there reaches that very window, or a
+; pop-up of it (WfSpotReach) where the thing under the point carries the
+; step's name (an owned dialog or a drop-down list the lookup reached). A
+; second main window of the same program in front -- another File Explorer,
+; Chrome or Excel window, which may show another client -- is never it,
+; even when something of the same name sits at that point.
+WfSpotClear(win, name, px, py) {
+    r := WfSpotReach(win, px, py)
+    return r = "self" || (r = "popup" && WfSpotHasName(win, name, px, py))
+}
+
+; Which window a click at screen point (px, py) reaches, for window `win`:
+; "self" = win itself; "popup" = another window of the same program that is
+; a pop-up of win -- owned by it, at any depth (a dialog), or without a title
+; bar (a menu, a drop-down list, a tooltip); "" = anything else: another
+; program, VoiceKit's own windows (WfSpotOwned), a second main window of the
+; same program (it has a title bar and no owner), or nothing at all. A point
+; off every screen is "" too: WindowFromPoint still answers for it, but the
+; pointer stops at the screen's edge, so the click would land on whatever is
+; there instead.
+WfSpotReach(win, px, py) {
+    if (WfSpotOffScreen(px, py) || !WfSpotOwned(win, px, py))
+        return ""
+    hwnd := 0
+    try hwnd := WinExist(win)
+    h := DllCall("WindowFromPoint", "int64", (py << 32) | (px & 0xFFFFFFFF), "ptr")
+    top := h ? DllCall("GetAncestor", "ptr", h, "uint", 2, "ptr") : 0     ; GA_ROOT
+    if (!hwnd || !top)
+        return ""
+    if (top = hwnd)
+        return "self"
+    o := top
+    loop 16 {
+        o := DllCall("GetWindow", "ptr", o, "uint", 4, "ptr")              ; GW_OWNER
+        if !o
+            break
+        if (o = hwnd)
+            return "popup"
+    }
+    style := 0
+    try style := WinGetStyle("ahk_id " top)
+    return (style & 0xC00000) = 0xC00000 ? "" : "popup"                    ; WS_CAPTION
+}
+
+; True when screen point (px, py) lies on no monitor (off the edge of the
+; screen, or in a gap between monitors).
+WfSpotOffScreen(px, py) {
+    return !DllCall("MonitorFromPoint", "int64", (py << 32) | (px & 0xFFFFFFFF), "uint", 0, "ptr")
+}
+
+; A named step with a recorded position (see the section header).
+WfPointerNamedAtSpot(t, a, b, rel, out) {
+    global wfPointerFindMs, wfPointerGiveUpMs
+    hover := (t = "hover")
+    start := A_TickCount
+    pt := WfSpotScreen(a, rel)
+    f := IsObject(pt) ? WfFindElementNear(a, b, pt.x, pt.y, wfPointerFindMs) : ""
+    ; A dry run sends no clicks, so a screen only an earlier click opens never
+    ; appears: say so and carry on, without checking the spot or waiting.
+    if (!IsObject(f) && !WfAborted() && WfDryRunSpotNote(t))
+        return out
+    ; The give-up time is checked BETWEEN calls: a lookup that blocks inside a
+    ; hung app can run past it, and a Stop takes effect when that call returns.
+    ; Found is not enough to click: the point must reach the window itself
+    ; (WfSpotClear). When another program's window, another window of the
+    ; same program or one of VoiceKit's own (the loop's Stop bar) covers the
+    ; recorded spot, the element's centre is tried; when that is covered too
+    ; (or off the screen), the round counts as not found.
+    loop {
+        covered := false        ; the last round decides which local line a failure gets
+        if IsObject(f) {
+            p := ""
+            if f.at {
+                p := WfSpotPoint(f.loc, pt.x, pt.y, hover ? 0 : WfClickJitter())
+                if !WfSpotClear(a, b, p.x, p.y)
+                    p := ""
+            }
+            if !IsObject(p) {
+                p := hover ? {x: f.loc.x + f.loc.w // 2, y: f.loc.y + f.loc.h // 2} : WfClickPoint(f.loc)
+                if !WfSpotClear(a, b, p.x, p.y)
+                    covered := WfSpotOffScreen(p.x, p.y) ? "offscreen" : true
+            }
+            if !covered {
+                if f.several
+                    out.notes.Push("Several things have that name - used the one nearest to where it was recorded")
+                WfPointerAct(t, p.x, p.y)
+                return out
+            }
+            ; A dry run sends no clicks, so a window an earlier click would
+            ; have closed may still be in front: say so, never wait for it.
+            if (covered = true && !WfAborted() && WfDryRunSpotNote(t, true))
+                return out
+        }
+        if WfAborted()
+            break
+        ; Only the step's window or a pop-up of it may vouch: a second main
+        ; window of the same program at the spot is someone else's.
+        if (IsObject(pt) && WfSpotReach(a, pt.x, pt.y) != "" && WfSpotHasName(a, b, pt.x, pt.y)) {
+            ; The search missed it, but it is there, under the spot: the same thing.
+            out.notes.Push("Used the recorded position (same name)")
+            WfPointerAct(t, pt.x, pt.y)
+            return out
+        }
+        if (A_TickCount - start >= wfPointerGiveUpMs || !WfSleep(150))
+            break
+        pt := WfSpotScreen(a, rel)      ; follow the window if it moved meanwhile
+        f := IsObject(pt) ? WfFindElementNear(a, b, pt.x, pt.y, 0) : ""
+    }
+    out.err := hover ? "Couldn't find anything named `"" b "`" to hover over in that window."
+        : "Couldn't find anything named `"" b "`" in that window."
+    out.detail := WfSpotMissDetail(covered)
+    return out
+}
+
+; A recorded position "x,y" -> {x, y} (integers, window-relative), or ""
+; when c is empty or not two whole numbers.
+WfPointParse(c) {
+    xy := StrSplit(c, ",")
+    if (xy.Length != 2 || !IsInteger(Trim(xy[1])) || !IsInteger(Trim(xy[2])))
+        return ""
+    return {x: Integer(Trim(xy[1])), y: Integer(Trim(xy[2]))}
+}
+
+; The recorded point on screen now: the window's CURRENT top-left plus the
+; stored offset (a moved window is followed; after a resize the point keeps
+; its offset from the top-left corner). "" when the window is gone.
+WfSpotScreen(win, rel) {
+    try {
+        WinGetPos(&wx, &wy, , , win)
+        return {x: wx + rel.x, y: wy + rel.y}
+    }
+    return ""
+}
+
+; Move or click at a screen point, with the beat each kind always had.
+WfPointerAct(t, x, y) {
+    if (t = "hover") {
+        MouseMove(x, y, 0)
+        WfSleep(700)                    ; dwell so the hover registers
+        return
+    }
+    MouseClick(t = "rclick" ? "Right" : "Left", x, y, t = "dblclick" ? 2 : 1)
+    Sleep(150)
+}
+
+; Under a dry run (lib\DryRunShim.ahk loaded): log that the name was not
+; found and that a real run would check the recorded spot — or, covered:
+; that the element was found with another window in front of it — and say
+; true: the step then counts as done. Fixed words only, never the name nor
+; the window in front. The hook is looked up by name, like WfFileDryRun —
+; undefined in every normal run.
+WfDryRunSpotNote(t, covered := false) {
+    try note := %"_VkDryRunNote"%
+    catch
+        return false
+    if !(note is Func)
+        return false
+    try note(t, Map("note", covered
+        ? "Another window is in front of it. A real run would wait for it to be uncovered."
+        : "Couldn't find that name. A real run would look at the spot where it "
+        . "was recorded and click there only if the same name is there."))
+    return true
 }
 
 ; ============================================================
@@ -3086,8 +5624,8 @@ WfDesc(s) {
         case "wait":     return "Wait  " WfDurDesc(a)
         case "waitfor":  return "Wait until  " WfWaitDesc(c, a, b)
         case "text":     return "Type  `"" a "`""
-        case "ask":      return "Ask me for  `"" a "`""
-            . (b != "" ? "    (suggested: " b ")" : "") "    — the answer is typed here"
+        case "ask":      return "Ask me for  `"" a "`""     ; a secret input's suggestion is never shown
+            . ((b != "" && !WfIsSecretInput(a)) ? "    (suggested: " b ")" : "") "    — the answer is typed here"
         case "collect":  return "Collect  `"" a "`""
             . (b != "" ? "    (what's in the box named `"" b "`")" : "    (copies the selected text)")
         case "set":      return "Set  {{" a "}}  to  `"" b "`""
@@ -3098,6 +5636,11 @@ WfDesc(s) {
             . "    (up to " (Trim(b) != "" ? Trim(b) : "60") "s)"
         case "fill":     return "Fill  " (RegExMatch(Trim(b), "i)^after\s*`"") ? "the box " Trim(b) : "`"" b "`"")
                              . "  with  `"" c "`"    in  " a
+        case "waitfile": return "Wait for a new file  " WfWaitfileWhereDesc(b) "  ->  {{" Trim(a) "}}"
+                             . (Trim(c) != "" ? "    (up to " Trim(c) "s)" : "")
+        case "renamefile": return "Rename file  " a "  ->  `"" b "`""
+        case "movefile": return "Move file  " a "  ->  " b
+                             . (Trim(c) = "create" ? "    (makes the folder if it's missing)" : "")
         case "click":    return "Click  " (b != "" ? "`"" b "`"" : "at (" c ")") "    in  " a
         case "dblclick": return "Double-click  " (b != "" ? "`"" b "`"" : "at (" c ")") "    in  " a
         case "rclick":   return "Right-click  " (b != "" ? "`"" b "`"" : "at (" c ")") "    in  " a
@@ -3110,6 +5653,19 @@ WfDesc(s) {
         case "endif":    return "End if"
     }
     return t "  " a "  " b
+}
+
+; A waitfile <where> as written, for WfDesc: "in Downloads", "*.pdf  in
+; Downloads", "in  C:\Scans\{{Client}}". Renders the error popup too, so it
+; must never throw.
+WfWaitfileWhereDesc(where) {
+    try {
+        p := WfWhereParts(where)
+        if p.downloads
+            return (p.pattern != "" ? p.pattern "  " : "") "in Downloads"
+        return "in  " WfCleanPath(where)
+    }
+    return "in  " where
 }
 
 ; Friendly form of a drag step's "x1,y1,x2,y2" path. Junk is shown raw —
@@ -3347,6 +5903,10 @@ WfSheetWrite(path, recs) {
 ; appended to <Base>.results.csv beside it so nothing is lost. Never
 ; overwrites a file it couldn't read.
 WfSheetApplyResults(sheetPath, askLabels, colLabels, results) {
+    ; A secret input (a password) gets no column, a row written here leaves
+    ; an existing one empty, and matching a result to its row compares the
+    ; other inputs only — so its value is never written, whatever ins holds.
+    askLabels := WfLabelsWithoutSecrets(askLabels)
     readOk := true
     recs := []
     if FileExist(sheetPath) {
@@ -3442,4 +6002,225 @@ WfSheetApplyResults(sheetPath, askLabels, colLabels, results) {
         return {name: "", err: "Couldn't save the collected values — the sheet and its results file "
             . "are both locked (close them in Excel and run again).", path: "", skipped: 0}
     }
+}
+
+; ============================================================
+;  Studio helpers for the Add/Edit step dialog (2026-11-10)
+;
+;  Pure functions — text in, text out, never the disk or a built-in
+;  value — so tests\studio-steps-selftest.ahk can pin what the dialog
+;  offers and writes without opening the Studio. They live here (not in
+;  macros\WorkflowStudio.ahk) because the Studio is a GUI macro a test
+;  can't #Include.
+; ============================================================
+
+; The first `above` steps (all of them when above < 0 or too big): what a
+; step inserted after them — or the step being edited at above + 1 — can
+; see.
+WfStepsAbove(steps, above) {
+    n := (above < 0 || above > steps.Length) ? steps.Length : above
+    part := []
+    Loop n
+        part.Push(steps[A_Index])
+    return part
+}
+
+; The values the dialog's "Insert Value" drop-down offers for a step of type
+; t inserted below the first `above` steps. Typing {{double braces}} by voice
+; is very hard, so every value a step can use is one pick away.
+; Returns an array of {label, token}: the names those steps define
+; (WfVarNames of the steps above — a Set or a waitfile has a value only
+; after it ran), then EVERY input of the workflow (WfAskLabels of all the
+; steps — inputs are asked before step 1, so one first used further down is
+; just as available here), each as itself; then the built-ins in plain
+; words: today's date, the file selected in File Explorer, the Downloads,
+; Documents and Desktop folders, and — for a renamefile only — the file's current
+; name ({{file_name}} means something only in a rename's new name); last
+; "a new value I'll type each time...", whose token is "" — the dialog then
+; asks for its name (WfNewValueNameProblem) and inserts it, so a new input
+; never needs braces typed by voice. Empty array for a type with no
+; substituted field (ask, wait, module, else, endif), which shows no row.
+WfValueChoices(steps, above, t) {
+    out := []
+    if !WfSubstFieldIdx(t).Length
+        return out
+    part := WfStepsAbove(steps, above)
+    seen := Map()
+    seen.CaseSense := false
+    for list in [WfVarNames(part), WfAskLabels(steps)]
+        for nm in list
+            if !seen.Has(nm) {
+                seen[nm] := true
+                out.Push({label: nm, token: "{{" nm "}}"})
+            }
+    out.Push({label: "today's date", token: "{{date}}"})
+    out.Push({label: "the file selected in File Explorer", token: "{{selected_file}}"})
+    out.Push({label: "the Downloads folder", token: "{{downloads}}"})
+    out.Push({label: "the Documents folder", token: "{{documents}}"})
+    out.Push({label: "the Desktop folder", token: "{{desktop}}"})
+    if (t = "renamefile")
+        out.Push({label: "the file's current name", token: "{{file_name}}"})
+    out.Push({label: "a new value I'll type each time...", token: ""})
+    return out
+}
+
+; The name typed for "a new value I'll type each time..." (Insert Value):
+; "" when `nm`, trimmed, can be a new input's name, else the sentence the
+; dialog shows. Refused: blank; braces or "|" (the token is built from it);
+; a line break or a tab; a built-in's name or file_name (it would insert
+; that built-in, not a question).
+WfNewValueNameProblem(nm) {
+    nm := Trim(nm, " `t")
+    if (nm = "")
+        return "Type a short name for the value, like Client."
+    if (InStr(nm, "{") || InStr(nm, "}") || InStr(nm, "|"))
+        return 'Just the name — no braces and no "|".'
+    if RegExMatch(nm, "[\x00-\x1F]")
+        return "The name can't contain a line break or a tab."
+    if (WfIsBuiltinName(nm) || StrLower(nm) == "file_name")
+        return '"' nm '" is one of VoiceKit`'s own values — pick another name.'
+    return ""
+}
+
+; What the file box of a NEW renamefile/movefile step starts with: the
+; nearest waitfile name above the insertion point as {{Name}} (the file that
+; step waited for is almost always the one to rename or move next), else
+; {{selected_file}}. Returns that token, never "".
+WfFileBoxPrefill(steps, above) {
+    part := WfStepsAbove(steps, above)
+    i := part.Length
+    while (i >= 1) {
+        s := part[i]
+        if (s[1] = "waitfile" && Trim(s[2]) != "")
+            return "{{" Trim(s[2]) "}}"
+        i -= 1
+    }
+    return "{{selected_file}}"
+}
+
+; The name a NEW waitfile step starts with: "Download", or "Download 2",
+; "Download 3" … when the workflow already defines that name anywhere (two
+; waitfile steps under one name would make the second overwrite the first).
+; Returns the first free one ("Download 100" past 99, never "").
+WfWaitfileNamePrefill(steps) {
+    taken := Map()
+    taken.CaseSense := false
+    for nm in WfVarNames(steps)
+        taken[nm] := true
+    if !taken.Has("Download")
+        return "Download"
+    Loop 98 {
+        nm := "Download " (A_Index + 1)
+        if !taken.Has(nm)
+            return nm
+    }
+    return "Download 100"
+}
+
+; Insert Value: `token` put into `text` in place of the selection selStart …
+; selEnd (0-based character offsets, as an Edit control's EM_GETSEL reports
+; them; an empty selection is just the caret). Out-of-range or reversed
+; offsets are clamped and ordered, so a stale caret can't throw. Returns
+; {text, caret} — the new text and the offset just after the token.
+WfInsertToken(text, selStart, selEnd, token) {
+    n := StrLen(text)
+    s := IsInteger(selStart) ? Max(0, Min(n, selStart)) : n
+    e := IsInteger(selEnd) ? Max(0, Min(n, selEnd)) : s
+    if (e < s)
+        tmp := s, s := e, e := tmp
+    return {text: SubStr(text, 1, s) token SubStr(text, e + 1), caret: s + StrLen(token)}
+}
+
+; A waitfile <where> after Browse for Folder picked `folder`: the folder,
+; written with {{downloads}} / {{documents}} / {{desktop}} when it is in one
+; of those (WfKnownFolderShorten), plus the wildcard pattern the box already
+; held ("*.pdf" stays "only PDFs", now in that folder). A pattern without *
+; or ? (one exact name in Downloads) is dropped: after a "\" it would read
+; as a folder name (WfWhereParts); to wait for one exact name in another
+; folder, give the name a *. Returns the new <where>, "" for "".
+WfWhereWithFolder(where, folder) {
+    if (folder = "")
+        return ""
+    f := WfKnownFolderShorten(WfFolderNoSlash(folder))
+    pat := ""
+    try pat := WfWhereParts(where).pattern
+    if !RegExMatch(pat, "[*?]")
+        return f
+    return (SubStr(f, -1) = "\" ? f : f "\") pat
+}
+
+; The save-time information line for a workflow's INPUTS (WfAskLabels: the
+; ask labels and every {{Name}} nothing defines — "a {{Column}} is a
+; column", 2026-11-10): "" when it has none, else
+; "This workflow asks for: Client, Tax year — each time it runs, or from your sheet."
+WfInputsLine(steps) {
+    labels := WfAskLabels(steps)
+    if !labels.Length
+        return ""
+    s := ""
+    for l in labels
+        s .= (A_Index > 1 ? ", " : "") l
+    return "This workflow asks for: " s " — each time it runs, or from your sheet."
+}
+
+; The inputs in a few words, for the Studio's one-line status bar after a
+; save: "" when there are none, "it asks for: Client, Tax year" for up to
+; three, "it asks for 5 values: Client, Tax year, Amount, ..." above that.
+WfInputsBrief(steps) {
+    labels := WfAskLabels(steps)
+    if !labels.Length
+        return ""
+    s := ""
+    for l in labels {
+        if (A_Index > 3) {
+            s .= ", ..."
+            break
+        }
+        s .= (A_Index > 1 ? ", " : "") l
+    }
+    return "it asks for" (labels.Length > 3 ? " " labels.Length " values" : "") ": " s
+}
+
+; The save-time WARNING text (a Yes/No question) for the names
+; WfUndefinedVars still reports — only names in the excepted fields now: ""
+; when there are none. Two groups, each with advice that fits what happens:
+; a name in a keys step or a capture command line stays exactly as written
+; there (the old wording); a name only in a rename/move's FILE is no text at
+; all — the run stops at that step — so it gets its own sentence (a typo of
+; a waitfile name, or a missing "Wait for a new file" step). The inputs
+; line (WfInputsLine) rides along when there is one, so the one dialog tells
+; the whole story.
+WfUndefinedWarning(steps) {
+    u := WfUndefinedVars(steps)
+    if !u.Length
+        return ""
+    typed := Map(), typed.CaseSense := false        ; names in a keys step / a command line
+    for s in steps
+        for idx in WfSubstFieldIdx(s[1]) {
+            if !(WfInputExcepted(s[1], idx) && !(s[1] = "renamefile" || s[1] = "movefile"))
+                continue
+            txt := (s.Length >= idx) ? s[idx] : "", pos := 1
+            while (at := RegExMatch(txt, "\{\{\s*([^{}]+?)\s*\}\}", &m, pos)) {
+                typed[m[1]] := true
+                pos := at + StrLen(m[0])
+            }
+        }
+    lt := "", lf := ""
+    for nm in u
+        if typed.Has(nm)
+            lt .= "`n    {{" nm "}}"
+        else
+            lf .= "`n    {{" nm "}}"
+    info := WfInputsLine(steps)
+    out := ""
+    if (lt != "")
+        out .= "These values are used but never set by this workflow:`n" lt "`n`n"
+            . "They'll be typed exactly as written. Add an Ask, Collect or Set step "
+            . "if you meant them to hold something."
+    if (lf != "")
+        out .= (out != "" ? "`n`n" : "")
+            . "A Rename or Move step names its file by a value nothing sets:`n" lf "`n`n"
+            . "The run would stop at that step. Check the spelling, or add a "
+            . "`"Wait for a new file`" step above it."
+    return out (info != "" ? "`n`n" info : "") "`n`nCarry on anyway?"
 }

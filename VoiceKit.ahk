@@ -49,6 +49,7 @@ if SeedUserFilesLogged(A_ScriptDir).indexChanged {
 
 InstallIfFirstRun()
 EnsureCoreShortcuts()
+ToolShortcutsOnce(A_ScriptDir)
 MasterStatusInit(A_ScriptDir)
 SetTimer(MasterHeartbeat, 5000)
 StartWatchdog(A_ScriptDir)

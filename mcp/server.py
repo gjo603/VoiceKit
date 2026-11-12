@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import re
 import subprocess
 from typing import Annotated, Literal, Optional
 
@@ -168,6 +169,11 @@ class WorkflowStep(BaseModel):
                   hidden and saves what it printed as {{label}}
       module   -> module (+ seconds, default 60, at most 3600) — runs an ISOLATED
                   hotkey module and WAITS for it; a nonzero exit stops the run
+      waitfile -> label (+ folder, + pattern, + seconds, default 120, at most
+                  3600) — waits for a NEW, finished file and saves its path as
+                  {{label}}
+      renamefile -> file + new_name — a name, never a path; the type is kept
+      movefile -> file + folder (+ create) — the file keeps its name
       keys     -> keys
       click/dblclick/rclick -> window + element (name on screen)   [or xy]
       hover    -> window + element (or xy) — moves the mouse there and pauses
@@ -187,16 +193,49 @@ class WorkflowStep(BaseModel):
     happened, instead of typing into a window that was never ready. Use `wait`
     only for a deliberate pause with nothing observable to wait on.
 
-    NAMED VALUES: every ask label, collect label and set name can be reused
-    anywhere later in the run by writing {{Name}} — in `text`, `keys`, `run`
-    targets, window criteria, element names and a `fill` value. That is how one answer reaches
-    two places without the clipboard. {{clipboard}}, {{date}}, {{time}} and
-    {{datetime}} are built-in fallbacks, and an unknown name is left exactly as
-    written rather than becoming blank.
+    NAMED VALUES: every ask label, collect label and set / capture / waitfile
+    name can be reused anywhere later in the run by writing {{Name}} — in
+    `text`, `keys`, `run` targets, window criteria, element names, a `fill`
+    value and the file steps' files, names and folders. That is how one
+    answer reaches two places without the clipboard. A {{Name}} that no step
+    sets is an INPUT, exactly like an ask label: a run asks for it up front,
+    and it is a column of a batch row / the inputs sheet (read_workflow lists
+    `inputs`) — except in a keys step, a capture command and a rename/move
+    step's `file`, where it stays as written. An input whose name contains
+    "password", "passcode", "passphrase" or the word "PIN" is asked masked on
+    the user's screen and never saved — so a drafted workflow that needs a
+    password uses an ask step named Password with no suggested answer, never
+    a typed-in value. Built-ins (never inputs):
+    {{clipboard}}, {{date}}, {{time}}, {{datetime}}, {{date:FORMAT}} (built
+    from YYYY, YY, MMMM, MMM, MM, M, DD, D — {{date:MM-DD-YYYY}}),
+    {{downloads}}, {{documents}}, {{desktop}} (those folders' paths; not
+    auto-quoted in a command line). To TYPE literal braces, set|Open|{{ then
+    write {{Open}}x}} (substitution is single-pass).
+
+    FILES: `waitfile` waits for a new file to arrive and FINISH (no partial
+    .crdownload, nobody still writing it) — files already there when the run
+    started don't count — and saves its full path as {{label}} (e.g.
+    label='Download', then file='{{Download}}' in a rename). `folder` blank =
+    the Downloads folder; `pattern` narrows it ('*.pdf'; * and ? are the
+    only wildcards). It really waits under run_automation(test=True)
+    (bounded by the call cap); dry_run=True returns at once. `renamefile`
+    gives the file a new NAME — its type (.pdf) is always kept, an existing
+    file is never replaced (a number is added: ' (2)'), and {{file_name}} is
+    its current name; {{time}} can't be in a name (a colon). `movefile`
+    moves it into `folder`; a missing folder stops the run unless
+    create=True. The value that named the file ({{Download}},
+    {{selected_file}}) follows it to its new place. Folders are full paths
+    (C:\\Clients\\{{Client}}); a value can't steer a file elsewhere ('..',
+    '/', wildcards are refused at run time).
 
     SELECTED FILES: {{selected_file}} is the one file selected in File Explorer
-    when the run starts (its full path). The run refuses to start unless
-    exactly one item is selected — it never guesses. {{selected_files}} is
+    when the run starts (its full path). With none selected the run refuses
+    to start — it never guesses. With several, a plain run (voice, a hotkey,
+    or run_automation without test / args) hands them to the loop, which asks
+    once on the user's screen and then runs it once per file; that run
+    records itself as `cancelled` — meaning handed over, not that the user
+    said no — and the loop's own record follows ('open loop <name>' does the
+    same). {{selected_files}} is
     every selected path, each in double quotes, space-joined. In a COMMAND
     LINE (a capture `command`, a run `target`) both always arrive correctly
     quoted, whether or not you write quotes around them — so
@@ -251,8 +290,8 @@ class WorkflowStep(BaseModel):
     """
 
     type: Literal["run", "focus", "waitwin", "wait", "waitfor", "text", "fill", "ask", "collect",
-                  "set", "capture", "module", "keys", "click", "dblclick", "rclick", "hover", "drag",
-                  "move", "close", "if", "else", "endif"]
+                  "set", "capture", "module", "waitfile", "renamefile", "movefile", "keys", "click",
+                  "dblclick", "rclick", "hover", "drag", "move", "close", "if", "else", "endif"]
     module: Optional[str] = Field(
         None, description="module: the hotkey module to run and wait for — its voice phrase or "
         "name as list_automations shows it (hotkey_modules). Must be an isolated module.")
@@ -265,11 +304,31 @@ class WorkflowStep(BaseModel):
     launch: Optional[str] = Field(
         None, description="focus: command to start the app if its window isn't open yet (optional).")
     seconds: Optional[int] = Field(
-        None, description="waitwin/waitfor: how long to keep waiting before giving up "
+        None, description="Whole seconds. waitwin/waitfor: how long to keep waiting before giving up "
         "(default 10). Raise it for slow pages or big exports. capture: how long the "
         "command may run before its whole process tree is killed and the run stops "
         "(default 30). module: how long to wait for the module to finish before ending it "
-        "and stopping the run (default 60, at most 3600).")
+        "and stopping the run (default 60, at most 3600). waitfile: how long to wait for the "
+        "new file before the run stops (default 120, at most 3600).")
+    file: Optional[str] = Field(
+        None, description="renamefile/movefile: the file to act on — almost always a value: "
+        "'{{Download}}' (a waitfile's label) or '{{selected_file}}'; or a full path. One file: "
+        "never {{selected_files}}.")
+    new_name: Optional[str] = Field(
+        None, description="renamefile: the new NAME, not a path, e.g. '{{date}} {{Client}} W-2'. "
+        "The file's type (.pdf) is kept for you; {{file_name}} is its current name.")
+    folder: Optional[str] = Field(
+        None, description="waitfile: the folder to watch — blank = the Downloads folder. "
+        "movefile: the folder to move the file into. A full path, e.g. 'C:\\Scans' or "
+        "'C:\\Clients\\{{Client}}'; {{downloads}} / {{documents}} / {{desktop}} work too.")
+    pattern: Optional[str] = Field(
+        None, description="waitfile: only files whose NAME matches, e.g. '*.pdf' or "
+        "'statement*.pdf' (* = any run of characters, ? = one; case-insensitive). With a "
+        "folder it must contain * or ? (to wait for one exact name, give it a *).")
+    create: Optional[bool] = Field(
+        None, description="movefile: True = make the folder (all levels) when it's missing. "
+        "Default: a missing folder stops the run, so a mistyped client name never starts a "
+        "new folder tree.")
     command: Optional[str] = Field(
         None, description="capture: the cmd.exe command line to run, e.g. "
         "'python \"C:\\tools\\invoice.py\" {{selected_file}}'. Runs hidden from the VoiceKit "
@@ -289,17 +348,21 @@ class WorkflowStep(BaseModel):
         "these labels, one pass per row). collect: the name the grabbed value is saved under — "
         "a column in the workflow's <Base>.inputs.csv sheet (single runs append a row; a loop "
         "fed by the sheet fills the row that ran). set: the name being defined — later steps "
-        "use it as {{name}}. capture: the name the command's output is saved under. "
+        "use it as {{name}}. capture: the name the command's output is saved under. waitfile: "
+        "the name the new file's full path is saved under (e.g. 'Download'). "
         "Give the name WITHOUT braces.")
     value: Optional[str] = Field(
         None, description="set: what the name stands for. May itself contain {{other}} "
         "references, so values compose (e.g. 'Hi {{First Name}}'), including the built-ins "
-        "{{clipboard}}, {{date}}, {{time}}, {{datetime}}, {{selected_file}}, "
-        "{{selected_files}}. Unlike collect, a set value is "
+        "{{clipboard}}, {{date}}, {{date:MM-DD-YYYY}}, {{time}}, {{datetime}}, {{downloads}}, "
+        "{{documents}}, {{desktop}}, {{selected_file}}, {{selected_files}}; a name no step "
+        "sets is an input of the workflow. Unlike collect, a set value is "
         "run-local — it is NOT written to the workflow's sheet. fill: REQUIRED — the value to "
         "put in the box, usually a {{Column}} of a batch row; '' clears the box; one line only.")
     suggestion: Optional[str] = Field(
-        None, description="ask: optional answer to prefill in the input dialog.")
+        None, description="ask: optional answer to prefill in the input dialog. Never for a "
+        "password (a label with password, passcode, passphrase or the word PIN): that is asked "
+        "on the user's screen each run and never saved, so a suggestion is refused.")
     keys: Optional[str] = Field(
         None, description="keys: an AutoHotkey Send string, e.g. '{Enter}', '{Tab 2}', '^s'.")
     element: Optional[str] = Field(
@@ -311,7 +374,13 @@ class WorkflowStep(BaseModel):
         "boxes all share one name, the text before the box: 'after \"Insurance\"', "
         "'after \"Deductions\" > \"Insurance\"', 'after \"Insurance\"#2'.")
     xy: Optional[str] = Field(
-        None, description="click/dblclick/rclick/hover: fallback window-relative 'x,y' when there's no name. "
+        None, description="click/dblclick/rclick/hover: the window-relative 'x,y' where it was "
+        "recorded. With a name, it picks which same-named element to use (the one at that spot, "
+        "else the nearest); if the name is missing there, it clicks only when the same name is "
+        "under the spot, otherwise the step fails. Without a name, the exact point. With or "
+        "without xy, a named step never clicks into a window in front of the element (another "
+        "program, or another window of the same app) or a point off the screen: it waits up to "
+        "10 s, then fails. "
         "drag: required, the window-relative press and release points 'x1,y1,x2,y2'.")
     position: Optional[Literal["left", "right", "top", "bottom", "max"]] = Field(
         None, description="move: where to snap the window.")
@@ -334,6 +403,16 @@ class WorkflowStep(BaseModel):
         down) enforces exactly what this server does; a missing field maps
         to "" and the writer's "Step N: ..." error names it."""
         t = self.type
+        if t in _FILE_STEP_FIELDS:
+            # A field the file step doesn't use is refused, not dropped: a
+            # rename given folder= (meaning a move) must not silently become
+            # a rename in place. Names only — never the values.
+            used = _FILE_STEP_FIELDS[t]
+            stray = [n for n in type(self).model_fields
+                     if n != "type" and n not in used and getattr(self, n) is not None]
+            if stray:
+                raise ValueError(f"a '{t}' step doesn't take {', '.join(stray)} — it uses "
+                                 f"{', '.join(used)}.")
         if t == "run":
             return (t, self.target or "", "", "")
         if t == "focus":
@@ -367,6 +446,18 @@ class WorkflowStep(BaseModel):
         if t == "module":
             # on disk: module|module|seconds| — the wait rides in paramB.
             return (t, self.module or "", "" if self.seconds is None else str(self.seconds), "")
+        if t == "waitfile":
+            # on disk: waitfile|name|<where>|seconds — <where> joins folder
+            # and pattern (_waitfile_where); name and seconds are never
+            # substituted.
+            return (t, self.label or "", _waitfile_where(self.folder, self.pattern),
+                    "" if self.seconds is None else str(self.seconds))
+        if t == "renamefile":
+            # on disk: renamefile|file|new name| — paramC stays blank.
+            return (t, self.file or "", self.new_name or "", "")
+        if t == "movefile":
+            # on disk: movefile|file|folder|create-or-blank.
+            return (t, self.file or "", self.folder or "", "create" if self.create else "")
         if t == "fill":
             # on disk: fill|window|label|value — the value is passed through
             # as given, None included, so the writer can tell "forgot it"
@@ -394,9 +485,40 @@ class WorkflowStep(BaseModel):
         raise ValueError(f"unknown step type '{t}'")
 
 
+# The fields each file step uses (WorkflowStep.to_abc refuses any other).
+_FILE_STEP_FIELDS = {"waitfile": ("label", "folder", "pattern", "seconds"),
+                     "renamefile": ("file", "new_name"),
+                     "movefile": ("file", "folder", "create")}
+
+
 def _xy(xy: Optional[str]) -> str:
     """'120, 44' -> '120,44' (positions are stored without spaces)."""
     return ",".join(p.strip() for p in xy.split(",")) if xy else ""
+
+
+def _waitfile_where(folder: Optional[str], pattern: Optional[str]) -> str:
+    """A waitfile's separate folder and pattern -> its one on-disk <where>.
+    The engine splits <where> at its LAST backslash and calls that segment a
+    pattern only when it holds * or ? (vk.where_parts) — so two joins would be
+    read as something else, and are refused here, where the two halves are
+    still apart: a pattern with no wildcard after a folder (it would become
+    one more folder name), and a folder whose last name holds one (it would
+    become the pattern). Everything else — what the folder may be — is the
+    writer's check (vk.file_step_problem)."""
+    f, p = (folder or "").strip(), (pattern or "").strip()
+    if f and not p and re.search(r"[*?]", f.rstrip("\\").rsplit("\\", 1)[-1]):
+        raise ValueError("a waitfile folder can't end in a name with * or ? — put the file "
+                         "pattern in `pattern`, e.g. folder='C:\\Scans', pattern='*.pdf'.")
+    if not f or not p:
+        return f or p
+    if not re.search(r"[*?]", p):
+        stem, dot, ext = p.rpartition(".") if "." in p else (p, "", "")
+        raise ValueError(f"a waitfile pattern after a folder needs a * or ? — '{p}' would be read "
+                         f"as one more folder name. To wait for one exact name, give it a *: "
+                         f"pattern='{stem}*{dot}{ext}'.")
+    if len(f) >= 2 and f[0] == '"' and f[-1] == '"':
+        f = f[1:-1].strip()
+    return (f if f.endswith("\\") else f + "\\") + p
 
 
 def _protect(obj, fn_name: str = "", unmask=None, known: dict | None = None,
@@ -909,7 +1031,9 @@ def create_workflow(
         try:
             abc.append(s.to_abc())
         except ValueError as e:
-            raise ToolError(f"Step {i}: {e}")
+            # Through the privacy pipeline like every other error text: a
+            # pattern echoed back can hold a path.
+            raise ToolError(_protect_error(f"Step {i}: {e}", "create_workflow"))
     return _guard(vk.create_workflow, name, abc)
 
 
@@ -957,7 +1081,13 @@ def read_log(
 @mcp.tool
 def read_workflow(name: Annotated[str, "Workflow name, e.g. 'Morning Setup'."]) -> dict:
     """Return a saved workflow's decoded steps (type + params), so you can review
-    or rebuild it."""
+    or rebuild it, and its `inputs`: what a run asks for up front and a batch
+    row must answer — the ask labels, then every {{Name}} no step sets.
+    `secret_inputs` lists the inputs that are passwords (a name with
+    password, passcode, passphrase or the word PIN): these are asked on the
+    user's screen, masked, and are never passed in, read back or saved. A
+    password's stored suggested answer (an older workflow may hold one) reads
+    (hidden); send it back empty."""
     return _guard(vk.read_workflow, name)
 
 
@@ -1086,7 +1216,11 @@ def dump_uia_tree(
 def run_automation(
     name: Annotated[str, "Any spoken automation: a workflow, launch macro, AI action, "
                     "or VoiceKit tool — e.g. 'Morning Tabs'. 'loop Morning Tabs' starts "
-                    "the workflow's loop companion (repeats until the user stops it). With "
+                    "the workflow's loop companion (repeats until the user stops it). A "
+                    "workflow that uses the File Explorer selection and renames or moves files "
+                    "is refused without a fixture in args (a plain or test run), its loop is "
+                    "refused even with args, and dry_run=True is allowed when it has no "
+                    "inputs. With "
                     "test=True or dry_run=True, also an ISOLATED hotkey module's name or "
                     "phrase: its body runs directly under the shims (press_hotkey runs a "
                     "module for real)."],
@@ -1116,9 +1250,15 @@ def run_automation(
                     "in the macro (only — not in programs it starts). wait_seconds 0 = wait up to "
                     "the cap; on timeout the run and everything it started are KILLED. Quiet, "
                     "NOT sandboxed: Gui windows still appear and real side effects (files, "
-                    "keystrokes, emails) still happen. Refused for loops, Workflow Studio and "
-                    "VoiceKit's own tools, a workflow that asks for input, a macro with a "
-                    "dialog-mode #Warn."] = False,
+                    "keystrokes, emails) still happen — a workflow's waitfile really waits "
+                    "(within the cap; dry_run returns at once) and renamefile/movefile really "
+                    "act. Refused for loops, Workflow Studio and "
+                    "VoiceKit's own tools, a workflow with inputs (ask steps or a {{Name}} no "
+                    "step sets), a workflow that renames/moves the selected file with no "
+                    "fixture in args, a workflow that renames/moves the file a Wait for a new "
+                    "file step finds in Downloads or a folder outside %TEMP% (a file arriving "
+                    "there would really be renamed — use dry_run=True, or a copy watching a "
+                    "folder under %TEMP%), a macro with a dialog-mode #Warn."] = False,
     dry_run: Annotated[bool, "True = a DRY run (implies test=True): keystrokes, clicks, mouse "
                        "moves and control writes (Send/SendText/SendInput..., Click, "
                        "MouseClick/Drag/Move, ControlSend/Click/SetText/Focus/SetChecked/"
@@ -1131,7 +1271,9 @@ def run_automation(
                        "Run()s, its file and clipboard writes, window commands (WinActivate/"
                        "WinClose...), PostMessage/SendMessage, and COM/DllCall it makes "
                        "itself — VkDryRun() is true in "
-                       "the script so it can skip those. A step that checks an action's "
+                       "the script so it can skip those. A workflow's waitfile / renamefile / "
+                       "movefile steps ARE covered (logged as fn + step, nothing waited for, "
+                       "renamed or moved); its capture commands still run. A step that checks an action's "
                        "effect (a fill's read-back, a wait for a window) sees the screen "
                        "unchanged and may fail there."] = False,
 ) -> dict:
@@ -1141,9 +1283,18 @@ def run_automation(
     windows, types, clicks); a failing workflow step stops with a popup naming
     it. AI actions act on whatever the user currently has selected/focused.
     Loop runs repeat until stopped (Stop Looping button / Ctrl+Alt+Shift+X / a
-    failing step) — only start one when the user asked for looping, and a loop
-    is refused while another loop or batch is still running (only one runs at a
-    time, and a second launch would cut the first short). For workflows,
+    failing step; a workflow using {{selected_file}} with several files
+    selected runs once per file and ends) — only start one when the user asked
+    for looping; a loop is refused while another loop or batch is still
+    running (only one runs at a time, and a second launch would cut the first
+    short). A workflow that takes the File Explorer selection and renames or
+    moves files would act on whatever the user has selected, so from here it
+    runs only on a fixture: its loop is refused, and so is a plain or test run
+    without args — pass a sample file under %TEMP% in args (with test=True), or
+    use dry_run=True when it has no inputs; with inputs (which a test run
+    can't answer), test a copy whose inputs are set steps. One that also
+    waits for a new file in Downloads (or outside %TEMP%) is refused a test
+    run too: its copy must watch a folder under %TEMP%. For workflows,
     waiting (wait_seconds > 0) returns what the run did: ok, outcome, the
     failing step and why. exit_code is not a success signal.
 
@@ -1166,7 +1317,11 @@ def run_automation(
     process, and real side effects — file writes, keystrokes, clicks and
     emails still happen; it is quiet, not a sandbox. For a workflow, the
     engine's own popups are suppressed too (their text is withheld — `run`
-    says what failed).
+    says what failed; under a test run the engine's failure popup carries
+    only the record-safe reason and the step as written, never resolved
+    paths or filled-in values). A workflow's waitfile really waits (bounded
+    by the call cap) and its renamefile / movefile really rename and move —
+    give them a fixture in args.
 
     dry_run=True is the same quiet run with the input built-ins replaced
     (lib\\DryRunShim.ahk): nothing is typed or clicked, and `actions` lists
@@ -1183,9 +1338,12 @@ def run_workflow_batch(
     name: Annotated[str, "The workflow to run, e.g. 'Send Invoice' (with or without a "
                     "leading 'loop')."],
     rows: Annotated[Optional[list[dict[str, str]]], "EITHER this or source. One object per "
-                    "run: keys are the workflow's ask labels (case-insensitive; see "
-                    "read_workflow), values are that pass's answers. Every row must answer "
-                    "every label, and a row whose answers are all blank is refused."] = None,
+                    "run: keys are the workflow's inputs — its ask labels plus every {{Name}} "
+                    "no step sets (case-insensitive; read_workflow lists them as `inputs`), "
+                    "values are that pass's answers. Every row must answer "
+                    "every input except a password (read_workflow's `secret_inputs`), and a row "
+                    "whose answers are all blank is refused. A row that gives a password a "
+                    "value is refused: leave it out — the loop asks for it on screen."] = None,
     source: Annotated[Optional[str], "EITHER this or rows. Full path to a .csv / .tsv / .txt "
                       "or .xlsx / .xlsm whose rows feed the passes (%USERPROFILE%\\... and "
                       "%TEMP%\\... forms are fine). A CSV is read as UTF-8 (BOM or not), else "
@@ -1200,10 +1358,10 @@ def run_workflow_batch(
     header: Annotated[bool, "True (default): the FIRST row of the range holds the column "
                       "headers. False: no header — map every label with 'col:X' or a "
                       "number."] = True,
-    columns: Annotated[Optional[dict[str, str | int]], "ask label -> source column: a header "
+    columns: Annotated[Optional[dict[str, str | int]], "input (read_workflow's `inputs`) -> source column: a header "
                        "name (case-insensitive), 'col:C' (a column letter) or a column number "
                        "(A = 1). Labels left out match a header of the same name."] = None,
-    require: Annotated[Optional[list[str]], "Ask labels whose cell must be filled — a row "
+    require: Annotated[Optional[list[str]], "Inputs whose cell must be filled — a row "
                        "where any is blank is skipped (e.g. ['Amount'])."] = None,
     skip_if_filled: Annotated[Optional[list[str | int]], "Columns (header, 'col:B' or number) "
                               "that mark a row as already done — a row with any of them filled "
@@ -1229,6 +1387,29 @@ def run_workflow_batch(
     it early, and a failing step stops the batch. Refused while any loop or
     batch is still running (poll read_workflow_sheet's loop_running first):
     only one runs at a time, and a second launch would cut the first short.
+    Refused for a workflow that takes the File Explorer selection and
+    renames or moves files: every pass would act on whatever the user has
+    selected (a source dry_run, which launches nothing, is still allowed).
+    Test such a workflow on a fixture instead: run_automation(name,
+    args=[fixture], test=True) — or, when it has inputs (a test run can't
+    answer them), the same call on a copy whose inputs are set steps; when
+    it also waits for a new file in Downloads (or outside %TEMP%), that copy
+    must watch a folder under %TEMP% (without inputs, run_automation(name,
+    dry_run=True) previews the original).
+    The workflow's inputs are its ask labels plus every {{Name}} no step
+    sets — read_workflow returns them as `inputs`.
+
+    PASSWORDS (read_workflow's `secret_inputs`) never go through a batch:
+    the batch is written to a file. Leave them out of `rows`; a source
+    file's password column is never mapped or read (`columns`, `require` or
+    `skip_if_filled` naming one is refused). Before the first row the loop
+    asks the user for the password once, on their screen, and waits for the
+    answer — the reply's `asks_on_screen` names it, so `finished: false`
+    then means it's waiting for the user. Only the workflow's own inputs
+    sheet, which the user fills in by hand, can carry a password per row; the
+    loop reads that column itself, and a dry run's preview shows (hidden)
+    for a filled cell. A workflow whose only input is a password is refused
+    (run its loop instead).
 
     Rows come from `rows` (objects you pass) OR `source` (a CSV or Excel
     range). With source, every skip happens before launch, so pass N is the
@@ -1236,7 +1417,7 @@ def run_workflow_batch(
     were skipped and why (by row number), which column each label read
     (columns), the file's source_modified time, and next_cell_range /
     resume_with for the next call. Example — a 'Send Amount' workflow whose
-    ask labels are Amount and Label, fed from an Invoices tab where A = amount,
+    inputs are Amount and Label, fed from an Invoices tab where A = amount,
     B = a 'done' mark, C = label, headers in row 3:
       run_workflow_batch('Send Amount', source='%USERPROFILE%\\Documents\\Invoices.xlsx',
         sheet='Invoices', cell_range='A3:C', columns={'Amount': 'col:A', 'Label': 'col:C'},
@@ -1278,7 +1459,14 @@ def read_workflow_sheet(
     Includes last_run (outcome, failing step and reason, passes done) whenever
     this workflow has a run record, and an empty sheet gets a note that tells
     never-ran from failed from ran-but-collected-nothing rather than reporting
-    all three the same way."""
+    all three the same way.
+
+    Passwords are never shown: a column whose header names one (password,
+    passcode, passphrase or the word PIN) keeps its place in `columns`, but
+    each filled cell reads (hidden) and an empty one stays empty (for a
+    password input, the loop asks for it on screen); each file lists them as
+    `hidden_columns`. That includes a collected value named like one (an
+    'IP PIN' collect step): it stays in the sheet for the user only."""
     return _guard(vk.read_workflow_sheet, name)
 
 
@@ -1571,7 +1759,9 @@ def press_hotkey(
     Ctrl+Alt+Shift combo (only combos in bridge-map.txt can be pressed, and
     the key must be one character of VoiceKit's key pool — letters, digits
     and a few measured-safe symbols). Requires the resident VoiceKit master to
-    be running."""
+    be running. Refused for the companion hotkey of a workflow that uses the
+    File Explorer selection and renames or moves files: pressed from here it
+    would act on whatever the user has selected."""
     return _guard(vk.press_hotkey, name_or_key)
 
 

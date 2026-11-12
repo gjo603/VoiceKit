@@ -13,6 +13,12 @@
 ;  run_workflow_batch): "<Base>" "<batch.csv>" — the CSV's rows are
 ;  the inputs, one pass per row, no chooser dialog.
 ;
+;  A HAND-OVER (a plain "open <name>" with several files selected,
+;  lib\Workflow.ahk WfSelectionHandOver) starts it as
+;      "<Base>" "" "handover"
+;  — no batch, and the fixed word third. Such a loop runs once per
+;  selected file, or nothing (see RunWorkflowLoop's handOver).
+;
 ;  Stop: the floating "Stop Looping" button (voice: "click stop
 ;  looping") or Ctrl+Alt+Shift+X.
 ;
@@ -40,11 +46,12 @@
 
 base := A_Args.Length >= 1 ? A_Args[1] : ""
 batch := A_Args.Length >= 2 ? A_Args[2] : ""
+handOver := A_Args.Length >= 3 && A_Args[3] == "handover"
 if (base = "") {
     MsgBox("No workflow was specified to loop.", "VoiceKit loop", "Iconx 262144")
     ExitApp()
 }
-outcome := RunWorkflowLoop(A_ScriptDir "\..\workflows\" base ".steps.txt", SpaceOut(base), , batch)
+outcome := RunWorkflowLoop(A_ScriptDir "\..\workflows\" base ".steps.txt", SpaceOut(base), , batch, handOver)
 ExitApp(LoopExitCode(outcome))
 
 ; Outcome string -> exit code (see the header).

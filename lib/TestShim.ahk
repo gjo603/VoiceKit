@@ -41,6 +41,11 @@
 ;               failed its test with "Target window not found".)
 ;    TrayTip    ""
 ;  (A ToolTip/TrayTip call that only HIDES one is not logged.)
+;  Passwords: while the workflow engine runs a workflow with a password
+;  input (lib\Workflow.ahk wfRunSecrets), no record holds the password --
+;  every text field reads "(hidden)" in its place, whichever replaced
+;  call wrote it (_VkTestLog). A script without the engine logs exactly
+;  what it always did.
 ;  Gui windows are NOT covered (a custom dialog is the macro's own
 ;  window; replacing Gui would change what the macro is), nor is
 ;  anything the macro Run()s in another process.
@@ -97,7 +102,7 @@ _VkTestOnError(err, mode) {
         try rec["file"] := err.File
         try rec["line"] := err.Line
         try rec["what"] := err.What
-        try rec["stack"] := SubStr(err.Stack, 1, 2000)
+        try rec["stack"] := _VkTestCut(err.Stack, 2000)
     } else {
         msg := ""
         try msg := String(err)
@@ -277,14 +282,20 @@ _VkTestText(v) {
 }
 
 ; One record, one line -- JSON, so a newline in a message can't split it.
+; Every record of both shims passes here, so this is where a password is
+; kept out of the log, which travels to the MCP caller: while the workflow
+; engine runs a workflow with a password input, each text field goes
+; through the engine's WfHideSecrets ("(hidden)" in place of the value).
 _VkTestLog(rec) {
     path := EnvGet("VOICEKIT_TEST_LOG")
     if (path = "")
         return
+    hide := _VkTestHider()
     line := "{"
     for k, v in rec
         line .= (A_Index > 1 ? "," : "") _VkTestJson(k) ":"
-            . ((v is Integer) ? String(v) : _VkTestJson(_VkTestText(v)))
+            . ((v is Integer) ? String(v)
+                : _VkTestJson(hide ? hide(_VkTestText(v)) : _VkTestText(v)))
     line .= "}`n"
     ; Retried: a reader holding the file for an instant (the MCP polling it,
     ; an indexer, AV) makes FileAppend throw a sharing violation -- and an
@@ -297,6 +308,32 @@ _VkTestLog(rec) {
         }
         Sleep(25)
     }
+}
+
+; The workflow engine's WfHideSecrets when the script loaded lib\Workflow.ahk,
+; else "". Found by name inside a try: a script without the engine (a
+; hand-written macro, a module body) has no such function, and a direct call
+; would fail to load there. The function hides only while a run holds
+; password values (wfRunSecrets) and returns the text unchanged otherwise.
+_VkTestHider() {
+    try {
+        f := %"WfHideSecrets"%
+        if (f is Func)
+            return f
+    }
+    return ""
+}
+
+; The first n characters of text, with any password the engine holds hidden
+; FIRST: cutting before hiding would leave the start of a password that
+; crosses the cut in the record, where _VkTestLog's hiding can no longer
+; recognise it. Without the engine (or with no password held) this is the
+; plain cut.
+_VkTestCut(text, n) {
+    text := _VkTestText(text)
+    if hide := _VkTestHider()
+        text := hide(text)
+    return SubStr(text, 1, n)
 }
 
 _VkTestJson(s) {
