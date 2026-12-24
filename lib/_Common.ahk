@@ -7,6 +7,7 @@
 ; ============================================================
 
 ; Create a folder (and parents) if it doesn't exist.
+; Returns "" (nothing); a folder that can't be created throws.
 EnsureDir(path) {
     if !DirExist(path)
         DirCreate(path)
@@ -14,6 +15,7 @@ EnsureDir(path) {
 
 ; Small tray notification. The Sleep keeps it visible even when
 ; a one-shot macro exits immediately after calling this.
+; Returns "" once ms milliseconds have passed (it waits them out).
 Notify(text, ms := 2500) {
     TrayTip(text, "VoiceKit")
     Sleep(ms)
@@ -22,6 +24,8 @@ Notify(text, ms := 2500) {
 ; Bring an app to the front if it's running, otherwise launch it.
 ;   winTitle: "ahk_exe notepad.exe"  or a window title
 ;   runCmd:   "notepad.exe"  or a full path
+; Returns "" whether it activated, launched, or the launched window never
+; appeared (it waits up to 10 s for it); a runCmd that can't start throws.
 RunOrActivate(winTitle, runCmd) {
     if WinExist(winTitle) {
         WinActivate(winTitle)
@@ -232,7 +236,9 @@ SnippetFileChange(file, change, &err := "") {
     return false
 }
 
-; Append one line to logs\created.log.
+; Append one line to logs\created.log (root = the VoiceKit folder), stamped
+; "yyyy-MM-dd HH:mm | " in front of text.
+; Returns ""; a log that can't be written throws.
 Log(root, text) {
     EnsureDir(root "\logs")
     LogTrimIfOver(root "\logs\created.log")
@@ -632,8 +638,10 @@ OnError(LogUncaughtError)
 ; of relying on the .ahk file association (which a machine migrated from
 ; an old PC may have pointed at VS Code / Notepad++ / Notepad). A_AhkPath
 ; is the exe running the current script — always the v2 interpreter here.
-RunAhk(ahkFile) {
-    Run('"' A_AhkPath '" "' ahkFile '"')
+; pid (optional out-param) receives the started process's id; the watchdog
+; uses it to wait for the launcher it started rather than restart over it.
+RunAhk(ahkFile, &pid := 0) {
+    Run('"' A_AhkPath '" "' ahkFile '"', , , &pid)
 }
 
 ; Create a Start Menu / Startup shortcut that runs an .ahk through the
@@ -828,14 +836,39 @@ VkDeleteProtected(base) {
 ;  threw: an error dialog on a voice run), or believed it was under
 ;  test and skipped its real work (found in review, 2026-10-01).
 ; ============================================================
-VkTestMode() => EnvGet("VOICEKIT_TEST") = "1" && VkRunScoped()
 
-; The shim's hook, looked up by name: undefined in every normal run, where
+; Is this script running under run_automation(test=True) (or dry_run=True)?
+; MsgBox / InputBox / TrayTip / ToolTip are logged, not shown, so a macro can
+; skip a real side effect it would otherwise have (sending, moving a file).
+; Returns true in the script a test or dry run launched, false otherwise
+; (a voice run, or a child of the tested script).
+VkTestMode() {
+    return EnvGet("VOICEKIT_TEST") = "1" && VkRunScoped()
+}
+
+; Is this a dry run (run_automation(dry_run=True), lib\DryRunShim.ahk loaded)?
+; Gate what the shim can't intercept -- a COM write, Run, a file write -- on
+; it, and describe the skipped action in `what`: under the dry run it goes
+; into the reply's actions as {fn: "VkDryRun", what: ...}, e.g.
+;     if VkDryRun("Summary rows 33-42, 10 lines")
+;         return                ; the plan is logged; nothing is written
+;     sheet.Range("A33:F42").Value := rows
+; Returns true under a dry run (after logging `what`, when it isn't ""),
+; false in every other run, where it logs nothing.
+;
+; The shim's hook is looked up by name: undefined in every normal run, where
 ; the dynamic reference throws "Variable not found" (caught -- measured, no
 ; #Warn VarUnset warning). lib\UIA.ahk's UiaDryRun does the same lookup.
-VkDryRun() {
-    try return %"_VkDryRunNote"% is Func
-    return false
+VkDryRun(what := "") {
+    try {
+        note := %"_VkDryRunNote"%
+        if !(note is Func)
+            return false
+    } catch
+        return false
+    if !(IsObject(what) || what = "")
+        try note("VkDryRun", Map("what", String(what)))
+    return true
 }
 
 ; Are the run variables for THIS script? (see above)
@@ -845,7 +878,11 @@ VkRunScoped() {
 }
 
 ; A path as a full long-name path, so a short (8.3) or relative spelling
-; of the same file compares equal -- with =, which is caseless.
+; of the same file compares equal -- with =, which is caseless. (This PC's
+; %TEMP% can be an 8.3 path: A_LoopFileFullPath expands it, A_LoopFilePath
+; doesn't.)
+; Returns the full long-form path; the part of a path that doesn't exist
+; yet is kept as written (never "" for a non-empty p).
 VkLongPath(p) {
     buf := Buffer(65536)
     if DllCall("GetFullPathNameW", "Str", p, "UInt", 32768, "Ptr", buf, "Ptr", 0, "UInt")
@@ -864,10 +901,10 @@ VkLongPath(p) {
 ;      if (py = "")
 ;          throw Error("The 'karbon' Python environment isn't set up on this PC.")
 ;      RunWait('"' py '" "' A_ScriptDir '\..\..\tools\combine.py" ...')
-;  Returns the environment's python.exe, or "" when it doesn't exist. The
-;  name keeps only [\w\-.] (so it can't leave tools\python\), and a name
+;  The name keeps only [\w\-.] (so it can't leave tools\python\), and a name
 ;  left empty or all dots, or longer than 64, is no environment — exactly
 ;  the names ensure_python_env refuses (_pyenv_name).
+;  Returns the environment's python.exe (long-form path), or "" when it doesn't exist.
 VkPythonExe(env, root := "") {
     env := RegExReplace(env, "[^\w\-.]")
     if (Trim(env, ".") = "" || StrLen(env) > 64)
@@ -878,6 +915,14 @@ VkPythonExe(env, root := "") {
     return FileExist(exe) && !InStr(FileExist(exe), "D") ? VkLongPath(exe) : ""
 }
 
+; Hand one value back to whoever ran this macro over the MCP: one record per
+; call, in call order, in run_automation's `result` list. Text, a number, an
+; Array, a Map or a plain {...} object (nested up to 20 levels); safe to call
+; unconditionally -- outside such a run it does nothing.
+; Returns true when the value was recorded, false when there is no run to
+; record it for (a voice run, a script the run didn't launch, or a run whose
+; folder is gone); throws a TypeError for a value it can't represent, and an
+; Error when the result file stays locked for about a second.
 VkResult(value) {
     path := EnvGet("VOICEKIT_RESULT_FILE")
     if (path = "" || !VkRunScoped())
@@ -939,6 +984,279 @@ VkResultStr(s) {
     while RegExMatch(s, "[\x01-\x1F]", &m)
         s := StrReplace(s, m[0], Format("\u{:04X}", Ord(m[0])))
     return '"' s '"'
+}
+
+; ---- progress, alerts and the final message (2026-12-23) --------------------
+;  A macro run over the MCP had no way to say how far it had got, and a
+;  MsgBox it showed either blocked the agent's wait (nobody at the PC saw
+;  it) or, at the end of a hotkey body, held the body's mutex and its
+;  #SingleInstance Ignore until somebody clicked it, so every later press
+;  of the key was quietly ignored (field feedback: 278 s, and a dry run
+;  refused meanwhile). Three helpers, right for every kind of run:
+;
+;    VkStatus(text)    "where am I now" -- in a body its BodyStatus line;
+;        on an MCP launch the run folder's status.txt, which the reply reads.
+;    VkAlert(text)     a box on a voice run; on an MCP run only a record
+;        (alerts.txt) -- a box from any process mid-run takes the focus,
+;        and the macro's next Send would land in it.
+;    VkFinish(text)    the LAST message: the run ends at once and the box
+;        is shown by lib\BodyErrorNotice.ahk in a process of its own, so
+;        the key is free while it is up, and the next press closes it.
+;
+;  The run folder is the folder of %VOICEKIT_RESULT_FILE%, used only while
+;  VkRunScoped() (the script the run launched) and only while it exists.
+;  Files there: status.txt holds ONE line '<yyyyMMddHHmmss>|<text>' (UTF-8
+;  with BOM, overwritten, CR/LF in the text turned into spaces -- the shape
+;  of a body status file); alerts.txt holds one JSON object per line,
+;  {"title":"..","text":".."} plus ',"final":true' for VkFinish (UTF-8
+;  without BOM, appended, like result.txt).
+
+; The run folder of an MCP launch of THIS script, or "" (see above).
+VkRunDir() {
+    path := EnvGet("VOICEKIT_RESULT_FILE")
+    if (path = "" || !VkRunScoped())
+        return ""
+    SplitPath(path, , &dir)
+    return (dir != "" && DirExist(dir)) ? dir : ""
+}
+
+; Append one alerts.txt record, retried for ~1 s like VkResult's write. A
+; message is not data, so a failure is dropped, never thrown. True if written.
+VkAlertRecord(dir, text, title, final := false) {
+    line := '{"title":' VkResultStr(String(title)) ',"text":' VkResultStr(String(text))
+        . (final ? ',"final":true' : "") "}`n"
+    loop 20 {
+        try {
+            FileAppend(line, dir "\alerts.txt", "UTF-8-RAW")
+            return true
+        }
+        if !DirExist(dir)
+            return false
+        Sleep(50)
+    }
+    return false
+}
+
+; Say where the run has got to ("Page 3 of 7"). In a hotkey body (after
+; BodySingleInstance) it is the body's status line (BodyStatus); on a run
+; started over the MCP it is also the run's status.txt, which run_automation's
+; reply and read_job show; on a voice run of a launch macro it does nothing.
+; Overwrites: the latest line is what counts. Never throws.
+; Returns text, as given.
+VkStatus(text) {
+    try {
+        if (VkBodyBase() != "")
+            BodyStatus(VkBodyBase(), String(text))
+        if ((dir := VkRunDir()) != "") {
+            h := FileOpen(dir "\status.txt", "w", "UTF-8")
+            h.Write(A_Now "|" StrReplace(StrReplace(Trim(String(text)), "`r", " "), "`n", " "))
+            h.Close()
+        }
+    }
+    return text
+}
+
+; A message the person should see, mid-run. On a voice run it is a MsgBox
+; (title and options as MsgBox takes them). On a run started over the MCP it
+; shows NOTHING and is recorded for the reply instead: a box from any process
+; mid-run takes the focus, and the macro's next keystroke would land in it.
+; Under run_automation(test=True) / dry_run=True it is a MsgBox, which the
+; test shim logs as a dialog and answers with its default button. An MCP run
+; answers that same default button (VkAlertButton), so a branch a test run
+; took is the branch the real run takes: "Yes" for "YesNo", "No" for
+; "YesNo Default2", "OK" for no options.
+; Returns the button MsgBox returns ("OK", "Yes", ...), or on an MCP run the
+; default button of the box options describe.
+VkAlert(text, title := "", options := "") {
+    if !VkTestMode() && (dir := VkRunDir()) != "" {
+        VkAlertRecord(dir, text, title)
+        return VkAlertButton(options)
+    }
+    return (title != "") ? MsgBox(text, title, options) : MsgBox(text, , options)
+}
+
+; The button pressing Enter answers on a MsgBox with these options: the
+; DEFAULT button of its button set. The same rule, token for token, as
+; lib\TestShim.ahk's _VkTestMsgBoxDefault (names, abbreviations and numbers
+; all parse; Default2/3 or 256/512 pick the 2nd/3rd button; a DefaultN past
+; the last button means the first) -- tests\common-selftest.ahk runs one
+; table of options through both and compares.
+VkAlertButton(options) {
+    static sets := [["OK"], ["OK", "Cancel"], ["Abort", "Retry", "Ignore"],
+        ["Yes", "No", "Cancel"], ["Yes", "No"], ["Retry", "Cancel"],
+        ["Cancel", "TryAgain", "Continue"]]
+    static names := Map("ok", 0, "okcancel", 1, "o/c", 1, "oc", 1,
+        "abortretryignore", 2, "a/r/i", 2, "ari", 2,
+        "yesnocancel", 3, "y/n/c", 3, "ync", 3,
+        "yesno", 4, "y/n", 4, "yn", 4,
+        "retrycancel", 5, "r/c", 5, "rc", 5,
+        "canceltryagaincontinue", 6, "canceltrycontinue", 6, "c/t/c", 6, "ctc", 6)
+    num := 0, btnSet := -1, defIdx := 0
+    opt := ""
+    try opt := String(options)
+    for tok in StrSplit(RegExReplace(Trim(opt), "\s+", " "), " ") {
+        low := StrLower(tok)
+        if (low = "")
+            continue
+        if RegExMatch(low, "^(0x[0-9a-f]+|\d+)$")
+            num |= Integer(low)
+        else if names.Has(low)
+            btnSet := names[low]
+        else if RegExMatch(low, "^default(\d)$", &m)
+            defIdx := Integer(m[1])
+    }
+    if (btnSet < 0)
+        btnSet := num & 0xF
+    if !defIdx
+        defIdx := ((num >> 8) & 0xF) + 1
+    buttons := (btnSet >= 0 && btnSet < sets.Length) ? sets[btnSet + 1] : sets[1]
+    return (defIdx >= 1 && defIdx <= buttons.Length) ? buttons[defIdx] : buttons[1]
+}
+
+; End the run with a final message, freeing the key at once. Use it instead
+; of a MsgBox as a body's (or macro's) last line: a MsgBox holds the body's
+; mutex and #SingleInstance until it is clicked, so every press meanwhile is
+; ignored. Here the process ends with exitCode straight away (ExitApp, so
+; OnExit callbacks run -- one that returns true keeps it alive, as ExitApp
+; always allows) and the box (options as MsgBox takes them, always on top)
+; is shown by lib\BodyErrorNotice.ahk in a process of its own; the next
+; press of the same body closes it. In a body the status line becomes the
+; title ("Finished" without one), never the text. On an MCP run the text is
+; also recorded for the reply. A workflow's module step shows nothing (the
+; workflow reports); a test or dry run shows a logged MsgBox, then exits.
+; text "" ends with no box at all. The end is immediate: ExitApp does not
+; unwind, so a try/finally around the call never runs its finally (measured
+; 2026-12-23) -- call VkFinish as the LAST statement, outside any try, and
+; do cleanup (ExcelQuit, a lock, a temp file) before it or in an OnExit
+; callback.
+; Returns nothing: the script ends here.
+VkFinish(text := "", title := "", options := "Iconi", exitCode := 0) {
+    text := String(text), title := StrReplace(StrReplace(Trim(String(title)), "`r", " "), "`n", " ")
+    if VkTestMode() {
+        if (text != "")
+            (title != "") ? MsgBox(text, title, options) : MsgBox(text, , options)
+        ExitApp(exitCode)
+    }
+    if VkModuleScoped()
+        ExitApp(exitCode)
+    base := VkBodyBase()
+    if (base != "")
+        BodyStatusDone(base, title != "" ? title : "Finished")
+    if (text != "") {
+        if ((dir := VkRunDir()) != "")
+            VkAlertRecord(dir, text, title, true)
+        shown := title != "" ? title
+            : SpaceOut(base != "" ? base : RegExReplace(A_ScriptName, "i)\.ahk$"))
+        if !VkNoticeRun(shown, text, options, base)
+            MsgBox(text, shown, options)    ; no notice script (an old install): the box holds the key
+    }
+    ExitApp(exitCode)
+}
+
+; Start lib\BodyErrorNotice.ahk with a title and a message:
+;     <text file> <out file or ""> <options> <base or "">
+; options lose any Owner (this process is about to end) and gain 262144
+; (always on top). base names the pid file VkNoticeClose reads. The test
+; redirect (VkBodyNoticeOut) applies as on the error path. True if started.
+VkNoticeRun(title, text, options, base := "") {
+    SplitPath(A_LineFile, , &libDir)
+    notice := libDir "\BodyErrorNotice.ahk"
+    if !FileExist(notice)            ; never Run a missing script: that's a dialog too
+        return false
+    opts := Trim(RegExReplace(String(options), "i)(^|\s)Owner\S*", " "))
+    if !RegExMatch(opts, "(^|\s)262144(\s|$)")
+        opts := Trim(opts " 262144")
+    f := A_Temp "\voicekit-notice-" DllCall("GetCurrentProcessId", "UInt") "-" A_TickCount ".txt"
+    try {
+        h := FileOpen(f, "w", "UTF-8")
+        h.Write(title "`n" text)
+        h.Close()
+        Run('"' A_AhkPath '" "' notice '" "' f '" "' VkBodyNoticeOut() '" "' opts '" "'
+            . RegExReplace(base, "[^\w\-]") '"')
+        return true
+    } catch {
+        try FileDelete(f)               ; the notice deletes it; without one, nobody would
+        return false
+    }
+}
+
+; The pid file a finish notice for base leaves while it is up: one line
+; '<pid>|<title>' (UTF-8 with BOM), written by lib\BodyErrorNotice.ahk.
+VkNoticePidFile(base) {
+    return A_Temp "\voicekit-notice-" RegExReplace(base, "[^\w\-]") ".pid"
+}
+
+; Close the finish notice an earlier run of base left up (BodySingleInstance
+; calls this once a new press holds the mutex, so the old box goes as the new
+; run starts). Only a #32770 window with exactly the stored title, in a
+; process that still runs this AutoHotkey (A_AhkPath), is closed -- a reused
+; pid closes nothing. The pid file is consumed either way.
+; Returns true when it closed a notice, false otherwise.
+VkNoticeClose(base) {
+    f := VkNoticePidFile(base)
+    if !FileExist(f)
+        return false
+    txt := ""
+    try txt := Trim(FileRead(f, "UTF-8"), " `t`r`n")
+    try FileDelete(f)
+    p := InStr(txt, "|"), pid := 0
+    try pid := Integer(SubStr(txt, 1, p - 1))
+    title := SubStr(txt, p + 1)
+    if (!p || pid <= 0 || title = "" || !ProcessExist(pid))
+        return false
+    path := ""
+    try path := ProcessGetPath(pid)
+    if (path = "" || VkLongPath(path) != VkLongPath(A_AhkPath))
+        return false
+    closed := false
+    try for hw in WinGetList("ahk_class #32770 ahk_pid " pid)
+        if (WinGetTitle("ahk_id " hw) == title) {
+            WinClose("ahk_id " hw)
+            closed := true
+        }
+    return closed
+}
+
+; A fresh, empty folder for a test fixture, under %TEMP%\VoiceKit-fixtures,
+; named <label>-<yyyyMMddHHmmss> with the label cut to [A-Za-z0-9_-] (40
+; characters, "fixture" when nothing is left). Fixture folders there more
+; than 3 days old are deleted first -- only folders named that way, never
+; anything else. root is for VoiceKit's own self-test: it must be a folder
+; whose last name is VoiceKit-fixtures (any case, e.g. <box>\VoiceKit-fixtures),
+; so the pruning only ever runs in a folder that is the fixtures' own; any
+; other root is refused before anything is created or deleted. Write the
+; contents and dates yourself (FileAppend, FileSetTime) with neutral sample
+; names (Smith, James, Zebra Holdings, Example Ltd), never a client's file.
+; Returns the new folder's full long-form path (never an 8.3 short name), or
+; "" when root is refused or the folder could not be created.
+VkFixtureDir(label := "fixture", root := "") {
+    try {
+        if (root = "")
+            root := A_Temp "\VoiceKit-fixtures"
+        root := RTrim(String(root), "\/ ")
+        if !RegExMatch(root, "i)(^|[\\/])VoiceKit-fixtures$")
+            return ""
+        EnsureDir(root)
+        root := VkLongPath(root)
+        if !RegExMatch(root, "i)\\VoiceKit-fixtures$")
+            return ""
+        old := []
+        Loop Files root "\*", "D"
+            if RegExMatch(A_LoopFileName, "^[\w\-]+-\d{14}(-\d+)?$")
+                && DateDiff(A_Now, A_LoopFileTimeModified, "Seconds") > 3 * 86400
+                old.Push(A_LoopFileFullPath)
+        for d in old
+            try DirDelete(d, true)
+        clean := SubStr(RegExReplace(String(label), "[^\w\-]"), 1, 40)
+        dir := root "\" (clean != "" ? clean : "fixture") "-" A_Now
+        n := 1
+        while FileExist(dir (n > 1 ? "-" n : ""))
+            n += 1
+        dir .= (n > 1 ? "-" n : "")
+        DirCreate(dir)
+        return VkLongPath(dir)
+    }
+    return ""
 }
 
 ; ============================================================
@@ -1073,6 +1391,7 @@ CommentOutLinesContaining(file, needle, note := "") {
 ; because RunWait was handed an empty program) — and then no SystemRoot
 ; either, so that is no fallback. A_WinDir comes from GetWindowsDirectory,
 ; not the environment, so it survives.
+; Returns the full path of cmd.exe (never "").
 ComSpecPath() {
     return (A_ComSpec != "") ? A_ComSpec : A_WinDir "\System32\cmd.exe"
 }
@@ -1311,12 +1630,21 @@ MasterBrokenNote(parked, errText) {
 ; launched (optional out-param) is true when a replacement master was
 ; started — a master calling this from its own auto-execute section must
 ; then stop at once (see VoiceKit.ahk), not race its replacement.
+;
+; The status file gets [Master] reload_at = A_Now just before the relaunch
+; (only when the file exists — never creating one), so a watchdog restart
+; that follows a reload whose new master never came up says so. A reload
+; that works writes no watchdog line: the old master heartbeats through the
+; preflight (AhkValidate's wait pumps messages, so its timer runs) and the
+; new one stamps a fresh heartbeat as it starts.
 ReloadMasterNotify(root, &launched := false) {
     launched := false
     r := MasterPreflight(root)
     if (r.note != "")
         MsgBox(r.note, "VoiceKit", "Icon! 262144")   ; 262144 = always-on-top
     if r.ok {
+        if FileExist(MasterStatusFile(root))
+            try IniWrite(A_Now, MasterStatusFile(root), "Master", "reload_at")
         RunAhk(root "\VoiceKit.ahk")
         launched := true
     }
@@ -1324,6 +1652,7 @@ ReloadMasterNotify(root, &launched := false) {
 }
 
 ; Join an array into a delimited string.
+; Returns the joined text, "" for an empty array.
 JoinList(arr, sep := "|") {
     out := ""
     for v in arr
@@ -1597,6 +1926,12 @@ StartWatchdog(root) {
 ;   "hold"       a hold (post-restart grace, resume, back-off) is running
 ;   "alive"      heartbeat fresh
 ;   "standdown"  the master exited on purpose
+;   "launching"  stale, but the watchdog's own last launch is still working
+;                (f.launchWait, from WatchdogLaunchWait; optional, false when
+;                absent): the launcher's preflight can outlast the 20 s grace
+;                — a load check is bounded at 20 s and retried once at 40 s —
+;                and restarting over it produced a second restart exactly
+;                21 s after the first (four times in one errors.log)
 ;   "restart"    stale heartbeat, no clean exit — it died
 WatchdogDecide(f) {
     if !f.statusExists
@@ -1609,7 +1944,128 @@ WatchdogDecide(f) {
         return "alive"
     if f.cleanExit
         return "standdown"
+    if (f.HasOwnProp("launchWait") && f.launchWait)
+        return "launching"
     return "restart"
+}
+
+; Should the watchdog keep waiting for the launch it started last, instead
+; of restarting over it? l = {pending (a launch is being tracked), running
+; (its process is still up), ageS (seconds since it was started), exitCode
+; (when it ended; "" unknown), endedAgeS (seconds since it ended; ""
+; unknown), maxS (the most a launch is given), settleS (how long a launcher
+; that ended with exit 0 — it started the master — is given for that master
+; to write its first heartbeat)}. True = wait.
+WatchdogLaunchWait(l) {
+    if !l.pending
+        return false
+    if l.running
+        return l.ageS < l.maxS
+    return l.exitCode = 0 && l.endedAgeS != "" && l.endedAgeS < l.settleS
+}
+
+; What became of the watchdog's previous launch, for the line of the restart
+; that follows it (same l as WatchdogLaunchWait, plus pid). "" when no
+; launch was pending.
+WatchdogLaunchNote(l) {
+    if !l.pending
+        return ""
+    head := "the previous launch (pid " l.pid ", " WatchdogDuration(l.ageS) " ago) "
+    if l.running
+        return head "was still running after " WatchdogDuration(l.ageS) " - started again over it"
+    switch l.exitCode {
+        case "":
+            how := "ended (exit code unknown)"
+        case 0:
+            how := "ended with exit 0 (it started the master)"
+        case 1:
+            how := "ended with exit 1 (VoiceKit couldn't start: its files don't load - its message says why)"
+        default:
+            how := "ended with exit code " l.exitCode
+    }
+    return head how ", and no heartbeat followed"
+}
+
+; Seconds from stamp to now (both yyyyMMddHHmmss), or "" when either is
+; unreadable or stamp is in the future. An empty `now` is unreadable too
+; (DateDiff would read "" as the time now: an uptime "to now" for a master
+; with no heartbeat stamp).
+WatchdogAgeS(now, stamp) {
+    if (stamp = "" || now = "")
+        return ""
+    try {
+        s := DateDiff(now, stamp, "Seconds")
+        return s >= 0 ? s : ""
+    }
+    return ""
+}
+
+; Seconds as a short duration: "45 s", "12 min", "3 h 12 min", "2 d 4 h"
+; ("?" for anything that isn't a number of seconds).
+WatchdogDuration(s) {
+    if !IsNumber(s) || s < 0
+        return "?"
+    s := Integer(s)
+    if (s < 120)
+        return s " s"
+    m := s // 60
+    if (m < 120)
+        return m " min"
+    h := m // 60, m := Mod(m, 60)
+    if (h < 48)
+        return h " h" (m ? " " m " min" : "")
+    d := h // 24, h := Mod(h, 24)
+    return d " d" (h ? " " h " h" : "")
+}
+
+; A master process's exit code in plain words ("" = unknown: the watchdog
+; held no handle on it — it started after the master was gone, or never saw
+; it alive; "running" = it has not ended, WatchdogHandleExitCode).
+WatchdogExitCodeText(code) {
+    if (code = "")
+        return "exit code unknown (no handle on it was held: the watchdog started after it, or never saw it alive)"
+    if (code = "running")
+        return "exit code 259 = still running but not heartbeating: hung, or held by a dialog or a debugger"
+    static readings := Map(
+        259, "it ended with the code Windows also uses for 'still running'",
+        0, "it ended normally but not by Exit: replaced by a new start that never came up",
+        1, "ended from outside (Task Manager, taskkill) or by an exit with code 1",
+        2, "AutoHotkey couldn't load or run the script",
+        0xC0000005, "an access violation: a crash inside the process (a bad DllCall / ComCall or COM pointer)",
+        0xC00000FD, "a stack overflow (runaway recursion)",
+        0xC0000409, "Windows ended it (fail-fast / stack buffer overrun)",
+        0xC0000374, "heap corruption",
+        0xC000013A, "ended by Ctrl+C or a closed console",
+        0xC0000142, "a DLL failed to start (often at logoff or shutdown)",
+        0x40010004, "ended by a debugger or at logoff")
+    if !IsInteger(code)
+        return "exit code " code
+    num := code >= 0x10000 ? Format("0x{:08X}", code) : String(code)
+    return "exit code " num (readings.Has(code) ? " = " readings[code] : "")
+}
+
+; Why the master is being restarted, as far as it can be known. f = {now,
+; heartbeat, started, reloadAt, lastErrorAt (yyyyMMddHHmmss stamps from
+; logs\master-status.ini, "" = none), exitCode (from the watchdog's handle,
+; "" = unknown, "running" = not ended), launchNote (WatchdogLaunchNote,
+; "" = none)}. One line, the parts joined with "; ".
+WatchdogRestartCause(f) {
+    parts := []
+    hb := WatchdogAgeS(f.now, f.heartbeat)
+    parts.Push(hb = "" ? "no readable heartbeat" : "heartbeat " WatchdogDuration(hb) " old")
+    up := WatchdogAgeS(f.heartbeat, f.started)
+    if (up != "")
+        parts.Push("up " WatchdogDuration(up) " before it went quiet")
+    parts.Push(WatchdogExitCodeText(f.exitCode))
+    rl := WatchdogAgeS(f.now, f.reloadAt)
+    parts.Push(rl != "" && rl <= 600 ? "a reload was started " WatchdogDuration(rl) " before"
+                                     : "no reload in the last 10 min")
+    er := WatchdogAgeS(f.now, f.lastErrorAt)
+    if (er != "")
+        parts.Push("its last runtime error was " WatchdogDuration(er) " before")
+    if (f.launchNote != "")
+        parts.Push(f.launchNote)
+    return JoinList(parts, "; ")
 }
 
 ; Restart stamps (a comma-separated list of A_Now values) still inside the
@@ -1631,11 +2087,64 @@ WatchdogStampsInWindow(raw, now, windowS) {
 }
 
 ; The bookkeeping for one restart about to happen at `now`: the stamps to
-; save (in-window ones plus this one) and whether that makes a crash loop.
-WatchdogRestartPlan(raw, now, windowS, limit) {
+; save (in-window ones plus this one), the count of early restarts to save
+; (`early` is the saved one, "" or unreadable = 0; this restart adds 1) and
+; whether that makes a crash loop: `limit` restarts inside the window, OR
+; `limit` restarts in a row with no master between them that stayed up
+; (WatchdogStableUp resets the saved count). The second rule is what catches
+; a master that dies before -- or just after -- its first heartbeat: each
+; cycle then also holds the launcher's preflight and the settle time
+; (WatchdogLaunchWait), and with a slow preflight three cycles no longer fit
+; inside the window, so the window alone restarted it forever.
+WatchdogRestartPlan(raw, now, windowS, limit, early := "") {
     stamps := WatchdogStampsInWindow(raw, now, windowS)
     stamps.Push(now)
-    return {stamps: stamps, crashLoop: stamps.Length >= limit}
+    n := 0
+    try n := Integer(Trim(early))
+    n := (n > 0 ? n : 0) + 1
+    return {stamps: stamps, early: n, crashLoop: stamps.Length >= limit || n >= limit}
+}
+
+; Did the master the status file describes stay up long enough to count as
+; having started properly? heartbeat and started are its yyyyMMddHHmmss
+; stamps (logs\master-status.ini). True when its latest heartbeat is at least
+; stableS after its start; false when either is missing or unreadable.
+WatchdogStableUp(heartbeat, started, stableS) {
+    up := WatchdogAgeS(heartbeat, started)
+    return up != "" && up >= stableS
+}
+
+; The note a restart line carries once restarts come in a row with no master
+; that stayed up between them ("" for the first such restart).
+WatchdogEarlyNote(early, stableS) {
+    return (IsInteger(early) && early >= 2)
+        ? early " restarts in a row without a master that stayed up " WatchdogDuration(stableS) : ""
+}
+
+; A launch's start tick, moved forward by the time this poll timer spent
+; frozen (the machine slept): a launch's age counts only time awake. tick,
+; tickNow, lastTick are A_TickCount readings (lastTick 0 = first poll), and
+; the frozen time is the gap past one poll interval.
+WatchdogLaunchTick(tick, tickNow, lastTick, pollMs) {
+    if (!lastTick || tickNow - lastTick <= pollMs)
+        return tick
+    return tick + (tickNow - lastTick - pollMs)
+}
+
+; The exit code a process handle reads, in the terms WatchdogExitCodeText
+; takes: "running" while the process has not ended (WaitForSingleObject says
+; so), else its exit code -- 259 included, which a process can exit with and
+; which GetExitCodeProcess also returns for a running one -- or "" when it
+; can't be read. h needs SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION.
+WatchdogHandleExitCode(h) {
+    if !h
+        return ""
+    rc := 0
+    if !DllCall("GetExitCodeProcess", "ptr", h, "uint*", &rc)
+        return ""
+    if (rc = 259 && DllCall("WaitForSingleObject", "ptr", h, "uint", 0, "uint") = 258)   ; WAIT_TIMEOUT
+        return "running"
+    return rc
 }
 
 ; The hold_until to save when asking for `seconds` of hold at `now`, given
@@ -1691,6 +2200,8 @@ BodyStatusFile(base, root := "") {
 }
 
 ; Publish one line. Overwrites — this is "where am I now", not a log.
+; (VkStatus(text) does the same in a body without repeating the base.)
+; Returns text, as given (a failed write is ignored, never thrown).
 BodyStatus(base, text, root := "") {
     try {
         f := BodyStatusFile(base, root)
@@ -1706,13 +2217,15 @@ BodyStatus(base, text, root := "") {
 ; The finishing line. Nothing special on disk — it exists so a body reads
 ; as saying it FINISHED, rather than leaving its last progress line up
 ; forever looking like a run that stalled.
+; Returns text, as given.
 BodyStatusDone(base, text := "Finished", root := "") {
     return BodyStatus(base, text, root)
 }
 
-; Latest published line -> {text, when, age}, or "" if the body never
-; published. `age` is seconds since it was written — a body that died
-; leaves a line that simply stops getting older.
+; The latest published line. `age` is seconds since it was written — a
+; body that died leaves a line that simply stops getting older.
+; Returns {text, when, age} (when = yyyyMMddHHmmss), or "" if the body never
+; published a line.
 BodyStatusRead(base, root := "") {
     f := BodyStatusFile(base, root)
     if !FileExist(f)
@@ -1760,6 +2273,8 @@ BodyStopFile(base, root := "") {
 ; In a body a workflow's module step started (VkModuleScoped), a consumed
 ; request also leaves "<note file>.stopped" for the engine: the body then
 ; ends with ExitApp() — exit 0 — and the step must not read that as done.
+; Returns true once per stop request (the flag is consumed), false when no
+; stop is waiting.
 BodyStopRequested(base, root := "") {
     f := BodyStopFile(base, root)
     if !FileExist(f)
@@ -1785,6 +2300,16 @@ BodyStopRequested(base, root := "") {
 ;  It is also where a body says it IS one (2026-10-14): from here on an
 ;  uncaught error ends it with a timed notice instead of a dialog that
 ;  holds the mutex forever (VkBodyBase / VkBodyErrorNote, above).
+;
+;  And (2026-12-23) where a REAL run leaves its trace: a press or a workflow's
+;  module step (never a test or dry run, never a draft body) closes the finish
+;  notice an earlier run left up (VkNoticeClose, VkFinish) and writes the
+;  last-run file (BodyLastRunFile), so the MCP can tell a body that has been
+;  edited since it last ran for real.
+;
+; Call it first thing in a hotkey body (generated bodies do).
+; Returns true when this process holds the body's mutex; when another run
+; already holds it, ends this process quietly (ExitApp 0) instead of returning.
 BodySingleInstance(base) {
     static hMutex := 0
     if hMutex                          ; this process already holds it
@@ -1799,7 +2324,30 @@ BodySingleInstance(base) {
         hMutex := 0                    ; CreateMutex failed outright — never let
     VkBodyBase(base)                   ;   the guard stop legitimate work
     VkBodyNoticeOut()                  ; read (and drop) the test redirect now
+    if !VkTestMode() {
+        try VkNoticeClose(base)
+        if !(A_ScriptName ~= "i)\.draft\.ahk$")
+            try {
+                f := BodyLastRunFile(base)
+                SplitPath(f, , &dir)
+                EnsureDir(dir)
+                h := FileOpen(f, "w", "UTF-8")
+                h.Write(A_Now "|" FileGetTime(A_ScriptFullPath, "M") "|" (VkModuleScoped() ? "workflow" : "press"))
+                h.Close()
+            }
+    }
     return true
+}
+
+; Where BodySingleInstance records a body's last REAL run (a press or a
+; workflow's module step): one line '<when>|<body mtime>|<via>' -- both
+; stamps yyyyMMddHHmmss (local time; the mtime as FileGetTime gives it),
+; via = press | workflow -- UTF-8 with BOM, overwritten on each run. Same
+; root default and sanitize as BodyStatusFile (voicekit_writer mirrors it).
+BodyLastRunFile(base, root := "") {
+    if (root = "")
+        root := A_LineFile "\..\.."            ; lib\_Common.ahk -> repo root
+    return root "\logs\body-lastrun-" RegExReplace(base, "[^\w\-]") ".txt"
 }
 
 ; The mutex a running body holds (voicekit_writer._body_mutex_held builds
@@ -1980,8 +2528,8 @@ HotkeyLauncherContent(phrase, base, key, date := "") {
 HotkeyBodyContent(phrase, base, key, body := "", date := "") {
     say := AhkStrEsc(phrase)
     if (Trim(body) = "")
-        body := "`; ==== YOUR STEPS BELOW — delete the MsgBox once it works ====`n"
-            . 'MsgBox("' "'" say "'" ' is wired up! Now edit this file:``n" A_LineFile)'   ; ``n stays literal
+        body := "`; ==== YOUR STEPS BELOW — replace the VkFinish line once it works ====`n"
+            . 'VkFinish("' "'" say "'" ' is wired up! Now edit this file:``n" A_LineFile)'   ; ``n stays literal
     return "#Requires AutoHotkey v2.0`n"
         . "#SingleInstance Ignore`n"
         . "; ============================================================`n"
@@ -2005,6 +2553,9 @@ HotkeyBodyContent(phrase, base, key, body := "", date := "") {
         . ";  tool asks nicely (BodyStopRequested), waits, then force-kills:`n"
         . ';    if BodyStopRequested("' base '")`n'
         . ";        ExitApp()`n"
+        . ";`n"
+        . ';  Finished with a message? VkFinish("...") shows it and frees the`n'
+        . ";  key at once - a MsgBox holds the key until it is clicked.`n"
         . "; ============================================================`n"
         . '#Include "%A_ScriptDir%\..\..\lib\_Common.ahk"' "`n"
         . "`n"
@@ -2245,27 +2796,58 @@ MacroBackupFile(root, base) {
     return root "\logs\macro-backups\" base ".prev.ahk"
 }
 
+; The version folders beside those single files (the MCP's version store:
+; logs\module-backups\<Base>\ and logs\macro-backups\<Base>\), and a module's
+; draft body (hotkeys\bodies\<Base>.draft.ahk, tested before it goes live).
+; voicekit_writer uses the same names.
+ModuleBackupDir(root, base) {
+    return root "\logs\module-backups\" base
+}
+MacroBackupDir(root, base) {
+    return root "\logs\macro-backups\" base
+}
+HotkeyDraftFile(root, base) {
+    return root "\hotkeys\bodies\" base ".draft.ahk"
+}
+
+; Delete one base's version folder -- only for a base that is a plain file
+; name: an empty base would name the whole backups folder, and a '..' or a
+; slash would reach outside it.
+DeleteBackupDir(dir, base) {
+    if (base = "" || Trim(base, ". ") = "" || RegExMatch(base, '[\\/:*?"<>|]'))
+        return false
+    if !DirExist(dir)
+        return false
+    try DirDelete(dir, true)
+    return !DirExist(dir)
+}
+
 ; Delete a hotkey module and everything it leaves behind: the key binding
-; and its wiring, the isolated body, the undo backup, its status line and
-; any pending stop flag — so a module later given the same name inherits
-; nothing (a stale status line would show up as its progress). Refuses
-; VoiceKit's own files in hotkeys\ — Snippets.ahk holds every snippet the
-; user owns. True if it deleted. The CALLER reloads the master.
+; and its wiring, the isolated body and its draft, the undo backup and the
+; version folder, its status line, last-run file and any pending stop flag —
+; so a module later given the same name inherits nothing (a stale status
+; line would show up as its progress). Refuses VoiceKit's own files in
+; hotkeys\ — Snippets.ahk holds every snippet the user owns. True if it
+; deleted. The CALLER reloads the master.
 DeleteHotkeyModuleArtifacts(root, base) {
     if (base = "Snippets" || base = "_index")
         return false
     HotkeyModuleUnwire(root, "hotkeys\" base ".ahk")
     try FileDelete(HotkeyBodyFile(root, base))
+    if (base != "")
+        try FileDelete(HotkeyDraftFile(root, base))
     try FileDelete(ModuleBackupFile(root, base))
+    DeleteBackupDir(ModuleBackupDir(root, base), base)
     BodyStatusClear(base, root)
     try FileDelete(BodyStopFile(base, root))
+    try FileDelete(BodyLastRunFile(base, root))
     return true
 }
 
 ; Delete a launch macro or an AI action (isAi: its prompts\ file too): the
-; script, its Start Menu entry (disp = the entry name), the undo backup, and
-; any companion hotkey (reloading the master if there was one). Refuses
-; VoiceKit's own tools. True if it deleted.
+; script, its Start Menu entry (disp = the entry name), the undo backup and
+; the version folder, and any companion hotkey (reloading the master if there
+; was one). Refuses VoiceKit's own tools. True if it deleted.
 DeleteMacroArtifacts(root, base, disp, isAi := false) {
     if VkDeleteProtected(base)
         return false
@@ -2274,6 +2856,7 @@ DeleteMacroArtifacts(root, base, disp, isAi := false) {
         try FileDelete(root "\prompts\" base ".prompt.txt")
     try FileDelete(VoiceMacrosDir() "\" disp ".lnk")
     try FileDelete(MacroBackupFile(root, base))
+    DeleteBackupDir(MacroBackupDir(root, base), base)
     HotkeyCompanionRetire(root, base)
     return true
 }

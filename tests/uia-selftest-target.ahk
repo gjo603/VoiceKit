@@ -140,6 +140,47 @@ owned := Gui("+AlwaysOnTop -DPIScale +Owner" own.Hwnd, "VKUiaOwned_ZZ")
 owned.AddButton("x240 y20 w100 h30", "Owned Btn Zz").OnEvent("Click", Counter("owned"))
 owned.Show("x520 y100 w380 h160 NoActivate")
 
+; VKUiaDoc_ZZ (2026-12): the page check, the dump options and the regex
+; finds, in a window of its own so nothing above moves. Measured 2026-12-23:
+; a RICHEDIT50W control is a UIA Document with no children (here named by
+; the Text before it), and a captionless child Gui is a Pane with no
+; AutomationId and no children when it holds nothing - so the host below,
+; holding one empty child titled "Chrome Legacy Window", is the field
+; report's empty web area in Win32 form. The untitled child Gui is a
+; nameless wrapper Pane (namedOnly drops it), the Edit holds a value
+; (show=values), the password box one that must never be printed, and a
+; Text shares the start of a Button's name (a regex find's type filter).
+DllCall("LoadLibrary", "str", "msftedit.dll", "ptr")
+doc := Gui("+AlwaysOnTop -DPIScale", "VKUiaDoc_ZZ")
+doc.AddText("w200", "Rich Zz")
+doc.AddCustom("ClassRICHEDIT50W w200 h40 +0x4", "rich text")
+doc.AddText("w200", "Go Next Zz")
+doc.AddButton("w200", "Go Next Page Zz")
+doc.AddText("w200", "Amount Zz")
+doc.AddEdit("w200", "1234.50")
+doc.AddText("w200", "Secret Zz")
+doc.AddEdit("w200 Password", "hunter2zz")
+legHost := Gui("-Caption +Parent" doc.Hwnd, "VKUiaLegacyHost_ZZ")
+legHost.Show("x220 y10 w120 h60")
+legacy := Gui("-Caption +Parent" legHost.Hwnd, "Chrome Legacy Window")
+legacy.Show("x0 y0 w100 h40")
+wrap := Gui("-Caption +Parent" doc.Hwnd, "")
+wrap.AddButton("x5 y5 w100 h26", "Wrapped Btn Zz")
+wrap.Show("x220 y90 w120 h40")
+doc.Show("x960 y60 w360 h340 NoActivate")
+
+; VKUiaBig_ZZ (review, 2026-12-23): more list items than UIA_NODE_BUDGET()
+; (6000), the one wanted LAST - a regex find must say it checked only part
+; of the window, never a plain "no match". Its own window, so no other tree
+; above grows.
+bigItems := []
+Loop 6500
+    bigItems.Push("Big Row " A_Index)
+bigItems.Push("ZqLast Item")
+big := Gui("+AlwaysOnTop -DPIScale", "VKUiaBig_ZZ")
+big.AddListBox("w200 h120", bigItems)
+big.Show("x960 y420 w240 h160 NoActivate")
+
 OnRsClick(ctrl, item) {
     global rsn, rslast
     rsn += 1

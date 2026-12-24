@@ -1,4 +1,5 @@
 ﻿#Requires AutoHotkey v2.0
+; test-timeout: 240
 ; Exercises EVERY vtable offset in lib\UIA.ahk against a window in ANOTHER
 ; process (uia-selftest-target.ahk).
 ;
@@ -912,7 +913,10 @@ Check("UiaDumpSubtree of nothing: empty, and why says so",
 ; ---- the probe's tree mode (mcp\uia_probe.ahk) --------------------------
 ; The MCP's dump_uia_tree calls it with the trailing args in this order:
 ; window, max_depth, max_lines, name_filter, root_id, root_name,
-; positions (0|1), visible_only (0|1). Run it as the server does.
+; positions (0|1), visible_only (0|1), and since 2026-12 include_browser_ui
+; (0|1), named_only (0|1), types, start_line, show. Run it as the server
+; does; the calls below that stop early check that a missing argument means
+; the old behaviour.
 ProbeTree(args) {
     out := A_Temp "\vk-uia-selftest-probe.txt"
     try FileDelete(out)
@@ -938,13 +942,388 @@ inId := UiaAutomationId(inBtn)
 rep2 := ProbeTree(win ' 8 300 "" "' inId '" "Inside Btn Zz"')
 Check("probe: root_id AND root_name pick the element with both",
     InStr(rep2, '`nroot=Button "Inside Btn Zz" <id=' inId '>`n'), StrSplit(rep2, "`n`n")[1])
+t0 := A_TickCount
 rep3 := ProbeTree(win ' 8 300 "" "no.such.id.zz"')
+t3 := A_TickCount - t0
 Check("probe: a root that isn't there is an error= answer with the find's reason",
     InStr(rep3, "error=No element with AutomationId 'no.such.id.zz'") = 1 && InStr(rep3, "no match"), rep3)
+; Review 2026-12-23: the old call (no 11th argument) keeps the old lookup -
+; 3 s of retries, no walk, the old error text.
+Check("...the old call: retried for 3 s, no walk added to it",
+    t3 >= 3000 && !InStr(rep3, "a walk of the raw tree") && RegExMatch(rep3, "^error=No element with AutomationId 'no\.such\.id\.zz' in that window: no match after \d+ ms \(\d+ attempts?\)$"),
+    t3 " ms: " rep3)
+rep3n := ProbeTree(win ' 8 300 "" "no.such.id.zz" "" 0 0 1')
+Check("...a new call (11th argument given) adds the bounded raw walk",
+    InStr(rep3n, "error=No element with AutomationId 'no.such.id.zz' in that window: no match") = 1
+    && InStr(rep3n, "; a walk of the raw tree found none either: "), rep3n)
 rep4 := ProbeTree(win ' 8 300')
 Check("probe: no root args = today's report (no root= line, the window first)",
     !InStr(rep4, "root=") && InStr(rep4, '`n`nWindow "VKUiaVis_ZZ"') && InStr(rep4, "Hidden Btn Zz") && !InStr(rep4, " @"),
     SubStr(rep4, 1, 300))
+
+; ---- 2026-12 field feedback: the page check -----------------------------
+; A Chrome dump came back complete with no page in it (the web area was a
+; Document holding one empty "Chrome Legacy Window" pane). VKUiaDoc_ZZ is
+; that shape in Win32 form: a RichEdit (a childless Document, measured) and
+; a pane holding one empty pane of that name.
+docHwnd := WinExist("VKUiaDoc_ZZ ahk_pid " tpid)
+Check("the page-check fixture is up", docHwnd != 0)
+Say("about to: UiaIsWebBrowser / UiaPageDocument / UiaNoPageText")
+Check("a Win32 window is not a web browser", UiaIsWebBrowser(hwnd) = false && UiaIsWebBrowser(0) = false)
+Check("UiaPageDocument: a window without a Document has no page, and why says so",
+    UiaPageDocument(hwnd, &whyPg) = "" && whyPg = "no Document in the window", whyPg)
+Check("...one whose only Document is empty has none 'with content yet'",
+    UiaPageDocument(docHwnd, &whyPg) = "" && whyPg = "1 Document, none with content yet", whyPg)
+Check("...and a window that can't be read says why", UiaPageDocument(0, &whyPg) = "" && InStr(whyPg, "hwnd 0"), whyPg)
+hostEl := UiaFind(docHwnd, "VKUiaLegacyHost_ZZ", 2000)
+Check("the legacy-pane host is findable", hostEl != "")
+Check("_UiaPickPage: a lone, empty 'Chrome Legacy Window' pane is no content",
+    _UiaPickPage([hostEl], &whyPg) = "" && whyPg = "1 Document, none with content yet", whyPg)
+Check("...the first one with content wins", UiaSameElement(_UiaPickPage([hostEl, paneEl, listEl]), paneEl))
+Check("...and an empty list is no Document", _UiaPickPage([], &whyPg) = "" && whyPg = "no Document in the window")
+npt := UiaNoPageText()
+Check("UiaNoPageText names both causes and no window",
+    InStr(npt, "no web page") = 1 && InStr(npt, "only after a UI Automation client asks")
+    && InStr(npt, "background tab") && !InStr(npt, "VKUia"), npt)
+UiaFind(docHwnd, "No Such Xyz Zz", 300, 1, &whyW)
+Check("a miss outside a browser carries no page sentence", !InStr(whyW, "web page"), whyW)
+; Review 2026-12-23: the page check after a miss is bounded - a polling
+; loop of misses in a browser runs it once per window per 2 s, not per miss.
+; Stubs through the seam (a Win32 window is never a browser); a made-up
+; hwnd so nothing real is cached.
+pgCalls := 0
+PgStub(h) {
+    global pgCalls
+    pgCalls += 1
+    return ""
+}
+nn := ""
+Loop 5
+    nn := _UiaNoPageNote(0x7FFF0001, (h) => true, PgStub)
+Check("five misses in a row run the page check once, and all get the sentence",
+    pgCalls = 1 && nn = "; " UiaNoPageText(), pgCalls " checks")
+Check("...not a browser: no page check at all",
+    _UiaNoPageNote(0x7FFF0002, (h) => false, PgStub) = "" && pgCalls = 1, pgCalls " checks")
+Sleep(2100)
+_UiaNoPageNote(0x7FFF0001, (h) => true, PgStub)
+Check("...and checked again once 2 s have passed", pgCalls = 2, pgCalls " checks")
+
+Say("about to: UiaFindFirstWalkBy")
+wb := UiaFindFirstWalkBy(listEl, (n) => UiaName(n) == "Lv Row 3" && UiaControlType(n) = UIA_TYPE_LISTITEM(), 4, &whyW)
+Check("a predicate walk finds the row FindFirst found", UiaSameElement(wb, hitIn) && whyW = "", whyW)
+Check("...a test that throws counts as no match", UiaFindFirstWalkBy(listEl, (n) => n.NoSuchMethod(), 4, &whyW) = ""
+    && whyW = "no match", whyW)
+Check("...a missing test or start says so", UiaFindFirstWalkBy(listEl, "", 4, &whyW) = "" && whyW = "no test function"
+    && UiaFindFirstWalkBy("", (n) => true, 4, &whyW) = "" && whyW = "no start element", whyW)
+Check("...scope 1 tests only the start element", UiaSameElement(UiaFindFirstWalkBy(listEl, (n) => true, 1), listEl))
+Check("UiaFindFirstWalk still refuses a missing condition",
+    UiaFindFirstWalk(listEl, "", 4, &whyW) = "" && InStr(whyW, "no search condition") = 1, whyW)
+
+; ---- 2026-12: the dump's line options -----------------------------------
+Say("about to: UiaControlTypeId and the new constants")
+Check("UiaControlTypeId reverses UiaControlTypeName, case ignored",
+    UiaControlTypeId("Table") = 50036 && UiaControlTypeId("dataitem") = 50029 && UiaControlTypeId(" Hyperlink ") = 50005)
+Check("...takes a known id as digits, and gives 0 for anything unknown",
+    UiaControlTypeId("50036") = 50036 && UiaControlTypeId("12345") = 0 && UiaControlTypeId("Nope Zz") = 0 && UiaControlTypeId("") = 0)
+okConst := true
+for pair in [[UIA_TYPE_GROUP(), "Group"], [UIA_TYPE_TABITEM(), "TabItem"], [UIA_TYPE_DATAITEM(), "DataItem"],
+             [UIA_TYPE_TABLE(), "Table"], [UIA_TYPE_HEADERITEM(), "HeaderItem"], [UIA_TYPE_PANE(), "Pane"],
+             [UIA_TYPE_LIST(), "List"], [UIA_TYPE_HYPERLINK(), "Hyperlink"]]
+    okConst := okConst && UiaControlTypeName(pair[1]) = pair[2]
+Check("the new UIA_TYPE_* constants are the ids of the names the dump prints", okConst)
+
+Say("about to: UiaDumpTree opts (namedOnly, types, startLine, show)")
+docPlain := UiaDumpTree(docHwnd, 8, "", 300, &stDoc)
+docNamed := UiaDumpTree(docHwnd, 8, "", 300, &stDocNamed, false, false, {namedOnly: true})
+Check("namedOnly drops the nameless wrapper pane", InStr(docPlain, '`n  Pane ""`n') && !InStr(docNamed, 'Pane ""'), docNamed)
+Check("...and keeps its child at its true depth", InStr(docPlain, '`n    Button "Wrapped Btn Zz"')
+    && InStr(docNamed, '`n    Button "Wrapped Btn Zz"'))
+Check("...but keeps a named pane, and the window", InStr(docNamed, 'Pane "VKUiaLegacyHost_ZZ"') && InStr(docNamed, 'Window "VKUiaDoc_ZZ"') = 1)
+onlyBtn := UiaDumpTree(hwnd, 8, "", 300, &stBtn, false, false, {types: "Button"})
+okBtn := onlyBtn != ""
+for dl in StrSplit(onlyBtn, "`n")
+    okBtn := okBtn && RegExMatch(dl, '^ *Button "')
+Check("types 'Button' prints only Button lines", okBtn && InStr(onlyBtn, 'Button "Press Me Zz"'), SubStr(onlyBtn, 1, 300))
+Check("...a list of names or ids works too",
+    UiaDumpTree(hwnd, 8, "", 300, , false, false, {types: "50000"}) = onlyBtn
+    && InStr(UiaDumpTree(hwnd, 8, "", 300, , false, false, {types: ["edit", "Button"]}), 'Edit "'))
+andDump := UiaDumpTree(hwnd, 8, "Name Field", 300, , false, false, {types: "Edit"})
+Check("...ANDed with nameFilter (the Edit, not its label)", RegExMatch(andDump, '^ *Edit "Name Field"( <id=[^>]*>)?$') > 0, andDump)
+Check("an unknown type refuses the dump, naming its position only",
+    UiaDumpTree(hwnd, 8, "", 300, &stBad, false, false, {types: "Button,Nope Zz"}) = "" && stBad.visited = 0
+    && stBad.why = "unknown control type (entry 2 of types)", stBad.why)
+Check("an unknown show mode refuses it too",
+    UiaDumpTree(hwnd, 8, "", 300, &stBad, false, false, {show: "everything"}) = "" && InStr(stBad.why, "unknown show mode") = 1, stBad.why)
+fullMain := UiaDumpTree(hwnd, 8, "", 300, &stM)
+part1 := UiaDumpTree(hwnd, 8, "", 2, &stP1)
+part2 := UiaDumpTree(hwnd, 8, "", 300, &stP2, false, false, {startLine: 3})
+Check("startLine continues a cut dump: lines 1-2 then 3-on equal the whole dump",
+    stP1.linesHit && !stP2.linesHit && part1 "`n" part2 = fullMain, StrLen(part1) " + " StrLen(part2) " vs " StrLen(fullMain))
+mid := UiaDumpTree(hwnd, 8, "", 2, &stMid, false, false, {startLine: 3})
+Check("...and with a cap, linesHit says more lines follow", stMid.linesHit && StrSplit(mid, "`n").Length = 2
+    && InStr(part2, mid) = 1)
+lenMain := UiaDumpTree(hwnd, 8, "", 300, &stLen, false, false, {show: "lengths"})
+Check("show 'lengths' keeps a Button's name", InStr(lenMain, 'Button "Press Me Zz"'))
+Check("...prints a Text's as [N chars], unquoted", RegExMatch(lenMain, "m)^  Text \[10 chars\]") && !InStr(lenMain, 'Text "Name Field"'),
+    SubStr(lenMain, 1, 300))
+; Review 2026-12-23: an Edit's name is the Text before it, which lengths
+; hides - so the Edit must not print it in clear either; a tab's name is a
+; page title in a browser.
+Check("...hides an Edit's label (the Text's own content) as well as its value",
+    RegExMatch(lenMain, 'm)^  Edit \[10 chars\]( <id=[^>]*>)? = \[\d+ chars\]$') && !InStr(lenMain, '"Name Field"')
+    && !InStr(lenMain, "set by uia"), SubStr(lenMain, 1, 400))
+Check("...keeps only the program's own captions: Button, MenuItem, HeaderItem, ScrollBar; not TabItem, Tab, Edit, ComboBox",
+    _UiaDumpKeepsName(UIA_TYPE_BUTTON()) && _UiaDumpKeepsName(50011) && _UiaDumpKeepsName(UIA_TYPE_HEADERITEM())
+    && _UiaDumpKeepsName(50014) && !_UiaDumpKeepsName(UIA_TYPE_TABITEM()) && !_UiaDumpKeepsName(50018)
+    && !_UiaDumpKeepsName(UIA_TYPE_EDIT()) && !_UiaDumpKeepsName(50003))
+Check("...and refuses a nameFilter, which would match the hidden names",
+    UiaDumpTree(hwnd, 8, "Name", 300, &stNf, false, false, {show: "lengths"}) = ""
+    && InStr(stNf.why, "a nameFilter can't be used with show 'lengths'") = 1 && stNf.visited = 0, stNf.why)
+valDoc := UiaDumpTree(docHwnd, 8, "", 300, &stVal, true, false, {show: "values"})
+Check("show 'values' appends a box's value before the position",
+    RegExMatch(valDoc, 'm)^  Edit "Amount Zz"( <id=[^>]*>)? = "1234\.50" @-?\d+,-?\d+ \d+x\d+$'), SubStr(valDoc, 1, 600))
+Check("...and a password box shows (password), never its value",
+    RegExMatch(valDoc, 'm)^  Edit "Secret Zz"( <id=[^>]*>)? = \(password\) @') && !InStr(valDoc, "hunter2zz"))
+lenDoc := UiaDumpTree(docHwnd, 8, "", 300, , false, false, {show: "lengths"})
+Check("...in 'lengths' too", InStr(lenDoc, "= (password)") && !InStr(lenDoc, "hunter2zz") && InStr(lenDoc, "Window [11 chars]") = 1, lenDoc)
+Check("none of the line options changes the walk: same fingerprint and count",
+    stDocNamed.fingerprint = stDoc.fingerprint && stDocNamed.visited = stDoc.visited
+    && stBtn.fingerprint = stM.fingerprint && stP1.fingerprint = stM.fingerprint && stP2.fingerprint = stM.fingerprint
+    && stMid.fingerprint = stM.fingerprint && stLen.fingerprint = stM.fingerprint && stLen.visited = stM.visited
+    && stVal.fingerprint = stDoc.fingerprint && stVal.visited = stDoc.visited,
+    stDoc.fingerprint " " stDocNamed.fingerprint " " stM.fingerprint " " stBtn.fingerprint " " stLen.fingerprint)
+Check("...and the plain fingerprint is the earlier one", stM.fingerprint = stFull.fingerprint)
+
+; ---- 2026-12: ancestor of a type, regex finds ---------------------------
+Say("about to: UiaFindAncestorOfType / UiaFindRegex / UiaFindAllRegex")
+Check("from a row, the ancestor of the list's type IS the list",
+    UiaSameElement(UiaFindAncestorOfType(rowIn, UiaControlType(listEl), 64, &whyA), listEl) && whyA = "", whyA)
+Check("...an element is not its own ancestor",
+    UiaFindAncestorOfType(listEl, UiaControlType(listEl), 64, &whyA) = "" && InStr(whyA, "of type List"), whyA)
+rx := UiaFindRegex(hwnd, "^Press Me", 0, 2000, 1, &whyR)
+Check("UiaFindRegex finds the button by a prefix", UiaName(rx) = "Press Me Zz" && whyR = "", whyR)
+Check("...case ignored with i)", UiaName(UiaFindRegex(hwnd, "i)^press me zz$", UIA_TYPE_BUTTON(), 2000)) = "Press Me Zz")
+Check("...a bad pattern is a reason, not a throw",
+    UiaFindRegex(hwnd, "[", 0, 2000, 1, &whyR) = "" && InStr(whyR, "the pattern is not a valid regular expression") = 1, whyR)
+Check("...without a type the Text that shares the prefix comes first",
+    UiaControlType(UiaFindRegex(docHwnd, "^Go Next", 0, 2000)) = UIA_TYPE_TEXT())
+Check("...a type picks the Button", UiaName(UiaFindRegex(docHwnd, "^Go Next", UIA_TYPE_BUTTON(), 2000)) = "Go Next Page Zz")
+Check("...occurrence 2 reaches the second match", UiaControlType(UiaFindRegex(docHwnd, "^Go Next", 0, 2000, 2)) = UIA_TYPE_BUTTON())
+t0 := A_TickCount
+UiaFindRegex(docHwnd, "^Nothing Like This Zz", UIA_TYPE_BUTTON(), 400, 1, &whyR)
+Check("...a miss says so, by type, with the time it tried",
+    RegExMatch(whyR, "^no element whose name matches the pattern among the Button elements after \d+ ms \(\d+ attempts?\)$")
+    && A_TickCount - t0 < 3000, whyR)
+allRx := UiaFindAllRegex(hwnd, "^Lv Row \d+$", UIA_TYPE_LISTITEM(), 2000, 0, &whyR)
+Check("UiaFindAllRegex returns every match", allRx.Length = 40 && whyR = "", allRx.Length " " whyR)
+Check("...capped by maxItems", UiaFindAllRegex(hwnd, "^Lv Row", UIA_TYPE_LISTITEM(), 2000, 5).Length = 5)
+Check("...and empty, with why, on a window it can't read",
+    UiaFindAllRegex(0, "x", 0, 300, 0, &whyR).Length = 0 && InStr(whyR, "hwnd 0"), whyR)
+; Review 2026-12-23: past the node budget a regex find checks only part of
+; the window, and must say so rather than "no match" (VKUiaBig_ZZ: 6501
+; list items, the wanted one last).
+bigHwnd := WinExist("VKUiaBig_ZZ ahk_pid " tpid)
+Check("the big-list fixture is up", bigHwnd != 0)
+t0 := A_TickCount
+UiaFindRegex(bigHwnd, "^ZqLast", UIA_TYPE_LISTITEM(), 300, 1, &whyBig)
+tBig := A_TickCount - t0
+Check("a regex miss that checked only part of the window says how much, not a plain miss",
+    RegExMatch(whyBig, "^no element whose name matches the pattern among the ListItem elements; only the first \d+ of the 6501 elements were checked \((the node budget, 6000|the time limit ran out)\) after \d+ ms \(\d+ attempts?\)$"),
+    whyBig)
+Check("...within the find's floor plus one FindAll, not unbounded", tBig < 8000, tBig " ms")
+bigAll := UiaFindAllRegex(bigHwnd, "^Big Row ", UIA_TYPE_LISTITEM(), 300, 0, &whyBig)
+Check("UiaFindAllRegex past the budget returns what it found AND says more may match",
+    bigAll.Length > 0 && bigAll.Length <= 6000 && InStr(whyBig, "only the first ") = 1
+    && InStr(whyBig, " of the 6501 elements were checked (") && InStr(whyBig, "so more may match"), bigAll.Length " " whyBig)
+Check("...but a capped answer that reached maxItems is complete: no why",
+    UiaFindAllRegex(bigHwnd, "^Big Row ", UIA_TYPE_LISTITEM(), 300, 5, &whyBig).Length = 5 && whyBig = "", whyBig)
+; The dump's opts.timeMs (what the MCP probe gives the dump: the time its
+; root lookup left, so the whole probe ends inside its 25 s backstop).
+t0 := A_TickCount
+UiaDumpTree(bigHwnd, 8, "", 5, &stBigT, false, false, {timeMs: 400})
+tBigT := A_TickCount - t0
+Check("opts.timeMs cuts the dump's walk at that time and says so (timeHit, no fingerprint)",
+    stBigT.timeHit && stBigT.fingerprint = "" && stBigT.visited > 0 && tBigT < 3000, tBigT " ms, " stBigT.visited " nodes")
+
+; ---- 2026-12: the probe's page mode and line options --------------------
+; A Win32 window can't be a browser, so the page branch runs through the
+; probe's test seam (VOICEKIT_PROBE_AS_BROWSER=1: any window counts as one,
+; in the probe only).
+Say("about to: the probe's page mode (through its test seam) and its new arguments")
+docWin := '"VKUiaDoc_ZZ ahk_pid ' tpid '"'
+repNo := ProbeTree(docWin ' 8 300 "" "" "" 0 0 0')
+Check("probe: without the seam a Win32 window gets the whole-window dump, no scope=page",
+    InStr(repNo, '`n`nWindow "VKUiaDoc_ZZ"') && !InStr(repNo, "scope=") && !InStr(repNo, "page_why="), SubStr(repNo, 1, 300))
+EnvSet("VOICEKIT_PROBE_AS_BROWSER", "1")
+t0 := A_TickCount
+repPg := ProbeTree(docWin ' 8 300 "" "" "" 0 0 0')
+tPg := A_TickCount - t0
+repInc := ProbeTree(docWin ' 8 300 "" "" "" 0 0 1')
+repOld := ProbeTree(docWin ' 8 300 "" "" "" 0 0')
+EnvSet("VOICEKIT_PROBE_AS_BROWSER")
+Check("probe page mode, no page: an error= answer with the no-page sentence",
+    InStr(repPg, "error=No web page in this browser window's UI Automation tree yet. Two known causes: ") = 1
+    && InStr(repPg, "(include_browser_ui dumps them)"), repPg)
+Check("...after looking twice (the 600 ms retry)", tPg >= 600, tPg " ms")
+Check("probe include mode, no page: the whole window plus a page_why= header",
+    InStr(repInc, "`npage_why=no web page in this browser window's") && InStr(repInc, '`n`nWindow "VKUiaDoc_ZZ"'), SubStr(repInc, 1, 500))
+Check("probe with no 11th argument: no page check at all (the old report)",
+    !InStr(repOld, "page_why=") && !InStr(repOld, "error=") && InStr(repOld, '`n`nWindow "VKUiaDoc_ZZ"'))
+repTy := ProbeTree(docWin ' 8 300 "" "" "" 0 0 1 0 "Button,Edit"')
+okTy := InStr(repTy, "`n`n") > 0
+for dl in StrSplit(StrSplit(repTy, "`n`n")[2], "`n")
+    okTy := okTy && RegExMatch(dl, '^ *(Button|Edit) "')
+Check("probe types: only those types", okTy && InStr(repTy, 'Button "Go Next Page Zz"'), repTy)
+repBadTy := ProbeTree(docWin ' 8 300 "" "" "" 0 0 1 0 "Button,Nope Zz"')
+Check("probe: an unknown type is an error= naming its position, not its text",
+    InStr(repBadTy, "error=Unknown control type (entry 2 of control_types); known: Button, Calendar,") = 1
+    && !InStr(repBadTy, "Nope Zz"), repBadTy)
+repBadShow := ProbeTree(docWin ' 8 300 "" "" "" 0 0 1 0 "" 1 everything')
+Check("probe: an unknown show mode is an error=", InStr(repBadShow, "error=Unknown show mode") = 1, repBadShow)
+repLen := ProbeTree(win ' 8 300 "" "" "" 0 0 1 0 "" 1 lengths')
+Check("probe show=lengths: the window title is only its length, and no raw name of the window is in the report",
+    InStr(repLen, "window_title=[11 chars]`n") = 1 && !InStr(repLen, "VKUiaVis_ZZ") && !InStr(repLen, "VKUiaPane_ZZ")
+    && InStr(repLen, 'Button "Inside Btn Zz"'), SubStr(repLen, 1, 400))
+mainWin := '"VKUiaTarget_ZZ ahk_pid ' tpid '"'
+edId := UiaAutomationId(UiaFindEdit(hwnd, "Name Field", 2000))
+if (edId != "") {
+    repLenR := ProbeTree(mainWin ' 8 300 "" "' edId '" "" 0 0 1 0 "" 1 lengths')
+    Check("probe show=lengths redacts the root= line too, inside the probe",
+        RegExMatch(repLenR, "`nroot=Edit \[10 chars\] <id=[^>]*> = \[\d+ chars\]`n") && !InStr(repLenR, "Name Field")
+        && InStr(repLenR, "window_title=[14 chars]`n") = 1, SubStr(repLenR, 1, 400))
+} else
+    Say("SKIP  the Name Field edit has no AutomationId here - root= redaction not provable by id")
+repLenF := ProbeTree(win ' 8 300 "Inside" "" "" 0 0 1 0 "" 1 lengths')
+Check("probe show=lengths refuses a name_filter (a match would confirm a hidden name)",
+    InStr(repLenF, "error=name_filter can't be used with show='lengths'") = 1 && !InStr(repLenF, "Inside Btn"), repLenF)
+repLenN := ProbeTree(win ' 8 300 "" "" "VKUiaPane_ZZ" 0 0 1 0 "" 1 lengths')
+Check("...and a root_name", InStr(repLenN, "error=root_name can't be used with show='lengths'") = 1
+    && !InStr(repLenN, "VKUiaPane"), repLenN)
+repVal := ProbeTree(docWin ' 8 300 "" "" "" 0 0 1 1 "" 1 values')
+Check("probe show=values with named_only: the value, no password, no wrapper pane",
+    InStr(repVal, '= "1234.50"') && InStr(repVal, "= (password)") && !InStr(repVal, "hunter2zz") && !InStr(repVal, 'Pane ""'), repVal)
+repS1 := ProbeTree(docWin ' 8 3 "" "" "" 0 0 1')
+repS2 := ProbeTree(docWin ' 8 300 "" "" "" 0 0 1 0 "" 4')
+Check("probe start_line: a second call continues where max_lines cut the first",
+    InStr(repS1, "lines_hit=1") && InStr(repS2, "lines_hit=0")
+    && StrSplit(repS1, "`n`n")[2] "`n" StrSplit(repS2, "`n`n")[2] = StrSplit(repNo, "`n`n")[2]
+    && RegExMatch(repS1, "fingerprint=(\w+)", &f1) && InStr(repS2, "fingerprint=" f1[1]), repS2)
+; Review 2026-12-23: when the calls before the walk used up the probe's time
+; (the seam VOICEKIT_PROBE_SPENT_MS starts its budget that much spent), it
+; starts neither a walk nor a dump the 25 s backstop would end.
+EnvSet("VOICEKIT_PROBE_SPENT_MS", "22900")
+repSp := ProbeTree(win ' 8 300 "" "" "" 0 0 1')
+EnvSet("VOICEKIT_PROBE_SPENT_MS", "21500")
+repSpW := ProbeTree(win ' 8 300 "" "no.such.id.zz" "" 0 0 1')
+EnvSet("VOICEKIT_PROBE_SPENT_MS")
+Check("probe, time spent before the dump: no dump started, an answer cut by time that saw nothing",
+    !InStr(repSp, "error=") && InStr(repSp, "`ntime_hit=1`n") && InStr(repSp, "`nvisited=0`n") && InStr(repSp, "`nlines=0`n"), SubStr(repSp, 1, 400))
+Check("probe, time spent before the walk: the walk is not made, and the error says so",
+    InStr(repSpW, "error=No element with AutomationId 'no.such.id.zz' in that window: no match") = 1
+    && InStr(repSpW, "; a walk of the raw tree found none either: not made: the probe's time ran out first"), repSpW)
+
+; ---- 2026-12: clicks - a retry, the script's own ToolTip, pop-ups -------
+Say("about to: UiaClickEl retryMs (an overlay that goes away)")
+WinActivate("ahk_id " visHwnd)
+WinWaitActive("ahk_id " visHwnd, , 2)
+WinMoveTop("ahk_id " coverHwnd)
+Sleep(300)
+Check("the overlay covers the button again", UiaName(UiaElementAtPoint(cCov.x, cCov.y)) = "Cover Zz")
+covBefore := VisClicks("cov"), coverBefore := VisClicks("cover")
+t0 := A_TickCount
+okNo := UiaClickEl(covBtn, 0, "Left", 1, &whyRt, &detRt, 700)
+Check("a retry that never clears refuses, fixed phrase first, and says how often it tried",
+    okNo = false && InStr(whyRt, "something else is in the way") = 1
+    && RegExMatch(whyRt, "\(tried \d+ times over \d+ ms\)$") && InStr(detRt, "(tried ") && A_TickCount - t0 >= 700, whyRt)
+Check("...with nothing clicked", VisClicks("cov") = covBefore && VisClicks("cover") = coverBefore)
+Check("retryMs 0 refuses at once, as before",
+    UiaClickEl(covBtn, 0, "Left", 1, &whyRt, , 0) = false && !InStr(whyRt, "(tried "), whyRt)
+Check("'no element' is never retried", UiaClickEl("", 0, "Left", 1, &whyRt, , 5000) = false && whyRt = "no element — the find returned nothing")
+SetTimer(() => WinHide("ahk_id " coverHwnd), -600)
+okRt := UiaClickEl(covBtn, 0, "Left", 1, &whyRt, &detRt, 4000)
+Check("a click refused while the overlay is up goes through once it is gone", okRt = true && whyRt = "", detRt)
+Check("...and lands on the button, not the overlay",
+    TargetState("covclicks", covBefore + 1) = covBefore + 1 && VisClicks("cover") = coverBefore)
+WinShow("ahk_id " coverHwnd)
+WinMoveTop("ahk_id " coverHwnd)
+
+Say("about to: the pop-up diagnosis (_UiaHitVerdict with an injected hit)")
+coverTxt := UiaFind(coverHwnd, "Cover Zz", 2000)
+vd := _UiaHitVerdict(inBtn, covBtn, coverHwnd, "", &whatV, &detV)
+Check("a hit from the element's window under ANOTHER window of the same program: refused, and says pop-up",
+    vd = 0 && InStr(whatV, "a Button") = 1 && InStr(whatV, "pop-up window of the same program")
+    && InStr(whatV, "use the keyboard, or UiaInvoke") && InStr(detV, "pop-up"), whatV)
+Check("...not when the window at the point holds the hit (an ordinary overlay)",
+    _UiaHitVerdict(inBtn, coverTxt, coverHwnd, "", &whatV) = 0 && whatV = "a Text", whatV)
+Check("...nor when the window at the point is the element's own",
+    _UiaHitVerdict(inBtn, covBtn, visHwnd, "", &whatV) = 0 && !InStr(whatV, "pop-up"), whatV)
+Check("...and a hit on the element itself still counts", _UiaHitVerdict(inBtn, inBtn, coverHwnd, "") = 1)
+
+Say("about to: the script's own ToolTip over the click point")
+CoordMode("ToolTip", "Screen")
+tipOn := false
+Loop 20 {
+    ToolTip("Progress Zz", cIn.x - 10, cIn.y - 8)
+    Sleep(100)
+    atHwnd := DllCall("WindowFromPoint", "int64", (cIn.y << 32) | (cIn.x & 0xFFFFFFFF), "ptr")
+    try tipOn := WinGetClass("ahk_id " atHwnd) = "tooltips_class32"
+    if tipOn
+        break
+}
+if tipOn {
+    tipHwnd := atHwnd
+    Check("UiaHitTest: our ToolTip is in the way, and the what says how to clear it",
+        UiaHitTest(inBtn, cIn.x, cIn.y, &whatT) = 0 && InStr(whatT, "a ToolTip of this script's own process") = 1
+        && InStr(whatT, "ToolTip()"), whatT)
+    inBefore := VisClicks("in")
+    Check("UiaClickEl hides it, clicks, and the click lands", UiaClickEl(inBtn, 0, "Left", 1, &whyT, &detT) = true
+        && TargetState("inclicks", inBefore + 1) = inBefore + 1, detT)
+    Check("...then shows it again", DllCall("IsWindowVisible", "ptr", tipHwnd) != 0)
+    ToolTip()
+} else {
+    ToolTip()
+    Say("SKIP  our ToolTip never became the window at the click point — not provable here")
+}
+
+; ---- UiaFindAllRaw when GetElement fails (review 2026-12-23) -------------
+; A fake element (its own vtable, in this process - no UIA call is made)
+; whose FindAll hands back an array of 3 whose GetElement fails: `len` stays
+; the provider's count, as its Returns sentence says, `err` names the
+; failure, and nothing was read.
+fakeCbs := []
+FakeCom(fns) {
+    global fakeCbs
+    vt := Buffer(A_PtrSize * (3 + fns.Length))
+    all := [[(s, r, p) => 0x80004002, 3], [(s) => 1, 1], [(s) => 1, 1]]     ; QueryInterface, AddRef, Release
+    all.Push(fns*)
+    for i, f in all {
+        cb := CallbackCreate(f[1], "F", f[2])
+        fakeCbs.Push(cb)
+        NumPut("ptr", cb, vt, (i - 1) * A_PtrSize)
+    }
+    obj := Buffer(A_PtrSize, 0)
+    NumPut("ptr", vt.Ptr, obj)
+    return {obj: obj, vt: vt}
+}
+FakeLength(s, p) {
+    NumPut("int", 3, p)
+    return 0
+}
+FakeFindAll(s, sc, c, pp) {
+    global fakeArr
+    NumPut("ptr", fakeArr.obj.Ptr, pp)
+    return 0
+}
+fakeArr := FakeCom([[FakeLength, 2], [(s, i, pp) => 0x80004005, 3]])
+nope := [(s) => 0x80004001, 1]
+fakeEl := FakeCom([nope, nope, nope, [FakeFindAll, 4]])
+Say("about to: UiaFindAllRaw on a fake element whose GetElement fails")
+fa := UiaFindAllRaw(fakeEl.obj.Ptr, 1, UIA_SCOPE_SUBTREE(), 0, &faErr, &faLen)
+Check("UiaFindAllRaw, GetElement failing: nothing read, err names it, len is the provider's count",
+    fa.Length = 0 && InStr(faErr, "80004005") && faLen = 3, fa.Length " / " faErr " / " faLen)
+fa := ""
+for cb in fakeCbs
+    CallbackFree(cb)
 
 ; ---- the own-process guards -------------------------------------------
 ; Deliberately LAST. All three entrances must refuse our own process; if a

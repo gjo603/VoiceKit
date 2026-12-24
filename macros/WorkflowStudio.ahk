@@ -2831,7 +2831,7 @@ ClassifyWindow(hwnd) {
         return ""
     if (pid = DllCall("GetCurrentProcessId"))
         return ""
-    if (cls = "" || cls ~= "^(Shell_TrayWnd|Progman|WorkerW|NotifyIconOverflowWindow|Windows\.UI\.Core\.CoreWindow|XamlExplorerHostIslandWindow)$")
+    if (cls = "" || cls ~= "^(Shell_TrayWnd|Shell_SecondaryTrayWnd|Progman|WorkerW|NotifyIconOverflowWindow|Windows\.UI\.Core\.CoreWindow|XamlExplorerHostIslandWindow|XamlExplorerHostIslandWindow_WASDK)$")
         return ""
     if (exe ~= "i)^(VoiceAccess|TextInputHost|SearchHost|StartMenuExperienceHost|ShellExperienceHost)\.exe$")
         return ""

@@ -8,26 +8,113 @@ Voice Access does.
 
 All file-writing lives in voicekit_writer.py (kept byte-compatible with the
 AutoHotkey generators and proven so by test_conformance.py). This file is just
-the MCP surface: schema, validation, and thin wrappers.
+the MCP surface: schema, validation, thin wrappers, and the wire middleware
+that keeps tools/list and every reply small.
 
 Run:  python server.py         (stdio)   — or:  fastmcp run server.py
 """
 
 from __future__ import annotations
 
+import os
+import sys
+
+# Before fastmcp is imported: no update check (a request to pypi.org at every
+# start, about 3 s when offline) and no banner on stderr.
+os.environ.setdefault("FASTMCP_CHECK_FOR_UPDATES", "off")
+os.environ.setdefault("FASTMCP_SHOW_SERVER_BANNER", "false")
+
 import inspect
 import logging
+import logging.handlers
 import re
 import subprocess
-from typing import Annotated, Literal, Optional
+from pathlib import Path
+from typing import Annotated, Any, Literal, Optional
 
-from pydantic import BaseModel, Field
-
-from fastmcp import FastMCP
-from fastmcp.exceptions import ToolError
+from pydantic import BaseModel, ConfigDict, Field
 
 import privacy
 import voicekit_writer as vk
+
+_LOG = logging.getLogger("voicekit.mcp")
+
+
+def _running_as_server() -> bool:
+    """True when this file is the server process itself (python server.py, or
+    the fastmcp CLI) — not a test or script importing it."""
+    if __name__ == "__main__":
+        return True
+    argv0 = os.path.basename(sys.argv[0]) if sys.argv and sys.argv[0] else ""
+    return argv0.lower().startswith("fastmcp")
+
+
+def _log_path() -> Path:
+    """<root>\\logs\\mcp-server.log, or VOICEKIT_MCP_LOG (the wire tests point
+    it at a temp file)."""
+    return Path(os.environ.get("VOICEKIT_MCP_LOG") or (Path(vk.REPO_ROOT) / "logs" / "mcp-server.log"))
+
+
+def _setup_file_log() -> bool:
+    """A small rotating log for the 'voicekit' logger: the start line, startup
+    problems and uncaught tool errors. Never stdout (that is the MCP pipe);
+    warnings and errors also still reach stderr, which Claude Desktop keeps in
+    its own MCP log. A log that can't be opened never stops the server."""
+    root = logging.getLogger("voicekit")
+    if getattr(root, "_vk_file_log", False):
+        return True
+    try:
+        path = _log_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fh = logging.handlers.RotatingFileHandler(path, maxBytes=256 * 1024, backupCount=1,
+                                                  encoding="utf-8", delay=True)
+        fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+        fh.setLevel(logging.INFO)
+        err = logging.StreamHandler(sys.stderr)
+        err.setLevel(logging.WARNING)
+        root.addHandler(fh)
+        root.addHandler(err)
+        root.setLevel(logging.INFO)
+        root._vk_file_log = True
+        return True
+    except Exception:                   # noqa: BLE001
+        return False
+
+
+if _running_as_server():
+    _setup_file_log()
+
+try:
+    import fastmcp
+    from fastmcp import FastMCP
+    from fastmcp.exceptions import ToolError
+except Exception:                       # noqa: BLE001 — say why in the log, then fail as before
+    _LOG.exception("fastmcp could not be imported (run Setup-MCP.bat)")
+    raise
+
+try:
+    from mcp.types import ToolAnnotations
+except Exception:                       # noqa: BLE001 — an SDK without annotations: tools list without them
+    ToolAnnotations = None
+
+
+def _startup_problem(text: str) -> None:
+    """Record a sentence health() and server_info report (vk.STARTUP_PROBLEMS,
+    created here if the writer doesn't define it) and log it."""
+    probs = getattr(vk, "STARTUP_PROBLEMS", None)
+    if probs is None:
+        probs = []
+        vk.STARTUP_PROBLEMS = probs
+    if text not in probs:
+        probs.append(text)
+    _LOG.warning(text)
+
+
+def _fastmcp_major() -> int:
+    try:
+        return int(str(getattr(fastmcp, "__version__", "0")).split(".")[0])
+    except (TypeError, ValueError):
+        return 0
 
 
 def _install_quiet_cancel() -> bool:
@@ -100,19 +187,38 @@ def _install_quiet_cancel() -> bool:
     return True
 
 
-_install_quiet_cancel()
+QUIET_CANCEL = _install_quiet_cancel()
+if not QUIET_CANCEL:
+    _startup_problem("This mcp SDK version isn't one VoiceKit's cancel fix knows, so a cancelled "
+                     "call may drop the connection. Re-run Setup-MCP.bat.")
+if _fastmcp_major() < 3:
+    _startup_problem(f"VoiceKit's MCP needs fastmcp 3.x (this is "
+                     f"{getattr(fastmcp, '__version__', 'unknown')}): calls run one at a time "
+                     f"and a cancel can't end them. Re-run Setup-MCP.bat.")
+
+# Used only when the session instructions can't be built from lib\ at start.
+_FALLBACK_INSTRUCTIONS = (
+    "VoiceKit builds and runs AutoHotkey v2 automations (v1 syntax does not load). "
+    "Library signatures: read_reference('uia'), read_reference('browser'); guides: "
+    "read_reference(). Paths show the profile as %USERPROFILE% and may hold privacy tokens "
+    "(<file#..>): pass them back exactly as shown. Change an automation by reading it first, "
+    "then edit or update it; never delete and recreate. The full instructions couldn't be "
+    "built at start: call server_info.")
 
 
 def _make_server() -> FastMCP:
-    """FastMCP with VoiceKit's session-level instructions (loaded once per
-    session, not once per tool — the list of taken names is generated from
-    the libraries at start, see vk.server_instructions) and its version in
-    serverInfo when the installed SDK takes one (fastmcp 2.x may not)."""
+    """FastMCP with VoiceKit's session-level instructions (built once at start
+    from the libraries, see vk.server_instructions — a short static text and a
+    startup problem when that fails) and its version in serverInfo when the
+    installed SDK takes one."""
     kwargs: dict = {"name": "VoiceKit"}
     try:
         kwargs["instructions"] = vk.server_instructions()
-    except Exception:                      # never a reason not to start
-        logging.getLogger("voicekit.mcp").exception("instructions")
+    except Exception as e:                 # noqa: BLE001 — never a reason not to start
+        _LOG.exception("instructions")
+        kwargs["instructions"] = _FALLBACK_INSTRUCTIONS
+        _startup_problem(f"The session instructions couldn't be built from lib\\ "
+                         f"({type(e).__name__}); a short fallback was sent instead.")
     try:
         if "version" in inspect.signature(FastMCP.__init__).parameters:
             kwargs["version"] = vk.VERSION
@@ -124,277 +230,156 @@ def _make_server() -> FastMCP:
 mcp = _make_server()
 
 # The honest blocking cap (vk.max_wait_s: [MCP] MaxWaitSeconds in
-# logs\settings.ini, default vk.MAX_WAIT_S = 50 — under the 60 s a remote
-# bridge waits). Read at start for the parameter descriptions; every call
-# clamps against the live setting and says so when it does.
+# logs\settings.ini, default vk.MAX_WAIT_S = 50). Read at start for the
+# parameter descriptions; every call clamps against the live setting and says
+# so when it does.
 _CAP = vk.max_wait_s()
-_CAP_TEXT = (f"Capped at {_CAP} s on this server (a remote bridge gives up at 60 s; "
-             f"[MCP] MaxWaitSeconds in logs\\settings.ini sets it) — a larger value is "
-             f"clamped and the reply says so.")
+# The session instructions say the cap once ("No call waits over 50 s"); a
+# parameter only names it, and the reply says when it clamped.
+_CAP_TEXT = f"Capped at {_CAP} s (clamped)."
 
 # The scoped privacy opt-out shared by run_ahk_snippet, run_process and
-# read_job (privacy.unmask_spec / privacy.protect, applied in _guard).
-_UNMASK_TEXT = ("Privacy: the tokens to show in CLEAR in this one answer — a list of tokens "
-                "exactly as a response showed them (['<file#3a9f>', '<dir#1c2e>']) or whole "
-                "masked paths (every token in one counts). Everything else stays masked; "
-                "'unmasked' lists the tokens shown and 'unmask_unused' any not in the "
-                "answer. An unknown or one-way (<ssn#..>/<ein#..>) token refuses the call "
-                "before anything runs. Audited in logs\\privacy-audit.log (tool + tokens, "
-                "never names). unmask=True (everything in clear) is refused unless the user "
-                "set [Privacy] AllowBlanketUnmask=1 in logs\\settings.ini. To learn one name "
-                "without running anything: reveal(token); to test whether a masked path "
-                "exists: check_path.")
+# read_job (privacy.unmask_spec / privacy.protect, applied in _guard). The
+# instructions explain unmask; the parameter only says what to pass.
+_UNMASK_TEXT = ("Privacy tokens to show in clear in this answer only, e.g. ['<file#3a9f>'] "
+                "(audited; read_reference('privacy')).")
+
+# Tool annotations (MCP hints a host may use for its permission prompts).
+if ToolAnnotations is not None:
+    _RO = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
+    _NEW = ToolAnnotations(destructiveHint=False, openWorldHint=False)
+    _REPLACE = ToolAnnotations(destructiveHint=True, idempotentHint=True, openWorldHint=False)
+    _EDIT = ToolAnnotations(destructiveHint=True, idempotentHint=False, openWorldHint=False)
+    _ACT = ToolAnnotations(destructiveHint=True, openWorldHint=True)
+    _ENV = ToolAnnotations(destructiveHint=False, idempotentHint=True, openWorldHint=True)
+    # reveal shows a name masking hides: not marked read-only, so a host that
+    # auto-approves read-only tools still asks.
+    _REVEAL = ToolAnnotations(destructiveHint=False, openWorldHint=False)
+else:
+    _RO = _NEW = _REPLACE = _EDIT = _ACT = _ENV = _REVEAL = None
 
 
 # ---------------------------------------------------------------------------
 # Workflow step schema — semantic fields the LLM fills, mapped to type|a|b|c
 # ---------------------------------------------------------------------------
+# The fields each step type uses, in the Literal's order; '?' marks an
+# optional one. WorkflowStep.to_abc refuses any other field, and the step
+# schema's docstring is generated from this table, so the two can't drift.
+_STEP_TABLE = {
+    "run": ("target",),
+    "focus": ("window", "launch?"),
+    "waitwin": ("window", "seconds?"),
+    "wait": ("ms", "ms_max?"),
+    "waitfor": ("condition", "window", "element?", "seconds?"),
+    "text": ("text",),
+    "fill": ("window", "element", "value"),
+    "ask": ("label", "suggestion?"),
+    "collect": ("label", "element?"),
+    "set": ("label", "value"),
+    "capture": ("label", "command", "seconds?"),
+    "module": ("module", "seconds?"),
+    "waitfile": ("label", "folder?", "pattern?", "seconds?"),
+    "renamefile": ("file", "new_name"),
+    "movefile": ("file", "folder", "create?"),
+    "keys": ("keys",),
+    "click": ("window", "element?", "xy?"),
+    "dblclick": ("window", "element?", "xy?"),
+    "rclick": ("window", "element?", "xy?"),
+    "hover": ("window", "element?", "xy?"),
+    "drag": ("window", "xy"),
+    "move": ("window", "position"),
+    "close": ("window",),
+    "if": ("condition", "window", "element?"),
+    "else": (),
+    "endif": (),
+}
+_STEP_FIELDS = {t: tuple(f.rstrip("?") for f in fs) for t, fs in _STEP_TABLE.items()}
+
+
+def _step_doc() -> str:
+    """WorkflowStep's docstring: the per-type field table from _STEP_TABLE
+    (types with the same fields share a line entry) plus the rules a first
+    call needs; the depth is in read_reference('workflow-steps')."""
+    entries, seen = [], {}
+    for t, fs in _STEP_TABLE.items():
+        key = fs
+        if key in seen:
+            entries[seen[key]][0].append(t)
+            continue
+        seen[key] = len(entries)
+        entries.append(([t], fs))
+    cells = [f"{'/'.join(ts)}: {', '.join(fs) if fs else '(no fields)'}" for ts, fs in entries]
+    lines, line = [], ""
+    for c in cells:
+        if line and len(line) + len(c) + 3 > 92:
+            lines.append(line)
+            line = c
+        else:
+            line = f"{line} | {c}" if line else c
+    lines.append(line)
+    return (
+        "One workflow step: `type` plus the fields that type uses (? = optional); any other "
+        "field is refused.\n" + "\n".join(lines) + "\n"
+        "Prefer waitfor to wait, fill to click+text for a form field, and element names to xy. "
+        "{{Name}} reuses an ask/collect/set/capture/waitfile value; a {{Name}} no step sets is "
+        "an input of the workflow. Built-ins: {{clipboard}} {{date}} (YYYY-MM-DD) "
+        "{{date:MM-DD-YYYY}} {{time}} (HH:mm) {{datetime}} {{downloads}} {{documents}} {{desktop}} {{selected_file}} "
+        "{{selected_files}}. A password (password/passcode/passphrase/PIN) is an ask step with "
+        "no suggestion. A capture runs a command line: quote any value in it and keep "
+        "destructive commands out. More: read_reference('workflow-steps').")
+
+
 class WorkflowStep(BaseModel):
-    """One step of a workflow. Set the fields relevant to `type`:
+    """(generated from _STEP_TABLE below — see _step_doc)"""
 
-      run      -> target
-      focus    -> window   (+ launch to open it if not running)
-      waitwin  -> window   (+ seconds, default 10)
-      wait     -> ms (+ ms_max for a random pause in between)
-      waitfor  -> condition + window (+ element/text, + seconds) — waits for
-                  something to HAPPEN. Prefer this over `wait`.
-      text     -> text
-      fill     -> window + element (the input's label, "#2" for the 2nd with
-                  that label) + value — clicks the box, types the value and
-                  READS IT BACK; prefer it over click + text for form fields
-      ask      -> label (+ suggestion)   collects an input from the user
-      collect  -> label (+ element)      grabs a value and saves it to the sheet
-      set      -> label (+ value)        names a value for later steps to reuse
-      capture  -> label + command (+ seconds, default 30) — runs a command line
-                  hidden and saves what it printed as {{label}}
-      module   -> module (+ seconds, default 60, at most 3600) — runs an ISOLATED
-                  hotkey module and WAITS for it; a nonzero exit stops the run
-      waitfile -> label (+ folder, + pattern, + seconds, default 120, at most
-                  3600) — waits for a NEW, finished file and saves its path as
-                  {{label}}
-      renamefile -> file + new_name — a name, never a path; the type is kept
-      movefile -> file + folder (+ create) — the file keeps its name
-      keys     -> keys
-      click/dblclick/rclick -> window + element (name on screen)   [or xy]
-      hover    -> window + element (or xy) — moves the mouse there and pauses
-      drag     -> window + xy "x1,y1,x2,y2" — press, travel, release (selects a region)
-      move     -> window + position (left/right/top/bottom/max)
-      close    -> window
-      if       -> window + condition (+ element for the *element* conditions)
-      else     -> (no fields)   branch to run when the `if` was false
-      endif    -> (no fields)   closes the `if` block
-
-    Branching is optional. An `if` runs its following steps only when the
-    condition holds; pair it with an optional `else` and a closing `endif`.
-
-    WAITING: reach for `waitfor` before `wait`. A `wait` is a guess at how long
-    an app will take and is wrong on a slower day; a `waitfor` continues the
-    moment its condition is true and otherwise fails saying what never
-    happened, instead of typing into a window that was never ready. Use `wait`
-    only for a deliberate pause with nothing observable to wait on.
-
-    NAMED VALUES: every ask label, collect label and set / capture / waitfile
-    name can be reused anywhere later in the run by writing {{Name}} — in
-    `text`, `keys`, `run` targets, window criteria, element names, a `fill`
-    value and the file steps' files, names and folders. That is how one
-    answer reaches two places without the clipboard. A {{Name}} that no step
-    sets is an INPUT, exactly like an ask label: a run asks for it up front,
-    and it is a column of a batch row / the inputs sheet (read_workflow lists
-    `inputs`) — except in a keys step, a capture command and a rename/move
-    step's `file`, where it stays as written. An input whose name contains
-    "password", "passcode", "passphrase" or the word "PIN" is asked masked on
-    the user's screen and never saved — so a drafted workflow that needs a
-    password uses an ask step named Password with no suggested answer, never
-    a typed-in value. Built-ins (never inputs):
-    {{clipboard}}, {{date}}, {{time}}, {{datetime}}, {{date:FORMAT}} (built
-    from YYYY, YY, MMMM, MMM, MM, M, DD, D — {{date:MM-DD-YYYY}}),
-    {{downloads}}, {{documents}}, {{desktop}} (those folders' paths; not
-    auto-quoted in a command line). To TYPE literal braces, set|Open|{{ then
-    write {{Open}}x}} (substitution is single-pass).
-
-    FILES: `waitfile` waits for a new file to arrive and FINISH (no partial
-    .crdownload, nobody still writing it) — files already there when the run
-    started don't count — and saves its full path as {{label}} (e.g.
-    label='Download', then file='{{Download}}' in a rename). `folder` blank =
-    the Downloads folder; `pattern` narrows it ('*.pdf'; * and ? are the
-    only wildcards). It really waits under run_automation(test=True)
-    (bounded by the call cap); dry_run=True returns at once. `renamefile`
-    gives the file a new NAME — its type (.pdf) is always kept, an existing
-    file is never replaced (a number is added: ' (2)'), and {{file_name}} is
-    its current name; {{time}} can't be in a name (a colon). `movefile`
-    moves it into `folder`; a missing folder stops the run unless
-    create=True. The value that named the file ({{Download}},
-    {{selected_file}}) follows it to its new place. Folders are full paths
-    (C:\\Clients\\{{Client}}); a value can't steer a file elsewhere ('..',
-    '/', wildcards are refused at run time).
-
-    SELECTED FILES: {{selected_file}} is the one file selected in File Explorer
-    when the run starts (its full path). With none selected the run refuses
-    to start — it never guesses. With several, a plain run (voice, a hotkey,
-    or run_automation without test / args) hands them to the loop, which asks
-    once on the user's screen and then runs it once per file; that run
-    records itself as `cancelled` — meaning handed over, not that the user
-    said no — and the loop's own record follows ('open loop <name>' does the
-    same). {{selected_files}} is
-    every selected path, each in double quotes, space-joined. In a COMMAND
-    LINE (a capture `command`, a run `target`) both always arrive correctly
-    quoted, whether or not you write quotes around them — so
-    `python "C:\\tools\\invoice.py" {{selected_file}}` is right for a path with
-    spaces. Elsewhere (text, set values) {{selected_file}} is the bare path.
-    Any OTHER value inside a command is inserted as-is: quote it yourself.
-    Both come from one snapshot taken before any step or ask dialog;
-    run_automation's `args` stand in for the selection when testing.
-
-    COMMANDS: a `capture` step runs a cmd.exe command line (cwd = the VoiceKit
-    folder, stdout decoded as UTF-8) and keeps its stdout, trailing whitespace
-    trimmed, as a run-local value — never a sheet column. stderr never enters
-    the value; a nonzero exit code stops the run and the run record says only
-    "Command exited with code N" (no stderr, no filled-in command — they can
-    carry client data). A workflow with a capture step runs programs, so treat
-    it like a script: never build a command from an `ask` answer unless you
-    quote it, and keep destructive commands out of workflows.
-
-    FILLING FORMS: `fill` finds an input by its label (its accessible name —
-    for a web form, the field's <label>; dump_uia_tree shows it), clicks it,
-    refuses to type unless the keyboard focus actually landed there, types the
-    value and reads it back. A reformatted box still passes (1234.5 matches
-    1,234.50; 123456789 matches 123-45-6789) but a different value never does.
-    Several inputs with one label: "Amount#2" is the second, and without #N the
-    first is filled (the run log says so) — write "##" for a literal "#". When
-    every box shares one name (a page naming each input "expanded detail
-    input"), name the TEXT before the box instead: element='after "Insurance"'
-    is the first input after the element saying Insurance (exact name first,
-    else the first name containing it), 'after "Deductions" > "Insurance"' finds
-    Insurance within Deductions — when Deductions' element contains its content
-    (a group named after the heading) the search stays inside it and a miss
-    fails by name instead of reaching the next section; a bare heading only
-    orders it (logged) — and '#2' after the last quote picks the 2nd input
-    after it. Each text in double quotes, no quote inside it. A
-    password box is filled but not read back. Failure reasons never contain the
-    value; in a batch keep values as {{Column}} so the run log shows the
-    placeholder, not client data.
-
-    MODULES: pressing a hotkey module's key only STARTS it. A `module` step
-    runs an isolated module's body and waits until it exits — exit code 0
-    carries on; ExitApp(1) in the body (or an uncaught error, which ends it
-    with exit 3 instead of a dialog) stops the workflow; a timeout or Stop ends
-    its whole process tree. Name the module as list_automations shows it (its
-    voice_phrase or name); it is stored as its bridge-map phrase. Refused for a
-    module that runs inside VoiceKit (isolate=False) — nothing can wait on it —
-    and at run time while the same body is already running. The run record
-    names only the module and its exit code; the body's own error text and its
-    last BodyStatus line go to the local popup. A test / dry run of the
-    workflow runs the body as a test run under the same shim (VkTestMode() is
-    true in it; under dry_run its keystrokes are logged, not sent); a body
-    that stops on a stop request fails the step.
-    """
+    model_config = ConfigDict(extra="forbid")
 
     type: Literal["run", "focus", "waitwin", "wait", "waitfor", "text", "fill", "ask", "collect",
                   "set", "capture", "module", "waitfile", "renamefile", "movefile", "keys", "click",
                   "dblclick", "rclick", "hover", "drag", "move", "close", "if", "else", "endif"]
     module: Optional[str] = Field(
-        None, description="module: the hotkey module to run and wait for — its voice phrase or "
-        "name as list_automations shows it (hotkey_modules). Must be an isolated module.")
+        None, description="An isolated hotkey module's phrase or name (list_automations).")
     window: Optional[str] = Field(
-        None, description="Window criterion: 'ahk_exe notepad.exe', 'ahk_class CabinetWClass', "
-        "or a partial title. For focus/waitwin/click/dblclick/rclick/hover/drag/move/close/fill, "
-        "and for if/waitfor (a waitfor on clipboardchanged needs none).")
-    target: Optional[str] = Field(
-        None, description="run: a program, file, folder, or https:// URL to open.")
-    launch: Optional[str] = Field(
-        None, description="focus: command to start the app if its window isn't open yet (optional).")
+        None, description="'ahk_exe notepad.exe', 'ahk_class X' or part of the title.")
+    target: Optional[str] = Field(None, description="Program, file, folder or https:// URL.")
+    launch: Optional[str] = Field(None, description="Command that starts the app if no window is open.")
     seconds: Optional[int] = Field(
-        None, description="Whole seconds. waitwin/waitfor: how long to keep waiting before giving up "
-        "(default 10). Raise it for slow pages or big exports. capture: how long the "
-        "command may run before its whole process tree is killed and the run stops "
-        "(default 30). module: how long to wait for the module to finish before ending it "
-        "and stopping the run (default 60, at most 3600). waitfile: how long to wait for the "
-        "new file before the run stops (default 120, at most 3600).")
+        None, description="Whole-second timeout (defaults: waitwin/waitfor 10, capture 30, "
+        "module 60, waitfile 120; module and waitfile at most 3600).")
     file: Optional[str] = Field(
-        None, description="renamefile/movefile: the file to act on — almost always a value: "
-        "'{{Download}}' (a waitfile's label) or '{{selected_file}}'; or a full path. One file: "
-        "never {{selected_files}}.")
-    new_name: Optional[str] = Field(
-        None, description="renamefile: the new NAME, not a path, e.g. '{{date}} {{Client}} W-2'. "
-        "The file's type (.pdf) is kept for you; {{file_name}} is its current name.")
+        None, description="One file: '{{Download}}', '{{selected_file}}' or a full path.")
+    new_name: Optional[str] = Field(None, description="A name, not a path; the extension is kept.")
     folder: Optional[str] = Field(
-        None, description="waitfile: the folder to watch — blank = the Downloads folder. "
-        "movefile: the folder to move the file into. A full path, e.g. 'C:\\Scans' or "
-        "'C:\\Clients\\{{Client}}'; {{downloads}} / {{documents}} / {{desktop}} work too.")
-    pattern: Optional[str] = Field(
-        None, description="waitfile: only files whose NAME matches, e.g. '*.pdf' or "
-        "'statement*.pdf' (* = any run of characters, ? = one; case-insensitive). With a "
-        "folder it must contain * or ? (to wait for one exact name, give it a *).")
-    create: Optional[bool] = Field(
-        None, description="movefile: True = make the folder (all levels) when it's missing. "
-        "Default: a missing folder stops the run, so a mistyped client name never starts a "
-        "new folder tree.")
+        None, description="Full path (waitfile: blank = Downloads; movefile: destination).")
+    pattern: Optional[str] = Field(None, description="Name pattern, e.g. '*.pdf' (* and ?).")
+    create: Optional[bool] = Field(None, description="True: make a missing folder (else the run stops).")
     command: Optional[str] = Field(
-        None, description="capture: the cmd.exe command line to run, e.g. "
-        "'python \"C:\\tools\\invoice.py\" {{selected_file}}'. Runs hidden from the VoiceKit "
-        "folder; may use {{names}} (the selection names arrive quoted for you).")
-    ms: Optional[int] = Field(
-        None, description="wait: milliseconds to pause (the shortest, if ms_max is set too).")
+        None, description="cmd.exe command line, run hidden; {{selected_file(s)}} arrive quoted, "
+        "quote any other value yourself.")
+    ms: Optional[int] = Field(None, description="Milliseconds (the minimum when ms_max is set).")
     ms_max: Optional[int] = Field(
-        None, description="wait: pause a RANDOM time between 'ms' and this, e.g. ms=600 "
-        "ms_max=1400. Use it whenever the workflow will be looped against a website: "
-        "pausing the exact same number of milliseconds every pass is the easiest bot "
-        "pattern to spot. Omit for a fixed pause.")
-    text: Optional[str] = Field(None, description="text: the literal text to type.")
+        None, description="Upper bound of a random pause; use it in loops against websites.")
+    text: Optional[str] = Field(None, description="Literal text to type.")
     label: Optional[str] = Field(
-        None, description="ask: what to ask the user for (e.g. 'Customer name'). Every ask input "
-        "is collected in dialogs BEFORE the run starts; the answer is typed at this step's "
-        "position. Loop runs can batch the answers (typed-in rows or a CSV whose columns are "
-        "these labels, one pass per row). collect: the name the grabbed value is saved under — "
-        "a column in the workflow's <Base>.inputs.csv sheet (single runs append a row; a loop "
-        "fed by the sheet fills the row that ran). set: the name being defined — later steps "
-        "use it as {{name}}. capture: the name the command's output is saved under. waitfile: "
-        "the name the new file's full path is saved under (e.g. 'Download'). "
-        "Give the name WITHOUT braces.")
+        None, description="The value's name, without braces (collect: its sheet column).")
     value: Optional[str] = Field(
-        None, description="set: what the name stands for. May itself contain {{other}} "
-        "references, so values compose (e.g. 'Hi {{First Name}}'), including the built-ins "
-        "{{clipboard}}, {{date}}, {{date:MM-DD-YYYY}}, {{time}}, {{datetime}}, {{downloads}}, "
-        "{{documents}}, {{desktop}}, {{selected_file}}, {{selected_files}}; a name no step "
-        "sets is an input of the workflow. Unlike collect, a set value is "
-        "run-local — it is NOT written to the workflow's sheet. fill: REQUIRED — the value to "
-        "put in the box, usually a {{Column}} of a batch row; '' clears the box; one line only.")
-    suggestion: Optional[str] = Field(
-        None, description="ask: optional answer to prefill in the input dialog. Never for a "
-        "password (a label with password, passcode, passphrase or the word PIN): that is asked "
-        "on the user's screen each run and never saved, so a suggestion is refused.")
-    keys: Optional[str] = Field(
-        None, description="keys: an AutoHotkey Send string, e.g. '{Enter}', '{Tab 2}', '^s'.")
+        None, description="set: what the name stands for. fill: required, one line; '' clears.")
+    suggestion: Optional[str] = Field(None, description="Prefilled answer (never for a password).")
+    keys: Optional[str] = Field(None, description="AutoHotkey Send string, e.g. '{Enter}', '^s'.")
     element: Optional[str] = Field(
-        None, description="click/dblclick/rclick/hover: the on-screen name of what to click or "
-        "hover over (button caption, link text, file name). Preferred — survives windows moving. "
-        "collect: the named box whose content to read (omit to copy the current selection instead). "
-        "fill: the input's label exactly as its accessible name reads (a web form's field label); "
-        "append #2, #3... when several inputs share it, and write ## for a literal #. Or, when the "
-        "boxes all share one name, the text before the box: 'after \"Insurance\"', "
-        "'after \"Deductions\" > \"Insurance\"', 'after \"Insurance\"#2'.")
+        None, description="On-screen name; fill: the input's label ('Amount#2', "
+        "'after \"Insurance\"'); collect: blank = copy the selection; if/waitfor: the name "
+        "(element*) or text (text*) to look for.")
     xy: Optional[str] = Field(
-        None, description="click/dblclick/rclick/hover: the window-relative 'x,y' where it was "
-        "recorded. With a name, it picks which same-named element to use (the one at that spot, "
-        "else the nearest); if the name is missing there, it clicks only when the same name is "
-        "under the spot, otherwise the step fails. Without a name, the exact point. With or "
-        "without xy, a named step never clicks into a window in front of the element (another "
-        "program, or another window of the same app) or a point off the screen: it waits up to "
-        "10 s, then fails. "
-        "drag: required, the window-relative press and release points 'x1,y1,x2,y2'.")
-    position: Optional[Literal["left", "right", "top", "bottom", "max"]] = Field(
-        None, description="move: where to snap the window.")
+        None, description="Window-relative 'x,y' (with element: which same-named one); "
+        "drag: 'x1,y1,x2,y2'.")
+    position: Optional[Literal["left", "right", "top", "bottom", "max"]] = None
     condition: Optional[Literal["winexists", "winnotexists",
                                 "elementexists", "elementnotexists",
                                 "textvisible", "textnotvisible",
                                 "clipboardchanged"]] = Field(
-        None, description="if / waitfor: which check to run. winexists/winnotexists test whether "
-        "'window' is open; elementexists/elementnotexists test whether 'element' (an exact "
-        "on-screen name) is present in 'window'; textvisible/textnotvisible test whether "
-        "'element' appears anywhere in 'window' as a case-insensitive substring — use these when "
-        "you know the words on screen but not an element's exact name, e.g. waiting for results "
-        "or detecting 'No matches found'. clipboardchanged is waitfor-only (an `if` has no "
-        "before-value to compare against) and waits for a copy to actually land.")
+        None, description="win*: window open; element*: exact name present; text*: substring "
+        "visible; clipboardchanged: waitfor only, needs no window.")
 
     def to_abc(self) -> tuple:
         """Map the semantic fields onto the on-disk type|a|b|c — nothing more.
@@ -403,16 +388,19 @@ class WorkflowStep(BaseModel):
         down) enforces exactly what this server does; a missing field maps
         to "" and the writer's "Step N: ..." error names it."""
         t = self.type
-        if t in _FILE_STEP_FIELDS:
-            # A field the file step doesn't use is refused, not dropped: a
-            # rename given folder= (meaning a move) must not silently become
-            # a rename in place. Names only — never the values.
-            used = _FILE_STEP_FIELDS[t]
-            stray = [n for n in type(self).model_fields
-                     if n != "type" and n not in used and getattr(self, n) is not None]
-            if stray:
-                raise ValueError(f"a '{t}' step doesn't take {', '.join(stray)} — it uses "
-                                 f"{', '.join(used)}.")
+        # A field the type doesn't use is refused, not dropped: a rename given
+        # folder= (meaning a move) must not silently become a rename in place,
+        # and a set given text= must not save an empty value. Names only —
+        # never the values. What a client fills in for a field it doesn't
+        # mean (null, "", false, 0) carries nothing and passes; a true, a
+        # non-zero number or any text is refused.
+        used = _STEP_FIELDS.get(t, ())
+        stray = [n for n in type(self).model_fields
+                 if n != "type" and n not in used and not _unset(getattr(self, n))]
+        if stray:
+            article = "an" if t[:1] in "aeiou" else "a"
+            uses = f"it uses {', '.join(used)}" if used else "it takes no fields"
+            raise ValueError(f"{article} '{t}' step doesn't take {', '.join(stray)} — {uses}.")
         if t == "run":
             return (t, self.target or "", "", "")
         if t == "focus":
@@ -475,6 +463,8 @@ class WorkflowStep(BaseModel):
         if t == "close":
             return (t, self.window or "", "", "")
         if t in ("waitfor", "if"):
+            # element is accepted with any condition and dropped for the win*
+            # and clipboard ones, which don't look for one.
             cond = self.condition or ""
             needs_elem = cond in vk.CONDS_NEEDING_ELEMENT
             if t == "waitfor" and self.seconds is not None:
@@ -485,10 +475,13 @@ class WorkflowStep(BaseModel):
         raise ValueError(f"unknown step type '{t}'")
 
 
-# The fields each file step uses (WorkflowStep.to_abc refuses any other).
-_FILE_STEP_FIELDS = {"waitfile": ("label", "folder", "pattern", "seconds"),
-                     "renamefile": ("file", "new_name"),
-                     "movefile": ("file", "folder", "create")}
+WorkflowStep.__doc__ = _step_doc()
+
+
+def _unset(v: Any) -> bool:
+    """True for a value that says nothing: None, '', False or 0 (a stray
+    field filled with a client's harmless default)."""
+    return v is None or v is False or v == "" or (type(v) is int and v == 0)
 
 
 def _xy(xy: Optional[str]) -> str:
@@ -521,6 +514,106 @@ def _waitfile_where(folder: Optional[str], pattern: Optional[str]) -> str:
     return (f if f.endswith("\\") else f + "\\") + p
 
 
+def _int_or_text(v: str):
+    """A stored number field as an int when it is one, else the text (which
+    then fails the round-trip check and the step is shown raw)."""
+    return int(v) if re.fullmatch(r"\d+", v.strip()) else v
+
+
+def _from_abc(t: str, a: str = "", b: str = "", c: Any = "") -> dict:
+    """The inverse of WorkflowStep.to_abc: an on-disk step as create_workflow's
+    named fields, empty fields left out (a fill's value is kept even when
+    empty: '' clears the box)."""
+    d: dict = {"type": t}
+
+    def put(k, v):
+        if v not in (None, ""):
+            d[k] = v
+
+    if t == "run":
+        put("target", a)
+    elif t == "focus":
+        put("window", a), put("launch", b)
+    elif t == "waitwin":
+        put("window", a)
+        if b.strip():
+            put("seconds", _int_or_text(b))
+    elif t == "wait":
+        if "-" in a:
+            lo, _, hi = a.partition("-")
+            put("ms", _int_or_text(lo)), put("ms_max", _int_or_text(hi))
+        elif a.strip():
+            put("ms", _int_or_text(a))
+    elif t in ("waitfor", "if"):
+        put("window", a), put("element", b)
+        cond, _, secs = (c or "").partition(",")
+        put("condition", cond.strip())
+        if t == "waitfor" and secs.strip():
+            put("seconds", _int_or_text(secs))
+    elif t in ("text", "keys"):
+        put(t, a)
+    elif t == "fill":
+        put("window", a), put("element", b)
+        d["value"] = c if c is not None else ""
+    elif t == "ask":
+        put("label", a), put("suggestion", b)
+    elif t == "collect":
+        put("label", a), put("element", b)
+    elif t == "set":
+        put("label", a), put("value", b)
+    elif t == "capture":
+        put("label", a), put("command", b)
+        if (c or "").strip():
+            put("seconds", _int_or_text(c))
+    elif t == "module":
+        put("module", a)
+        if b.strip():
+            put("seconds", _int_or_text(b))
+    elif t == "waitfile":
+        put("label", a)
+        if b:
+            parts = vk.where_parts(b)
+            put("folder", parts["folder"]), put("pattern", parts["pattern"])
+        if (c or "").strip():
+            put("seconds", _int_or_text(c))
+    elif t == "renamefile":
+        put("file", a), put("new_name", b)
+    elif t == "movefile":
+        put("file", a), put("folder", b)
+        if (c or "").strip().lower() == "create":
+            d["create"] = True
+    elif t in ("click", "dblclick", "rclick", "hover"):
+        put("window", a), put("element", b), put("xy", c)
+    elif t == "drag":
+        put("window", a), put("xy", c)
+    elif t == "move":
+        put("window", a), put("position", b)
+    elif t == "close":
+        put("window", a)
+    return d
+
+
+def _step_for_caller(s: dict) -> dict:
+    """One read_workflow step ({type,a,b,c}) in create_workflow's named-field
+    shape — checked by mapping it straight back, so what a caller sends back
+    saves the same line. A step that can't be expressed that way (a hand-edited
+    line) stays {type,a,b,c} with raw=True."""
+    t, a, b, c = s.get("type", ""), s.get("a", ""), s.get("b", ""), s.get("c", "")
+    tries = [_from_abc(t, a, b, c)]
+    if t == "waitfile" and b:
+        # where_parts tidies a <where>; the untouched text as folder or
+        # pattern alone may be the exact original.
+        tries += [{**tries[0], "folder": b, "pattern": None}, {**tries[0], "folder": None, "pattern": b}]
+    for d in tries:
+        d = {k: v for k, v in d.items() if v is not None}
+        try:
+            if WorkflowStep(**d).to_abc() == (t, a, b, c):
+                return d
+        except Exception:               # noqa: BLE001 — not expressible: shown raw
+            pass
+    return {"type": t, "a": a, "b": b, "c": c, "raw": True}
+
+
 def _protect(obj, fn_name: str = "", unmask=None, known: dict | None = None,
              report: dict | None = None):
     """The outbound privacy pipeline (WP9): phase-1 path normalization
@@ -532,17 +625,129 @@ def _protect(obj, fn_name: str = "", unmask=None, known: dict | None = None,
                            exempt=vk.NORMALIZE_EXEMPT.get(fn_name, ()), unmask=unmask or False,
                            known=known, report=report,
                            path_fields=vk.PATH_FIELDS.get(fn_name, ()),
-                           segment_fields=vk.SEGMENT_FIELDS.get(fn_name, ()))
+                           segment_fields=vk.SEGMENT_FIELDS.get(fn_name, ()),
+                           text_fields=vk.TEXT_FIELDS.get(fn_name, ()))
+
+
+# The replies that always carry the full health block; every other reply
+# carries a slim one, and only when something is wrong.
+_FULL_HEALTH = ("server_info", "list_automations")
+# Fields that describe a healthy install, or repeat the note ('problems'),
+# and are left out of the slim block.
+_HEALTH_ROUTINE = {"version", "install_root", "pid", "heartbeat_age_s", "modules_loaded", "privacy",
+                   "problems", "privacy_not_masked"}
+# What the privacy mode does NOT mask, one fixed sentence per mode, on
+# server_info's block only (read once a session; field feedback 2026-12-23:
+# 'privacy: paths' alone read as "everything private is hidden"). Fixed
+# text, never built from data, so it can't drift from what protect() does:
+# change it with privacy.protect and the guide's 'What masking is not'.
+_PRIVACY_NOT_MASKED = {
+    "paths": ("Not masked: page and UIA text, Out() and program output, VkResult values, "
+              "sheet cells, dialog text (only file names with an extension in it are), names "
+              "that never appear in a path, and authored source - read_reference('privacy', "
+              "find='masking is not')."),
+    "strict": ("Not masked: page and UIA text, Out() and program output, VkResult values, "
+               "sheet cells, error dialogs (file names with an extension in them are; a "
+               "script's message goes as its length), names never in a path, and authored "
+               "source; SSN/EIN numbers are, outside source - read_reference('privacy', "
+               "find='masking is not')."),
+    "off": "Nothing is masked: only %USERPROFILE% and %TEMP% are shortened.",
+}
+_HEALTH_OK = {"master_running": True, "server_stale": False, "ahk_found": True, "cancel_safe": True}
+_HEALTH_ALARMS = {"master_running", "master_restarting", "quarantined", "safe_mode", "last_error",
+                  "server_stale"}
+
+
+def _health_block(name: str) -> dict | None:
+    """What the reply of tool `name` carries as 'voicekit': the full health
+    (plus the privacy mode) for server_info and list_automations; for any
+    other tool nothing when all is well, else only the abnormal fields and
+    the note — VoiceKit is one process holding every hotkey, and a reply is
+    how a caller learns it went down."""
+    h = vk.health()
+    ps = privacy.settings(vk.REPO_ROOT)
+    h["privacy"] = ps["mode"]
+    if ps.get("note"):
+        h["note"] = (h.get("note", "") + " " + ps["note"]).strip()
+    if name in _FULL_HEALTH:
+        if name == "server_info":
+            # server_info's own reply carries these (so they arrive even if
+            # this block can't be built): once is enough.
+            for k in ("version", "install_root", "server_stale"):
+                h.pop(k, None)
+            h["privacy_not_masked"] = _PRIVACY_NOT_MASKED.get(ps["mode"],
+                                                              _PRIVACY_NOT_MASKED["strict"])
+        return h
+    slim = {k: v for k, v in h.items()
+            if k not in _HEALTH_ROUTINE and _HEALTH_OK.get(k, object()) != v
+            and v not in (None, "", [], {})}
+    if not h.get("note") and not (set(slim) & _HEALTH_ALARMS):
+        return None
+    if ps.get("note"):
+        slim["privacy"] = ps["mode"]
+    return slim
+
+
+def _raised_by_popen(e: BaseException) -> bool:
+    tb = e.__traceback__
+    while tb is not None:
+        if tb.tb_frame.f_code.co_name in ("_execute_child", "__init__") and \
+                "subprocess" in tb.tb_frame.f_code.co_filename:
+            return True
+        tb = tb.tb_next
+    return False
+
+
+def _ahk_missing(e: OSError) -> bool:
+    """True when the OSError is AutoHotkey itself not being there: its path in
+    the error, or a launch that failed while the exe is missing."""
+    fn = getattr(e, "filename", None)
+    try:
+        if fn and os.path.normcase(os.path.abspath(str(fn))) == \
+                os.path.normcase(os.path.abspath(str(vk.AHK_EXE))):
+            return True
+    except (TypeError, ValueError):
+        pass
+    return (fn is None and isinstance(e, FileNotFoundError) and _raised_by_popen(e)
+            and not os.path.isfile(str(vk.AHK_EXE)))
+
+
+def _os_error_text(e: BaseException) -> str:
+    """The plain-words text of an OSError or subprocess failure _guard caught.
+    A path comes LAST: privacy masking turns a missing name under the profile
+    into a token that runs on to the next '.word', so words after a path
+    would be swallowed (the same shape as vk._ahk_missing_note)."""
+    if isinstance(e, OSError):
+        what = getattr(e, "filename", None)
+        reason = getattr(e, "strerror", None)
+        if not reason:
+            reason = str(e)
+            if what:                     # str(e) carries the path itself: keep it last only
+                reason = reason.replace(f": '{what}'", "").replace(str(what), "the file")
+        reason = str(reason).rstrip(". ")
+        if _ahk_missing(e):
+            return (f"Couldn't run AutoHotkey ({reason}). Is AutoHotkey v2 installed? Set the "
+                    f"VOICEKIT_AHK env var if it's somewhere else. Looked for: {vk.AHK_EXE}")
+        the_file = f" The file: {what}" if what else ""
+        if isinstance(e, FileNotFoundError):
+            return f"File error: a file isn't there ({reason}).{the_file}"
+        return (f"File error ({type(e).__name__}): {reason}. Is it open in another program, or "
+                f"read-only?{the_file}")
+    if isinstance(e, subprocess.CalledProcessError):
+        tail = e.stderr or e.output or ""
+        if isinstance(tail, bytes):
+            tail = tail.decode("utf-8", "replace")
+        tail = " ".join(str(tail).split())[-300:]
+        return (f"A command VoiceKit ran failed (exit code {e.returncode})"
+                + (f": {tail}" if tail else "."))
+    if isinstance(e, subprocess.TimeoutExpired):
+        return f"A command VoiceKit ran didn't finish within {e.timeout} s."
+    return f"A command VoiceKit ran failed: {e}"
 
 
 def _guard(fn, *args, _unmask=False, **kwargs):
     """Run a writer call, turning its errors into ToolErrors — and attach the
-    state of the always-on layer to every dict result.
-
-    Health rides on EVERY response on purpose. VoiceKit is one AutoHotkey
-    process holding every hotkey and every snippet, and a single module can
-    take it down (or be parked for having taken it down). Before this, nothing
-    said so: the hotkeys just quietly stopped working and stayed that way.
+    state of the always-on layer (see _health_block) to dict results.
 
     Every dict result and every error message also goes through _protect —
     the ONE outbound privacy chokepoint (a new response path must too):
@@ -580,14 +785,11 @@ def _guard(fn, *args, _unmask=False, **kwargs):
     except (vk.VoiceKitError, ValueError) as e:
         raise ToolError(_protect_error(str(e), name, privacy.take_expanded()))
     except (OSError, subprocess.SubprocessError) as e:
-        raise ToolError(_protect_error(
-            f"Couldn't run AutoHotkey/PowerShell: {e}. Is AutoHotkey v2 installed at "
-            f"{vk.AHK_EXE}? Set the VOICEKIT_AHK env var if it's somewhere else.", name,
-            privacy.take_expanded()))
+        raise ToolError(_protect_error(_os_error_text(e), name, privacy.take_expanded()))
     except Exception as e:              # noqa: BLE001
         # Anything else (a KeyError carrying a path, a bug) would otherwise
         # reach the client as FastMCP's own error text — unmasked.
-        logging.getLogger("voicekit.mcp").exception("tool %s", name)
+        _LOG.exception("tool %s", name)
         raise ToolError(_protect_error(f"Internal error in {name or 'the tool'} "
                                        f"({type(e).__name__}): {e}", name,
                                        privacy.take_expanded()))
@@ -596,14 +798,11 @@ def _guard(fn, *args, _unmask=False, **kwargs):
         vk.request_done(req_key)    # a cancel that arrived is no longer pending
     known = privacy.take_expanded()
     # Only dict results carry it: to_abc() and friends return tuples.
-    if isinstance(result, dict):
+    if isinstance(result, dict) and "voicekit" not in result:
         try:
-            h = vk.health()
-            h["privacy"] = privacy.settings(vk.REPO_ROOT)["mode"]
-            note = privacy.settings(vk.REPO_ROOT)["note"]
-            if note:
-                h["note"] = (h.get("note", "") + " " + note).strip()
-            result.setdefault("voicekit", h)
+            block = _health_block(name)
+            if block is not None:
+                result["voicekit"] = block
         except Exception:
             pass          # health is a courtesy, never a reason to fail a call
     # EVERY result is protected, whatever its type — a list or a bare string
@@ -614,7 +813,7 @@ def _guard(fn, *args, _unmask=False, **kwargs):
     except Exception as e:          # noqa: BLE001 — fail CLOSED, never open
         # Masking itself failed (e.g. no key file could be created): the
         # unmasked result is never sent — only that it was withheld.
-        logging.getLogger("voicekit.mcp").exception("privacy masking")
+        _LOG.exception("privacy masking")
         raise ToolError(f"Privacy masking failed ({type(e).__name__}); the result was "
                         f"withheld rather than sent unmasked. Check that the VoiceKit "
                         f"logs folder is writable (logs/privacy.key, "
@@ -664,70 +863,487 @@ def _protect_error(msg: str, fn_name: str, known: dict | None = None) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Wire middleware: a small tools/list, text-only replies, plain-words
+# argument errors, two safe argument coercions, and a filter that keeps
+# argument values out of fastmcp's own log.
+# ---------------------------------------------------------------------------
+def _unwrap_null(schema: dict) -> tuple[dict, bool]:
+    """(the schema without a 'null' alternative, whether null was allowed)."""
+    if not isinstance(schema, dict):
+        return {}, False
+    alts = schema.get("anyOf")
+    if isinstance(alts, list) and any(isinstance(a, dict) and a.get("type") == "null" for a in alts):
+        rest = [a for a in alts if not (isinstance(a, dict) and a.get("type") == "null")]
+        base = dict(rest[0]) if len(rest) == 1 else {"anyOf": rest}
+        return base, True
+    return schema, schema.get("type") == "null"
+
+
+def _compact_prop(schema: dict) -> dict:
+    """One property's listed schema without pydantic's noise: an anyOf of [X,
+    null] becomes X and a null default goes. What a call may send is
+    unchanged — arguments are validated against the Python signature, which
+    still takes null."""
+    if not isinstance(schema, dict):
+        return schema
+    base, nullable = _unwrap_null(schema)
+    out = dict(base) if nullable else dict(schema)
+    if nullable:
+        for k, v in schema.items():
+            if k not in ("anyOf",) and k not in out:
+                out[k] = v
+    if out.get("default", 0) is None:
+        out.pop("default")
+    return _compact_schema(out)
+
+
+def _compact_schema(schema: dict) -> dict:
+    """Compact every property of an object schema, its array items' and its
+    $defs' properties (the step model's fields) — never a dict's value
+    schema, where null can mean something (run_process's env)."""
+    if not isinstance(schema, dict):
+        return schema
+    out = dict(schema)
+    if isinstance(out.get("properties"), dict):
+        out["properties"] = {k: _compact_prop(v) for k, v in out["properties"].items()}
+    if isinstance(out.get("items"), dict) and "properties" in out["items"]:
+        out["items"] = _compact_schema(out["items"])
+    if isinstance(out.get("$defs"), dict):
+        out["$defs"] = {k: _compact_schema(v) for k, v in out["$defs"].items()}
+    return out
+
+
+def _fold_case(p: dict, v: Any) -> Any:
+    """v lowercased when it differs only by case from an option of an
+    all-lowercase enum (step types, conditions, read_log's log); else v."""
+    base, _ = _unwrap_null(p)
+    opts = base.get("enum")
+    if isinstance(v, str) and isinstance(opts, list) and v not in opts \
+            and all(isinstance(o, str) and o == o.lower() for o in opts) and v.lower() in opts:
+        return v.lower()
+    return v
+
+
+def _item_props(schema: dict, p: dict) -> dict:
+    """The properties of an array parameter's object items ($ref resolved
+    against the tool's $defs), or {}."""
+    base, _ = _unwrap_null(p)
+    items = base.get("items") if base.get("type") == "array" else None
+    if not isinstance(items, dict):
+        return {}
+    ref = items.get("$ref")
+    if isinstance(ref, str) and ref.startswith("#/$defs/"):
+        items = ((schema or {}).get("$defs") or {}).get(ref[len("#/$defs/"):]) or {}
+    props = items.get("properties")
+    return props if isinstance(props, dict) else {}
+
+
+def _coerce_args(schema: dict, args: dict) -> dict:
+    """Two safe repairs before validation: null for an optional parameter
+    that isn't nullable and isn't true/false means 'not given' (its default);
+    and a value that differs only by case from an all-lowercase option is
+    that option — top-level parameters and the fields of a list's objects (a
+    step's type, condition, position) alike. Nothing else is repaired: a
+    string where a list is wanted, or null for a true/false flag (test,
+    dry_run, ...), is refused in plain words rather than turned into a
+    different call."""
+    props = (schema or {}).get("properties") or {}
+    out, changed = dict(args), False
+    for k, v in args.items():
+        p = props.get(k)
+        if not isinstance(p, dict):
+            continue
+        base, nullable = _unwrap_null(p)
+        if v is None:
+            if not nullable and base.get("type") != "boolean" and "default" in p:
+                del out[k]
+                changed = True
+            continue
+        if isinstance(v, list):
+            ip = _item_props(schema, p)
+            if ip:
+                items, touched = [], False
+                for it in v:
+                    if isinstance(it, dict):
+                        new = {f: (_fold_case(ip[f], x) if isinstance(ip.get(f), dict) else x)
+                               for f, x in it.items()}
+                        if new != it:
+                            it, touched = new, True
+                    items.append(it)
+                if touched:
+                    out[k], changed = items, True
+            continue
+        folded = _fold_case(p, v)
+        if folded is not v:
+            out[k], changed = folded, True
+    return out if changed else args
+
+
+def _expects(schema: dict | None) -> str:
+    """'must be ...' for a parameter, in words, from its schema."""
+    base, _ = _unwrap_null(schema or {})
+    if "enum" in base:
+        # Every option, so a caller can see the one it meant exists (the 26
+        # step types fit); only a list far longer than that is cut.
+        opts = ", ".join(str(o) for o in base["enum"])
+        if len(opts) > 260:
+            opts = opts[:257].rsplit(", ", 1)[0] + ", ..."
+        return f"must be one of {opts}"
+    t = base.get("type")
+    if t == "array":
+        it = (base.get("items") or {}).get("type")
+        return {"string": "must be a list of strings", "object": "must be a list of objects"}.get(
+            it, "must be a list")
+    words = {"integer": "must be a whole number", "number": "must be a number",
+             "boolean": "must be true or false", "string": "must be a string",
+             "object": "must be an object"}
+    if t in words:
+        return words[t]
+    if "anyOf" in base:
+        kinds = []
+        for a in base["anyOf"]:
+            k = {"boolean": "true/false", "string": "a string", "array": "a list",
+                 "integer": "a whole number", "object": "an object"}.get(a.get("type"), "")
+            if k and k not in kinds:
+                kinds.append(k)
+        if kinds:
+            return "must be " + " or ".join(kinds)
+    return "has the wrong type"
+
+
+_ERR_WORDS = {"string_type": "must be a string", "int_type": "must be a whole number",
+              "int_parsing": "must be a whole number", "int_from_float": "must be a whole number",
+              "bool_type": "must be true or false", "bool_parsing": "must be true or false",
+              "list_type": "must be a list", "dict_type": "must be an object",
+              "model_type": "must be an object", "model_attributes_type": "must be an object",
+              "float_type": "must be a number", "float_parsing": "must be a number"}
+
+
+# What a list parameter looks like, for the caller who sent something else
+# (a string is never turned into a one-item list: 'status --short' as one
+# argument is a different call).
+_LIST_FORMS = {
+    ("run_process", "args"): "one entry per argument, e.g. ['-c', 'print(1)']",
+    ("run_automation", "args"): "one entry per argument, e.g. ['%TEMP%\\sample.pdf']",
+    ("ensure_python_env", "packages"): "one entry per package, e.g. ['pypdf>=5', 'requests']",
+    ("run_workflow_batch", "rows"): "one {input: value} object per pass, e.g. [{'Client': 'Smith'}]",
+    ("run_workflow_batch", "require"): "one input name per entry, e.g. ['Amount']",
+    ("run_workflow_batch", "skip_if_filled"): "one column per entry, e.g. ['Done']",
+    ("create_workflow", "steps"): "one object per step, e.g. [{'type': 'wait', 'ms': 500}]",
+    ("edit_macro", "edits"): "e.g. [{'old_string': 'a', 'new_string': 'b'}]",
+    ("edit_hotkey_module", "edits"): "e.g. [{'old_string': 'a', 'new_string': 'b'}]",
+}
+
+
+def _arg_error_text(tool: str, schema: dict, errors: list, args: dict) -> str:
+    """A failed argument validation in plain words, from the tool's own
+    schema: names the parameter and what it accepts, never an argument's
+    value (it may be client data) and never a key the caller sent that isn't
+    one of the schema's own names. Never raises: a shape it can't describe
+    gets one generic sentence."""
+    props = (schema or {}).get("properties") or {}
+    takes = ", ".join(props) or "no parameters"
+    try:
+        return _arg_error_parts(tool, props, takes, errors, args or {})
+    except Exception:                    # noqa: BLE001 — any shape: a plain sentence
+        return f"{tool}: the arguments don't match its parameters ({takes})."
+
+
+def _nearest_name(given, names) -> str:
+    """The one schema name clearly close to what the caller typed (case
+    ignored), or ''. Only the schema's own name is ever printed: the
+    caller's key or value is compared, never shown."""
+    import difflib
+    if not isinstance(given, str) or not given:
+        return ""
+    low: dict = {}
+    for n in names:
+        if isinstance(n, str):
+            low.setdefault(n.lower(), n)
+    if given.lower() in low:
+        return ""                        # the same name: not a near miss
+    hit = difflib.get_close_matches(given.lower(), list(low), n=1, cutoff=0.75)
+    return low[hit[0]] if hit else ""
+
+
+def _did_you_mean(given, names) -> str:
+    near = _nearest_name(given, names)
+    return f" Did you mean {near}?" if near else ""
+
+
+def _arg_error_parts(tool: str, props: dict, takes: str, errors: list, args: dict) -> str:
+    # Names that may appear in a message: the schema's own. Anything else in
+    # a loc is what the caller typed.
+    known = set(props) | set(WorkflowStep.model_fields) | set(SpliceEdit.model_fields)
+
+    def nm(x, alt: str) -> str:
+        return x if isinstance(x, str) and x in known else alt
+
+    parts: list = []
+    for err in errors if isinstance(errors, list) else []:
+        if not isinstance(err, dict):
+            continue
+        loc = tuple(err.get("loc") or ())
+        typ = str(err.get("type") or "")
+        top = loc[0] if loc else ""
+        if typ in ("unexpected_keyword_argument", "extra_forbidden") and len(loc) <= 1:
+            parts.append(f"{tool} was given an unknown parameter."
+                         f"{_did_you_mean(top, props)} It takes: {takes}.")
+            continue
+        if not (isinstance(top, str) and top in props):
+            parts.append(f"{tool}: the arguments don't match its parameters ({takes}).")
+            continue
+        base, _ = _unwrap_null(props[top])
+        given = args.get(top, ...)
+        if len(loc) <= 1:
+            if typ in ("missing_argument", "missing"):
+                parts.append(f"{tool} needs {top}.")
+            elif given is None and base.get("type") == "boolean":
+                dflt = props[top].get("default")
+                parts.append(f"{tool}: {top} can't be null - give true or false"
+                             + (f" (or leave it out for {str(dflt).lower()})."
+                                if isinstance(dflt, bool) else "."))
+            elif base.get("type") == "array" and not isinstance(given, list):
+                form = _LIST_FORMS.get((tool, top))
+                parts.append(f"{tool}: {top} must be a list, {form}." if form
+                             else f"{tool}: {top} {_expects(props[top])}.")
+            elif typ in ("greater_than_equal", "greater_than"):
+                ctx = err.get("ctx") or {}
+                lim = ctx.get("ge", ctx.get("gt"))
+                parts.append(f"{tool}: {top} must be {lim} or more." if typ == "greater_than_equal"
+                             else f"{tool}: {top} must be more than {lim}.")
+            else:
+                parts.append(f"{tool}: {top} {_expects(props[top])}.")
+            continue
+        if top == "steps" and isinstance(loc[1], int):
+            n = loc[1] + 1
+            field = nm(loc[2], "") if len(loc) > 2 else ""
+            st = None
+            try:
+                st = (args.get("steps") or [])[loc[1]].get("type")
+            except (AttributeError, IndexError, TypeError, KeyError):
+                pass
+            st = st if isinstance(st, str) and st in _STEP_FIELDS else None
+            if typ == "extra_forbidden":
+                uses = f" - a '{st}' step uses {', '.join(_STEP_FIELDS[st]) or 'no fields'}" \
+                    if st else ""
+                fields = _STEP_FIELDS[st] if st else \
+                    [f for f in WorkflowStep.model_fields if f != "type"]
+                near = _did_you_mean(loc[2] if len(loc) > 2 else None, fields)
+                parts.append(f"step {n} has an unknown field{uses}.{near} See "
+                             f"read_reference('workflow-steps').")
+            elif typ == "missing":
+                parts.append(f"step {n} needs {field or 'a type'}.")
+            elif typ in ("literal_error", "enum") and field:
+                step_props = (WorkflowStep.model_json_schema().get("properties") or {})
+                near = ""
+                if field == "type":
+                    try:
+                        near = _nearest_name((args.get("steps") or [])[loc[1]].get("type"),
+                                             _STEP_FIELDS)
+                    except (AttributeError, IndexError, TypeError, KeyError):
+                        pass
+                parts.append(f"step {n}: {field} {_expects(step_props.get(field))}."
+                             + (f" Did you mean {near}?" if near else ""))
+            else:
+                parts.append(f"step {n}: {field or 'it'} {_ERR_WORDS.get(typ, 'has the wrong type')}.")
+            continue
+        if isinstance(loc[1], str):
+            # A dict's key (it may be client data, never shown) or the member
+            # of a union pydantic tried: one sentence for the parameter.
+            if base.get("type") == "object" and not base.get("properties"):
+                parts.append(f"{tool}: a value in {top} {_ERR_WORDS.get(typ, 'has the wrong type')}.")
+            else:
+                parts.append(f"{tool}: {top} {_expects(props[top])}.")
+            continue
+        idx = next((x for x in loc[1:] if isinstance(x, int)), None)
+        where = f"{top} entry {idx + 1}" if idx is not None else top
+        last = loc[-1]
+        if typ == "extra_forbidden":
+            parts.append(f"{tool}: {where} has an unknown field.")
+        elif typ == "missing":
+            parts.append(f"{tool}: {where} needs {nm(last, 'a field')}.")
+        elif typ == "literal_error":
+            exp = str((err.get("ctx") or {}).get("expected") or "")
+            parts.append(f"{tool}: {where} must be {exp}." if exp and len(exp) < 160
+                         else f"{tool}: {where} isn't one of the allowed values.")
+        else:
+            inner = "a value in " if len(loc) > 2 else ""
+            parts.append(f"{tool}: {inner}{where} {_ERR_WORDS.get(typ, 'has the wrong type')}.")
+    out: list = []
+    for i, p in enumerate(dict.fromkeys(parts)):
+        if i == 0 and not p.startswith(tool):
+            p = f"{tool}: {p}"
+        elif i and p.startswith(f"{tool}: "):
+            p = p[len(tool) + 2:]
+        if out and len(" ".join(out)) + len(p) > 240:
+            rest = len(dict.fromkeys(parts)) - len(out)
+            out.append(f"(+{rest} more)")
+            break
+        out.append(p)
+    text = " ".join(out) or f"{tool}: the arguments don't match its parameters ({takes})."
+    return text if len(text) <= 300 else text[:297] + "..."
+
+
+try:
+    from fastmcp.exceptions import ValidationError as _ArgValidationError
+    from fastmcp.server.middleware import Middleware as _Middleware
+    from fastmcp.tools import ToolResult as _ToolResult
+except Exception:                        # noqa: BLE001 — older fastmcp: no wire middleware
+    _Middleware = None
+
+
+_LISTED_CLASSES: dict = {}
+
+
+def _drop_listed_meta(tool) -> None:
+    """A listed tool copy without fastmcp's own _meta ({"fastmcp": {"tags":
+    []}} on every tool, about 1.2K of tools/list that no client reads): the
+    copy's class becomes a subclass whose to_mcp_tool sends no _meta. A tool
+    that sets meta of its own keeps it."""
+    if getattr(tool, "meta", None) or getattr(tool, "tags", None):
+        return
+    cls = type(tool)
+    sub = _LISTED_CLASSES.get(cls)
+    if sub is None:
+        def to_mcp_tool(self, **overrides):
+            overrides.setdefault("_meta", None)
+            return cls.to_mcp_tool(self, **overrides)
+        sub = type(cls.__name__, (cls,), {"to_mcp_tool": to_mcp_tool, "__module__": __name__})
+        _LISTED_CLASSES[cls] = sub
+    object.__setattr__(tool, "__class__", sub)
+
+
+if _Middleware is not None:
+    class VkWire(_Middleware):
+        """tools/list: no outputSchema, no fastmcp _meta and compact input
+        schemas. tools/call:
+        the argument coercions of _coerce_args, a validation failure in plain
+        words (_arg_error_text), and a successful reply as its text content
+        only — the same JSON was sent a second time as structuredContent."""
+
+        async def on_list_tools(self, context, call_next):
+            tools = await call_next(context)
+            out = []
+            for t in tools:
+                try:
+                    c = t.model_copy(update={"parameters": _compact_schema(t.parameters),
+                                             "output_schema": None})
+                    _drop_listed_meta(c)
+                    out.append(c)
+                except Exception:        # noqa: BLE001 — a tool listed as it was beats none
+                    out.append(t)
+            return out
+
+        async def on_call_tool(self, context, call_next):
+            msg = context.message
+            name = getattr(msg, "name", "") or ""
+            args = msg.arguments if isinstance(getattr(msg, "arguments", None), dict) else {}
+            schema: dict = {}
+            try:
+                tool = await context.fastmcp_context.fastmcp.get_tool(name)
+                schema = getattr(tool, "parameters", None) or {}
+            except Exception:            # noqa: BLE001 — unknown tool: the server says so
+                tool = None
+            if schema and args:
+                fixed = _coerce_args(schema, args)
+                if fixed is not args:
+                    context = context.copy(message=msg.model_copy(update={"arguments": fixed}))
+                    args = fixed
+            try:
+                result = await call_next(context)
+            except _ArgValidationError as e:
+                errors = []
+                try:
+                    cause = e.__cause__
+                    errors = cause.errors(include_url=False) if hasattr(cause, "errors") else []
+                except Exception:        # noqa: BLE001 — the generic sentence then
+                    pass
+                # Through the privacy pipeline like every other error text.
+                raise ToolError(_protect_error(_arg_error_text(name, schema, errors, args),
+                                               name)) from None
+            if isinstance(result, _ToolResult) and not result.is_error \
+                    and result.structured_content is not None:
+                return _ToolResult(content=result.content, meta=result.meta)
+            return result
+
+    mcp.add_middleware(VkWire())
+
+
+class _NoArgValues(logging.Filter):
+    """fastmcp logs a failed argument validation with pydantic's error list,
+    which carries every rejected INPUT value — a password in a batch row, a
+    client's path — to stderr, which a client keeps in its MCP log on disk.
+    The record keeps the tool name only; the caller already got the
+    plain-words reason."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            if str(record.msg).startswith("Invalid arguments for tool"):
+                if isinstance(record.args, tuple) and record.args:
+                    tool = str(record.args[0])
+                else:               # a pre-formatted message: the name is at its start
+                    m = re.match(r"Invalid arguments for tool '([\w.-]{1,64})'", str(record.msg))
+                    tool = m.group(1) if m else "?"
+                record.msg = "Invalid arguments for tool %r (the values are not logged)"
+                record.args = (tool,)
+                record.exc_info = record.exc_text = None
+        except Exception:                # noqa: BLE001 — never drop a record by accident
+            record.msg, record.args = "Invalid arguments for a tool (the values are not logged)", ()
+        return True
+
+
+_ARG_LOG_FILTER = _NoArgValues()
+for _lg in ("fastmcp.server.server", "fastmcp.server"):
+    logging.getLogger(_lg).addFilter(_ARG_LOG_FILTER)
+
+
+
+# ---------------------------------------------------------------------------
 # Create tools
 # ---------------------------------------------------------------------------
-@mcp.tool
+@mcp.tool(annotations=_NEW)
 def create_launch_macro(
-    name: Annotated[str, "Spoken name / voice phrase, e.g. 'Meeting Notes'. Becomes 'open <name>'."],
-    ahk_body: Annotated[Optional[str], "Optional AutoHotkey v2 code to run (top to bottom). "
-                        "The generated file #Includes lib\\_Common.ahk, so its names are "
-                        "taken at top level (see the server instructions). Omit to "
-                        "scaffold a placeholder you fill in later."] = None,
-    opens: Annotated[Optional[str], "No-code alternative to ahk_body: an app, file path, folder "
-                     "path, or https:// URL — VoiceKit writes the macro itself (the same "
-                     "'Open Something' generator the GUI uses). A path may start with "
-                     "%USERPROFILE% or %TEMP%, as responses show them."] = None,
+    name: Annotated[str, "Spoken name without 'open ', e.g. 'Meeting Notes'."],
+    ahk_body: Annotated[Optional[str], "AutoHotkey v2 code, run top to bottom (it #Includes "
+                        "lib\\_Common.ahk). Omit for a placeholder."] = None,
+    opens: Annotated[Optional[str], "Instead of code: an app, file, folder or https:// URL "
+                     "to open."] = None,
 ) -> dict:
-    """Create a launch macro: a standalone script with a Start Menu shortcut, so
-    Voice Access can run it with 'open <name>'. Prefer `opens` for open-a-thing
-    automations (no code); use `ahk_body` for custom steps. The generated script
-    is load-checked; if it fails, nothing is kept. No Voice Access setup needed.
-    An existing name is refused — update_macro / edit_macro change an existing
-    macro's code (returns source_sha256, their expected_sha256).
-
-    A script that acts on the file(s) the user selected in File Explorer should
-    take them like this, so it can be tested on a fixture through
-    run_automation(args=[...]) without touching the user's windows:
-        #Include "%A_ScriptDir%\\..\\lib\\ExplorerSel.ahk"
-        files := A_Args.Length ? A_Args : ExplorerSelectedFiles()
-    ExplorerSelectedFiles() returns full paths from the ACTIVE tab of the
-    front-most Explorer window ([] if none) — insist on the count you need
-    rather than taking files[1] of several.
-
-    To hand a value back to whoever ran it, call VkResult(value) (from
-    lib\\_Common.ahk; text, numbers, Arrays, Maps): run_automation returns
-    each call's value in `result` when it waits on the run, and it is a
-    no-op in a voice run. VkTestMode() is true under run_automation(test=True)
-    — skip the real side effect (sending, moving, deleting) there. Don't use
-    FileAppend(x, "*") as the only output: a voice-launched macro has no
-    stdout."""
+    """Create a launch macro: a script with a Start Menu entry, run by saying 'open <name>'.
+    Give `opens` (no code) or `ahk_body`, not both; it is load-checked and nothing is kept on
+    failure. A taken name is refused: change an existing macro with edit_macro / update_macro.
+    Taking the File Explorer selection, returning values (VkResult), test mode:
+    read_reference('modules')."""
     return _guard(vk.create_launch_macro, name, ahk_body, opens)
 
 
-@mcp.tool
+# One text each for both read tools and both update tools.
+_VERSION_TEXT = "'list', 'previous' or a listed id: a saved earlier version."
+_PART_TEXT = ("'outline', 'N-M' (lines), 'find:<text>' or a function's name; the sha256 "
+              "is still the whole file's.")
+_RESTORE_TEXT = "Instead of new code: 'previous' or a version id to put back."
+_DRAFT_TEXT = "Its draft, which no press runs (enable_module)."
+
+
+@mcp.tool(annotations=_RO)
 def read_macro_source(
-    name: Annotated[str, "The macro to read, e.g. 'Split Pages'."],
-    previous: Annotated[bool, "True = return the version the last update_macro "
-                        "overwrote (the undo path) instead of the current "
-                        "source."] = False,
+    name: Annotated[str, "The macro, e.g. 'Split Pages'."],
+    version: Annotated[Optional[str], _VERSION_TEXT] = None,
+    part: Annotated[Optional[str], _PART_TEXT] = None,
 ) -> dict:
-    """The full source of a macros\\ script — launch macros, hand-written tool
-    scripts (kind 'raw_script' in list_automations), AI-action macros, even
-    workflow stubs (with a note that the steps file is canonical). Debugging a
-    macro used to mean a human opening the file and pasting its 250 lines into
-    chat; this is that, as one call. Read before update_macro / edit_macro so
-    you change what's there instead of rewriting from memory. Also returns
-    'kind', the header-comment 'description' when the script carries one, and
-    source_sha256 — pass it as expected_sha256 to edit_macro / update_macro
-    to have them refuse if someone else changed the file in between."""
-    return _guard(vk.read_macro_source, name, previous)
+    """The full source of a macros\\ script (launch macro, raw_script tool, AI action, or a
+    workflow stub, whose steps file is canonical), with kind and source_sha256 (edit_macro /
+    update_macro's expected_sha256). Read before changing a macro."""
+    return _guard(vk.read_macro_source, name, False, version, part)
 
 
 class SpliceEdit(BaseModel):
-    """One exact-match splice of an edits=[...] batch."""
-    old_string: str = Field(description="Exact text to find — must match exactly once in "
-                                        "the code as the earlier edits of this list left it.")
-    new_string: str = Field(description="The replacement text.")
+    # No docstring or field descriptions: the edits parameter's text says it
+    # all, and this schema is listed under edit_macro and edit_hotkey_module.
+    model_config = ConfigDict(extra="forbid")
+    old_string: str
+    new_string: str
 
 
 def _edits_arg(edits):
@@ -736,296 +1352,169 @@ def _edits_arg(edits):
                                        for e in edits]
 
 
-_EDITS_TEXT = ("Several splices in ONE call, applied in order to the current code — each must "
-               "match exactly once in the code as the earlier ones left it — then one load "
-               "check and one write. Use it for any change that only loads once every part "
-               "is in (a new function and its callers): sent one call at a time, the first "
-               "half fails its check. Pass this OR old_string/new_string, not both. A failure "
-               "names the edit ('Edit 3 of 5: ...') and changes nothing.")
-_SHA_TEXT = ("Optional: the hash you last saw (from the read tool or your last edit/update). "
-             "If the file has changed since — another session edited it — the call is "
-             "refused and nothing changes; read again and redo the change.")
-_SPLICE_OLD = ("Exact text to find in the current code. Must match exactly once — include "
-               "enough surrounding lines to be unique. Whitespace must match exactly.")
+_EDITS_TEXT = ("Or several {old_string, new_string} splices, applied in order with one load "
+               "check (changes that only load together).")
+_SHA_TEXT = "refused if the file changed since."
+_SPLICE_OLD = "Exact text to replace; must match exactly once (whitespace included)."
 
 
-@mcp.tool
+@mcp.tool(annotations=_REPLACE)
 def update_macro(
-    name: Annotated[str, "The existing macro to replace, e.g. 'Split Pages'."],
-    ahk_source: Annotated[str, "The complete new AutoHotkey v2 source for the file. Keep "
-                          "its #Include lines; a name its includes define (e.g. Notify "
-                          "from lib\\_Common.ahk) can't be a top-level variable."],
-    expected_sha256: Annotated[Optional[str], "read_macro_source's source_sha256. " + _SHA_TEXT] = None,
+    name: Annotated[str, "The macro, exactly as listed."],
+    ahk_source: Annotated[Optional[str], "The complete new AutoHotkey v2 file; keep its "
+                          "#Include lines."] = None,
+    expected_sha256: Annotated[Optional[str], "read_macro_source's source_sha256; " + _SHA_TEXT] = None,
+    restore: Annotated[Optional[str], _RESTORE_TEXT] = None,
 ) -> dict:
-    """Replace an existing macro's source in full — the write half of the
-    read/patch loop (read_macro_source is the read half; for one-function
-    fixes prefer edit_macro, which sends only the changed lines). The new
-    source is load-checked as a copy before it replaces the file, so a failure
-    leaves it untouched; the overwritten source is banked (one step deep) and
-    retrievable via read_macro_source(name, previous=True), so an unwanted
-    overwrite stays undoable. Returns the new source_sha256. Refused for
-    VoiceKit's own tools and for generated workflow stubs (their steps file
-    is canonical — use create_workflow)."""
-    return _guard(vk.update_macro, name, ahk_source, expected_sha256=expected_sha256)
+    """Replace a macro's whole source (for a small change prefer edit_macro). Load-checked as
+    a copy first, so a failure changes nothing; the last 10 versions are kept
+    (read_macro_source(version='list')). Refused for VoiceKit's own tools and workflow stubs
+    (use create_workflow)."""
+    return _guard(vk.update_macro, name, ahk_source, expected_sha256=expected_sha256,
+                  restore=restore)
 
 
-@mcp.tool
+@mcp.tool(annotations=_EDIT)
 def edit_macro(
-    name: Annotated[str, "The macro to edit, e.g. 'Split Pages'."],
+    name: Annotated[str, "The macro, exactly as listed."],
     old_string: Annotated[Optional[str], _SPLICE_OLD] = None,
     new_string: Annotated[Optional[str], "The replacement text."] = None,
     edits: Annotated[Optional[list[SpliceEdit]], _EDITS_TEXT] = None,
-    expected_sha256: Annotated[Optional[str], "read_macro_source's source_sha256. " + _SHA_TEXT] = None,
+    expected_sha256: Annotated[Optional[str], "read_macro_source's source_sha256; " + _SHA_TEXT] = None,
 ) -> dict:
-    """Splice-edit a macro in place — same semantics as a file Edit tool, and
-    the cheap way to apply a patch: a session that diagnosed a one-function
-    bug used to end with 'here's the fix, please apply it by hand'. Read the
-    current source with read_macro_source first, then splice — one change
-    (old_string/new_string) or several at once (edits=[...]). The edited text
-    is load-checked as a copy before it replaces the file, so a change that
-    wouldn't load is never written. Returns the new source_sha256. Undo =
-    call again with the two strings swapped (a batch: edits=undo_edits, from
-    the reply). Live on the macro's next run."""
+    """Exact-match splice edit of a macro, like a file Edit tool: old_string/new_string, or
+    edits=[...]; read it with read_macro_source first. Load-checked as a copy first; a change
+    that wouldn't load is never written. Returns source_sha256. Undo: update_macro(name,
+    restore='previous')."""
     return _guard(vk.edit_macro, name, old_string, new_string, edits=_edits_arg(edits),
                   expected_sha256=expected_sha256)
 
 
-@mcp.tool
+@mcp.tool(annotations=_NEW)
 def create_ai_action(
-    name: Annotated[str, "Spoken name, e.g. 'Fix Grammar'. Becomes 'open <name>'."],
-    prompt: Annotated[str, "What the AI should do with the user's selected text, e.g. "
-                      "'Fix the grammar and spelling. Return only the corrected text.'"],
+    name: Annotated[str, "Spoken name without 'open ', e.g. 'Fix Grammar'."],
+    prompt: Annotated[str, "What to do with the selected text, e.g. 'Fix the grammar. Return "
+                      "only the corrected text.'"],
 ) -> dict:
-    """Create an AI text action: a saved prompt with its own voice phrase. The
-    user selects text in any app, says 'open <name>', and the AI's answer types
-    itself in, replacing the selection. Part of VoiceKit's opt-in OpenRouter
-    layer — it runs only once the user has saved an API key in AI Settings;
-    creating the action makes no network calls."""
+    """Create an AI text action: the user selects text anywhere, says 'open <name>', and the
+    AI's answer replaces it. It works once the user has saved an OpenRouter key; creating it
+    calls no network. A taken name is refused."""
     return _guard(vk.create_ai_action, name, prompt)
 
 
-@mcp.tool
+@mcp.tool(annotations=_RO)
 def read_ai_prompt(
-    name: Annotated[str, "The AI action to read, e.g. 'Fix Grammar'."],
+    name: Annotated[str, "The AI action."],
 ) -> dict:
-    """The full current prompt of an AI action (list_automations only shows a
-    120-char preview). Read it before update_ai_prompt when refining a prompt."""
+    """The full prompt of an AI action (list_automations shows a preview)."""
     return _guard(vk.read_ai_prompt, name)
 
 
-@mcp.tool
+@mcp.tool(annotations=_REPLACE)
 def update_ai_prompt(
-    name: Annotated[str, "The AI action to change, e.g. 'Fix Grammar'."],
-    prompt: Annotated[str, "The new prompt text."],
+    name: Annotated[str, "The AI action, exactly as listed."],
+    prompt: Annotated[str, "The new prompt."],
 ) -> dict:
-    """Rewrite an existing AI action's saved prompt (prompts/<Base>.prompt.txt).
-    Takes effect the next time the action runs. Returns the previous prompt so
-    an unwanted overwrite can be undone."""
+    """Replace an AI action's prompt; live on its next run. Returns the previous prompt (only
+    its length when over 3000 characters)."""
     return _guard(vk.update_ai_prompt, name, prompt)
 
 
-@mcp.tool
+@mcp.tool(annotations=_REPLACE)
 def create_hotkey_module(
     name: Annotated[str, "Name / suggested voice phrase, e.g. 'Toggle Timer'."],
-    ahk_body: Annotated[Optional[str], "Optional AutoHotkey v2 code for the hotkey body. "
-                        "An isolated body #Includes lib\\_Common.ahk, so its names "
-                        "(Notify, EnsureDir, Log, ... — see the server instructions) are "
-                        "taken at top level. Omit for a placeholder."] = None,
-    isolate: Annotated[bool, "Run the body in its own process (default, recommended). "
-                       "VoiceKit is one process holding every hotkey and every snippet, "
-                       "and code that crashes hard — a bad ComCall, an unpinned COM "
-                       "vtable — takes all of it down. Isolated bodies can't. Set False "
-                       "ONLY when the module must keep state between presses (a toggle "
-                       "with a variable that has to persist); a separate process starts "
-                       "fresh each time."] = True,
-    key: Annotated[Optional[str], "Ask for a specific Ctrl+Alt+Shift key instead of taking "
-                   "the next free one — a single character, e.g. 'J' or '['. Symbols are "
-                   "allowed: [ ] ; ' , . / - = \\. Must be free (get_bridge_map lists free "
-                   "keys); only honoured when creating, since a replace keeps its existing "
-                   "key. Omit to auto-allocate."] = None,
+    ahk_body: Annotated[Optional[str], "AutoHotkey v2 body (an isolated body #Includes "
+                        "lib\\_Common.ahk). Omit for a placeholder."] = None,
+    isolate: Annotated[bool, "Its own process, so a crash can't take VoiceKit down; False "
+                       "only for state kept between presses."] = True,
+    key: Annotated[Optional[str], "One free key, e.g. 'J' or '[' (get_bridge_map); new "
+                   "modules only. Omit to auto-pick."] = None,
+    draft: Annotated[bool, _DRAFT_TEXT] = False,
 ) -> dict:
-    """Create — or REPLACE — an always-on hotkey module bound to a
-    Ctrl+Alt+Shift+<key>, registered in bridge-map.txt. Reloads VoiceKit so the
-    key is live. Both the key binding and (for an isolated module) the body are
-    load-checked; if either fails, nothing is changed.
-
-    Calling this with an EXISTING name replaces that module in place rather than
-    erroring, the same way create_workflow does — but it wraps ahk_body in a
-    fresh generated header, so it is for regenerating a module from a bare body.
-    To CHANGE an existing module, use edit_hotkey_module (exact-match splices,
-    cheapest) or update_hotkey_module (the whole file read_hotkey_module
-    returned, written verbatim) — feeding read_hotkey_module's output back in
-    here would nest a second generated header inside the first. Do NOT
-    delete-then-recreate, and do not invent a near-identical new name to get
-    around a collision. A replace keeps the module's existing key (its Voice
-    Access pairing was made by hand and can't be recreated by API), adds no
-    duplicate registry lines, and switches its #Include back on if it had been
-    quarantined. The overwritten code is NOT echoed back — a replace reports
-    previous_body_sha256 / length / first lines and banks the full text,
-    retrievable via read_hotkey_module(name, previous=True) if you need to undo.
-    Only a brand-new module returns voice_pairing steps; their last line says
-    how to change the spoken phrase later (in Voice Access: "show voice
-    shortcuts", edit the phrase or add a second one on the same keys) — the
-    key, the module and VoiceKit stay as they are. Returns body_sha256 —
-    pass it as expected_sha256 on the first edit, no read needed.
-
-    isolate=False code is load-checked on its own and then again inside
-    VoiceKit on the reload: if it clashes with something already loaded there
-    (a function or hotkey another file also defines), it is rolled back and the
-    call fails with the load error.
-
-    Long-running bodies should report progress with BodyStatus("<Base>", "msg")
-    from _Common.ahk (generated bodies already include it) — the home window and
-    list_automations surface the latest line. A long LOOP should also check
-    BodyStopRequested("<Base>") each pass so stop_module can end it cleanly.
-
-    A workflow can run an isolated module and WAIT for it (a `module` step):
-    exit code 0 means it worked, so a body should end with ExitApp(1) when it
-    failed — that is what makes the workflow stop instead of carrying on. An
-    uncaught error ends it with exit 3 (no dialog) when a module step started it.
-
-    LIBRARY HELPERS a body can #Include (paths relative to the body file):
-      ..\\..\\lib\\_Common.ahk  — BodyStatus / BodyStatusDone / BodyStopRequested,
-        BodySingleInstance (one instance per module, immune to the launch race
-        #SingleInstance loses), EnsureDir, Notify, Log
-      ..\\..\\lib\\UIA.ahk  — the eyes on modern apps (browsers publish NOTHING
-        over MSAA): UiaFromWindow, UiaFind / UiaFindById / UiaFindEdit (prefer
-        this for form fields — a label and its input share one accessible
-        name), UiaFindAll, UiaWaitFor, UiaName / UiaValue / UiaValueOnly /
-        UiaRect (an OBJECT {x,y,w,h}, or "" for offscreen/virtualized — never
-        a string) / UiaControlType, UiaFocused, UiaClickCenter / UiaClickEl
-        (click for real; UiaInvoke does nothing to many inputs; the click
-        helpers scroll a rect-less target into view and on false say why via
-        an optional &why out-param), UiaScrollIntoView, UiaSetValue,
-        UiaTextPresent, UiaDumpText, UiaDumpTree, UiaTreeFingerprint. Every
-        find (UiaFromWindow, UiaFind*, UiaFindAll*, UiaFindFirst,
-        UiaFindElements) takes a trailing optional &why: "" on success, else
-        why it came back empty (no match after N ms, window gone, the search
-        threw...). A search from a SUB-element can come back with an element
-        outside it in Chrome — UiaFindFirst / UiaFindElements check and fall
-        back to walking (UiaFindFirstWalk); never call ComCall(5/6) raw
-      ..\\..\\lib\\Browser.ahk  — driving a browser through its keyboard UI
-        without the four ways that goes wrong: BrowserEnsureDomain (verify the
-        tab BEFORE typing — this is what stops a query becoming a Google
-        search), BrowserGrabPage (page text, retried when the grab looks like
-        a stranded-omnibox URL), BrowserUrl, BrowserTypeVerified (click, type,
-        read the FIELD back — never press Enter after an unverified type)
-    Full signatures and contracts: read_reference('uia') / ('browser').
-    For a scraping job, start from read_reference("web-scrape") rather than
-    writing the walk/capture/dedupe/resume machinery again.
-
-    By default the code you pass lands in hotkeys/bodies/<Base>.body.ahk and
-    runs as its own process; hotkeys/<Base>.ahk is just the key binding the
-    master loads. That way a crash in your code ends one short-lived process
-    instead of every hotkey and snippet the user owns."""
-    return _guard(vk.create_hotkey_module, name, ahk_body, isolate, key)
+    """Create - or REPLACE, by name - a hotkey module on Ctrl+Alt+Shift+<key>, then reload
+    VoiceKit; everything is load-checked and nothing changes on failure. A replace keeps the
+    key (its Voice Access pairing is made by hand) but re-wraps ahk_body in a new header: to
+    change a module use edit_hotkey_module / update_hotkey_module, never delete-and-recreate
+    or a near-identical name. Helpers, drafts, a workflow's module step:
+    read_reference('modules'); a scraper: read_reference('web-scrape')."""
+    return _guard(vk.create_hotkey_module, name, ahk_body, isolate, key, draft=bool(draft))
 
 
-@mcp.tool
+@mcp.tool(annotations=_RO)
 def read_hotkey_module(
-    name: Annotated[str, "The hotkey module to read, e.g. 'Toggle Timer'."],
-    previous: Annotated[bool, "True = return the version the last replace "
-                        "overwrote (the undo path) instead of the current "
-                        "code."] = False,
+    name: Annotated[str, "The module, e.g. 'Toggle Timer'."],
+    version: Annotated[Optional[str], _VERSION_TEXT + " 'draft': the draft."] = None,
+    part: Annotated[Optional[str], _PART_TEXT] = None,
 ) -> dict:
-    """Return a hotkey module's current code. For an isolated module (the
-    default) this is the body that actually runs — the half holding the steps.
-    Read before changing a module, so you edit what's there instead of
-    rewriting it from memory: then edit_hotkey_module (exact-match splices)
-    or update_hotkey_module (pass the whole changed file back, verbatim). Don't
-    feed this text to create_hotkey_module — that wraps it in a second
-    generated header. body_sha256 is the content hash to pass as
-    expected_sha256 to the edit/update, which then refuses if someone else
-    changed the file in between. previous=True reads the replace-undo
-    snapshot instead — the full text a replace or update no longer echoes
-    back."""
-    return _guard(vk.read_hotkey_module, name, previous)
+    """A hotkey module's code (an isolated module's body file) and body_sha256 for
+    edit/update's expected_sha256. Don't pass it to create_hotkey_module (that nests a second
+    header)."""
+    return _guard(vk.read_hotkey_module, name, False, version, part)
 
 
-@mcp.tool
+@mcp.tool(annotations=_EDIT)
 def edit_hotkey_module(
-    name: Annotated[str, "The hotkey module to edit, e.g. 'Toggle Timer'."],
+    name: Annotated[str, "The module, exactly as listed."],
     old_string: Annotated[Optional[str], _SPLICE_OLD] = None,
     new_string: Annotated[Optional[str], "The replacement text."] = None,
     edits: Annotated[Optional[list[SpliceEdit]], _EDITS_TEXT] = None,
-    expected_sha256: Annotated[Optional[str], "read_hotkey_module's body_sha256. " + _SHA_TEXT] = None,
+    expected_sha256: Annotated[Optional[str], "read_hotkey_module's body_sha256; " + _SHA_TEXT] = None,
+    draft: Annotated[bool, _DRAFT_TEXT] = False,
 ) -> dict:
-    """Splice-edit a hotkey module in place — same semantics as a file Edit
-    tool. This is the cheap way to fix one function: a create_hotkey_module
-    replace resends the whole body, an edit sends only the changed lines.
-    Read the current code with read_hotkey_module first, then splice — one
-    change (old_string/new_string) or several that only load together
-    (edits=[...], one load check). For an isolated module (the default) the
-    change is live immediately — the body runs fresh on each press, no
-    reload. The edited text is load-checked as a copy and only then moved
-    into place, so a press never runs a half-edited or broken file and a
-    typo'd splice never bricks anything. Returns the new body_sha256 (pass it
-    as expected_sha256 next time to catch someone else's edit in between).
-    Undo = call again with the two strings swapped (a batch: edits=undo_edits,
-    from the reply)."""
+    """Exact-match splice edit of a hotkey module (old_string/new_string, or edits=[...]).
+    Load-checked as a copy and swapped in only if it loads; an isolated body is live on its
+    next press. Returns body_sha256. Undo:
+    update_hotkey_module(name, restore='previous')."""
     return _guard(vk.edit_hotkey_module, name, old_string, new_string,
-                  edits=_edits_arg(edits), expected_sha256=expected_sha256)
+                  edits=_edits_arg(edits), expected_sha256=expected_sha256, draft=bool(draft))
 
 
-@mcp.tool
+@mcp.tool(annotations=_REPLACE)
 def update_hotkey_module(
-    name: Annotated[str, "The hotkey module to rewrite, e.g. 'Toggle Timer'."],
-    code: Annotated[str, "The complete new file content (AutoHotkey v2), written "
-                    "verbatim. For an isolated module (the default kind) this "
-                    "replaces the BODY file read_hotkey_module returns — keep its "
-                    "#Include and BodySingleInstance lines, the body needs them. "
-                    "An in-process module's code must still define its registered "
-                    "^!+<key>:: combo."],
-    expected_sha256: Annotated[Optional[str], "read_hotkey_module's body_sha256. " + _SHA_TEXT] = None,
+    name: Annotated[str, "The module, exactly as listed."],
+    code: Annotated[Optional[str], "The complete new file; an isolated body keeps its "
+                    "#Include and BodySingleInstance lines."] = None,
+    expected_sha256: Annotated[Optional[str], "read_hotkey_module's body_sha256; " + _SHA_TEXT] = None,
+    restore: Annotated[Optional[str], _RESTORE_TEXT] = None,
+    draft: Annotated[bool, _DRAFT_TEXT] = False,
 ) -> dict:
-    """Replace a hotkey module's code in full — read_hotkey_module's write
-    half, for rewrites too broad for edit_hotkey_module's splices.
-    Unlike create_hotkey_module (which wraps what you pass in a fresh
-    generated header), nothing is re-wrapped: `code` IS the new file, so
-    read → change → update round-trips exactly (saved as UTF-8 with LF line
-    endings), and passing read_hotkey_module(name, previous=True)'s text back
-    restores the banked version's content. The module's registered
-    Ctrl+Alt+Shift key is always kept; an in-process module's new code must
-    still define that combo — a '^!+<key>::' hotkey line (any modifier order)
-    or a Hotkey("^!+<key>", ...) call, outside a comment — or the write is
-    refused (the Voice Access pairing is hand-made and would silently die).
-    The new code is load-checked as a copy before it replaces the file, so a
-    failure leaves the file untouched; the overwritten file is banked for
-    undo. Returns the new body_sha256. An isolated body is live on the next
-    press with no reload; an in-process module reloads the resident master
-    (and is rolled back if VoiceKit won't load with it)."""
-    return _guard(vk.update_hotkey_module, name, code, expected_sha256=expected_sha256)
+    """Replace a hotkey module's whole file with `code`, verbatim (no header added). Its key is
+    kept; an in-process module's code must still define its ^!+<key> hotkey or the write is
+    refused. Load-checked as a copy first; the last 10 versions are kept."""
+    return _guard(vk.update_hotkey_module, name, code, expected_sha256=expected_sha256,
+                  restore=restore, draft=bool(draft))
 
 
-@mcp.tool
+@mcp.tool(annotations=_REPLACE)
+def enable_module(
+    name: Annotated[str, "The module, exactly as listed."],
+    discard: Annotated[bool, "Delete the draft instead."] = False,
+) -> dict:
+    """Make a module's draft its live body (load-checked; the old body kept as a version)."""
+    return _guard(vk.enable_module, name, bool(discard))
+
+
+@mcp.tool(annotations=_NEW)
 def create_snippet(
-    abbrev: Annotated[str, "Abbreviation to type, e.g. '/addr'. No spaces, colons or backticks."],
-    expansion: Annotated[str, "Text it expands to. May be multiple lines (newlines are preserved)."],
+    abbrev: Annotated[str, "What the user types, e.g. '/addr' - no spaces, colons or "
+                      "backticks."],
+    expansion: Annotated[str, "The text it becomes; newlines are kept."],
 ) -> dict:
-    """Create a text snippet (hotstring): typing the abbreviation expands it.
-    Fully automated — reloads VoiceKit (reload_note says whether it did). The
-    change is load-checked and rolled
-    back if it would break Snippets.ahk."""
+    """Create a text snippet: typing `abbrev` expands to `expansion`. Reloads VoiceKit
+    (reload_status); a change that would break Snippets.ahk is rolled back. An existing
+    abbreviation is refused."""
     return _guard(vk.create_snippet, abbrev, expansion)
 
 
-@mcp.tool
+@mcp.tool(annotations=_REPLACE)
 def create_workflow(
-    name: Annotated[str, "Spoken name, e.g. 'Morning Setup'. Becomes 'open <name>'."],
-    steps: Annotated[list[WorkflowStep], "Ordered steps. See WorkflowStep for the fields per type."],
+    name: Annotated[str, "Spoken name without 'open ', e.g. 'Morning Setup'."],
+    steps: Annotated[list[WorkflowStep], "Ordered steps."],
 ) -> dict:
-    """Create a multi-step workflow (the recorder's output, authored instead of
-    recorded): writes workflows/<Base>.steps.txt, a generated macro stub, and a
-    Start Menu shortcut. Prefer clicking by `element` name over `xy`. An
-    existing workflow of the same name is replaced ('replaced': true) — only
-    its steps and stub change: a companion hotkey (and the Voice Access
-    pairing made by hand for it) is kept, and the result carries it as
-    "hotkey" (e.g. 'Ctrl+Alt+Shift+V'; absent when there is none, as in
-    list_automations). So replace in place — never delete and recreate. The
-    stub is load-checked; if it fails, nothing is changed — a workflow being
-    replaced is put back exactly as it was. Every step is checked first and a
-    bad one is named ('Step N: ...'). Run it by saying 'open <name>'; nothing
-    needs reloading."""
+    """Create a step workflow (what the recorder makes), run by saying 'open <name>'. A
+    same-named workflow is REPLACED in place, keeping its companion hotkey - never delete and
+    recreate. Every step is checked first ('Step N: ...') and nothing changes on failure; step
+    details: read_reference('workflow-steps')."""
     abc = []
     for i, s in enumerate(steps, 1):
         try:
@@ -1040,80 +1529,82 @@ def create_workflow(
 # ---------------------------------------------------------------------------
 # Read tools
 # ---------------------------------------------------------------------------
-@mcp.tool
-def list_automations() -> dict:
-    """List everything VoiceKit knows, with the exact voice phrases: workflows
-    (+ their loop phrase), launch macros, AI actions (+ prompt preview),
-    hotkey modules (+ key combo), snippets (+ expansion), and VoiceKit's own
-    tools. Each launch-macro entry says what KIND it is: 'opens' (a no-code
-    opener, + its target) or 'raw_script' (a hand-written application — its
-    header comment rides along as 'description', and read_macro_source
-    returns its full code). An automation with a companion hotkey (assigned
-    via the home window's Hotkey button, for voice-free triggering) carries it
-    as "hotkey"; such combos are also press_hotkey-able. Use before creating
-    (name collisions) or to find what to run/edit/delete."""
-    return _guard(vk.list_automations)
-
-
-@mcp.tool
-def read_log(
-    log: Annotated[Literal["activity", "errors", "runs"],
-                   "Which log: 'activity' (logs\\created.log — creations, deletions, "
-                   "quarantines, and per-run lines tools write, e.g. Split Pages' "
-                   "'split-pages | <saved> of <pages> | <file>'), 'errors' "
-                   "(logs\\errors.log — uncaught AutoHotkey errors from VoiceKit and "
-                   "every macro/body process, with script name and failing line), or "
-                   "'runs' (logs\\workflow-runs.log — the engine's per-step log)."] = "activity",
-    tail: Annotated[int, "How many lines from the end (default 50, max 500)."] = 50,
-    filter: Annotated[Optional[str], "Case-insensitive substring; applied BEFORE the "
-                      "tail, so filter='split-pages' gives that tool's last N runs "
-                      "however much else happened in between."] = None,
+@mcp.tool(annotations=_RO)
+def list_automations(
+    kind: Annotated[Optional[Literal["workflow", "launch_macro", "ai_action", "hotkey_module",
+                                     "snippet", "tool"]], "One category only."] = None,
+    name_contains: Annotated[Optional[str], "Only names holding this (case ignored)."] = None,
 ) -> dict:
-    """Read the tail of a VoiceKit log — turn 'it keeps crashing' from an
-    interview into one call. A tool that fails at a DIFFERENT point each run
-    (the activity log shows 'died at page 7, then 12, then 4') is the
-    signature of a race; the same failure point every run is a logic bug; and
-    'errors' holds the text of the error popup nobody was at the machine to
-    read. Read-only."""
+    """Everything VoiceKit has, with exact voice phrases: workflows, launch macros ('opens' or 'raw_script'), AI actions, hotkey modules (+ key), snippets, VoiceKit's
+    tools, companion hotkeys, plus VoiceKit's health (as server_info). Check it before creating
+    (names collide) and to find what to run, edit or delete. Each entry's `name` is what every
+    tool takes: a tool that changes or deletes one takes only that name, never the spoken
+    'open <name>' form."""
+    return _guard(vk.list_automations, kind, name_contains)
+
+
+@mcp.tool(annotations=_RO)
+def read_log(
+    log: Annotated[Literal["activity", "errors", "runs"], "Which log."] = "activity",
+    tail: Annotated[int, Field(ge=1, description=f"Lines from the end, 1 or more (max "
+                                                 f"{vk.LOG_TAIL_MAX}).")] = 20,
+    filter: Annotated[Optional[str], "Case-insensitive substring, applied before the "
+                      "tail."] = None,
+) -> dict:
+    """The tail of a VoiceKit log: 'activity' (creations, deletions, quarantines, tools' run
+    lines), 'errors' (uncaught AutoHotkey errors with script and line) or 'runs' (the workflow
+    engine's step log). Repeated lines are folded into one with a count."""
     return _guard(vk.read_log, log, tail, filter)
 
 
-@mcp.tool
+@mcp.tool(annotations=_RO)
 def read_workflow(name: Annotated[str, "Workflow name, e.g. 'Morning Setup'."]) -> dict:
-    """Return a saved workflow's decoded steps (type + params), so you can review
-    or rebuild it, and its `inputs`: what a run asks for up front and a batch
-    row must answer — the ask labels, then every {{Name}} no step sets.
-    `secret_inputs` lists the inputs that are passwords (a name with
-    password, passcode, passphrase or the word PIN): these are asked on the
-    user's screen, masked, and are never passed in, read back or saved. A
-    password's stored suggested answer (an older workflow may hold one) reads
-    (hidden); send it back empty."""
-    return _guard(vk.read_workflow, name)
+    """A workflow's steps (in create_workflow's field shape: change one and send them all back)
+    with `inputs` (what a run asks for; a batch row's keys) and `secret_inputs` (passwords:
+    asked on the user's screen, never passed in)."""
+    res = _guard(vk.read_workflow, name)
+    # Reshaped after _guard (whose privacy pass already ran on the result):
+    # the writer keeps {type,a,b,c} for its own callers.
+    if isinstance(res, dict) and isinstance(res.get("steps"), list):
+        res["steps"] = [_step_for_caller(s) if isinstance(s, dict) else s for s in res["steps"]]
+        notes = []
+        # A password ask can't carry a suggestion (create_workflow refuses
+        # one), so a stored one — shown as (hidden) — is left out of the
+        # step: the steps go back as they are and the next save drops it.
+        dropped = []
+        for i, s in enumerate(res["steps"], 1):
+            if isinstance(s, dict) and s.get("type") == "ask" and not s.get("raw") \
+                    and s.get("suggestion") == vk.SECRET_SHOWN \
+                    and vk.is_secret_input(str(s.get("label", ""))):
+                del s["suggestion"]
+                dropped.append(i)
+        raw = [i for i, s in enumerate(res["steps"], 1) if isinstance(s, dict) and s.get("raw")]
+        if raw:
+            notes.append(f"Step(s) {', '.join(map(str, raw))} can't be shown in "
+                         f"create_workflow's fields (the line was written by hand): "
+                         f"they are shown as their raw a/b/c and must be rewritten "
+                         f"before the steps are sent back.")
+        if dropped:
+            notes.append(f"Step(s) {', '.join(map(str, dropped))}: a password ask has a stored "
+                         f"suggested answer, left out here because a password can't have one; "
+                         f"saving these steps removes it.")
+        if notes:
+            res["steps_note"] = " ".join(notes)
+    return res
 
 
-@mcp.tool
+@mcp.tool(annotations=_RO)
 def get_bridge_map() -> dict:
-    """Show the hotkey bridge registry: existing Ctrl+Alt+Shift+<key> bindings,
-    which keys are still free, and the reserved keys."""
+    """The Ctrl+Alt+Shift key registry: bindings, free keys, reserved keys."""
     return _guard(vk.get_bridge_map)
 
 
-@mcp.tool
+@mcp.tool(annotations=_RO)
 def server_info() -> dict:
-    """Which VoiceKit MCP server you are talking to, and what else is out
-    there: version, install root, the Python running it, this server's pid
-    and start time, whether its code changed on disk since it started (then
-    reconnect it), every other VoiceKit server.py process running, and the
-    client configs that register a VoiceKit server (Claude Code's
-    ~/.claude.json, Claude Desktop's config) with their command paths. Call
-    it when VoiceKit's tools show up twice or one seems missing — each
-    registration starts its own server with its own copy of the tools; the
-    note says which duplicates are in the SAME client (the real problem) and
-    which are just different clients (normal). connected_client is the
-    client of this session (its MCP clientInfo name and version). Tool-name
-    prefixes (mcp__voicekit__..., mcp__remote-devices__voicekit__...) come
-    from the client or a bridge and can change on a reconnect; the names
-    after them are stable — re-list the tools and retry. Read-only."""
+    """VoiceKit's health - whether it is running, safe mode, parked (quarantined) modules and
+    hotkey modules that are not loaded, its last error, install problems: start here when hotkeys or snippets stopped working. Also this
+    server's version, root, pid and stale-code flag, other VoiceKit servers running, and the
+    client configs that register one; call it when tools show up twice or one is missing."""
     return _guard(vk.server_info, connected_client=_connected_client())
 
 
@@ -1138,730 +1629,353 @@ def _connected_client() -> dict | None:
         return None
 
 
-@mcp.tool
+@mcp.tool(annotations=_RO)
 def inspect_focus() -> dict:
-    """What currently has keyboard focus, read over UI Automation: the
-    element's name, control type, value, rect, up to three ancestors, and the
-    window it lives in. Read-only and side-effect-free — call it freely while
-    building or debugging a module that walks focus (e.g. Tab-walking a result
-    grid). The accessible name a FOCUSED element reports often differs from
-    the text you'd copy off the same page, and matching against the copied
-    form is the classic reason a walk silently finds nothing — check here
-    before writing the predicate."""
+    """What has keyboard focus now, over UI Automation: name, type, value, rect, ancestors,
+    window. A focused element's name often differs from the copied text - check before
+    matching on it."""
     return _guard(vk.inspect_focus)
 
 
-@mcp.tool
+@mcp.tool(annotations=_RO)
 def dump_uia_tree(
-    window: Annotated[Optional[str], "Which window: 'ahk_exe chrome.exe', 'ahk_class ...', or "
-                      "a title substring. Omit for the active window."] = None,
-    max_depth: Annotated[int, "How deep into the tree to walk (default 8, max 100). Web "
-                         "forms nest deep — if the result's cut_at_depth is above 0, "
-                         "subtrees were cut off there and a match may be below; raise "
-                         "it."] = 8,
-    name_filter: Annotated[Optional[str], "Case-insensitive substring; only elements whose name "
-                           "contains it are listed. The walk still covers everything, so a match "
-                           "keeps its real indent depth."] = None,
-    max_lines: Annotated[int, "Cap on output lines (default 300, max 2000)."] = 300,
-    root_id: Annotated[Optional[str], "Start the dump at the element with this automation id "
-                       "instead of the whole window (max_depth then counts from it). The "
-                       "result's 'root' names the element used; one that isn't there is an "
-                       "error."] = None,
-    root_name: Annotated[Optional[str], "Start the dump at the first element whose name is "
-                         "exactly this (when there's no automation id to use; with root_id "
-                         "too, the element that has both)."] = None,
-    positions: Annotated[bool, "True: each line ends ' @x,y wxh' (screen pixels) or ' @none' "
-                         "(no rectangle — offscreen or virtualized)."] = False,
-    visible_only: Annotated[bool, "True: list only elements a click could reach — with a "
-                            "rectangle, not IsOffscreen, not clipped away by a scrolling "
-                            "panel or their window, and on a monitor. A line filter like "
-                            "name_filter — the walk, counts and fingerprint are "
-                            "unchanged."] = False,
+    window: Annotated[Optional[str], "'ahk_exe chrome.exe', 'ahk_class ...' or a title "
+                      "substring; omit for the active window."] = None,
+    max_depth: Annotated[int, "Walk depth (max 100); raise it when cut_at_depth > 0."] = 8,
+    name_filter: Annotated[Optional[str], "List only names containing this "
+                           "(case-insensitive); the walk is unchanged."] = None,
+    max_lines: Annotated[int, "Output line cap (max 2000); it cuts the output, not the walk - "
+                         "lower max_depth for a quick look."] = 150,
+    root_id: Annotated[Optional[str], "Start at the element with this automation id."] = None,
+    root_name: Annotated[Optional[str], "Start at the first element named exactly this."] = None,
+    positions: Annotated[bool, "Add ' @x,y wxh' screen rects."] = False,
+    visible_only: Annotated[bool, "List only elements a click could reach."] = False,
+    include_browser_ui: Annotated[bool, "Browser: its tabs and toolbars too (default: the page "
+                                  "only)."] = False,
+    named_only: Annotated[bool, "Drop nameless Pane/Group/Custom lines."] = False,
+    control_types: Annotated[Optional[list[str]], "Only these, e.g. ['Button','Edit']."] = None,
+    start_line: Annotated[int, "A cut dump's next_line, to continue it."] = 1,
+    show: Annotated[Literal["names", "values", "lengths"],
+                    "values: add values; lengths: most names and values as [N chars]."] = "names",
 ) -> dict:
-    """A window's UI Automation tree as an indented text outline — control
-    types, accessible names, automation ids. Read-only and side-effect-free.
-    This answers 'what is actually on screen and what is it called' before you
-    write element names into a workflow or a module's UiaFind calls, instead
-    of guessing from copied page text (the two routinely differ). Browsers
-    expose their whole page here (they publish nothing over MSAA) — but web
-    pages VIRTUALIZE: only content near the viewport is realized, so what's
-    scrolled out of view can be missing from the dump entirely. Scroll and
-    dump again, or navigate to items directly by URL instead of hunting.
-    The result says how complete the walk was: nodes (visited), cut_at_depth
-    (subtrees not shown because max_depth stopped there), budget_hit (the
-    node budget ran out), and a note in plain words whenever something was
-    cut — read it before concluding a name_filter match "isn't there". The
-    fingerprint hashes every visited node (independent of name_filter and
-    max_lines): compare it across calls at the same max_depth to see that
-    the page changed even when the window title didn't — only for a walk
-    that completed: a time_hit walk has none (not reproducible), and with
-    budget_hit it covers only the nodes visited. The walk doesn't stop at
-    max_lines, so an unfiltered dump of a big page can take seconds (up to
-    the 15 s cap); lower max_depth for a quick look. To look at ONE part of
-    a page (a panel, a list, a message) start at it with root_id /
-    root_name, and add positions=True to see where each element sits and
-    visible_only=True to leave out what is scrolled away.
-    Long-run helpers for module bodies live in lib/UIA.ahk — UiaFocused,
-    UiaFind, UiaFindEdit, UiaDumpTree (its &stats carries the same numbers),
-    UiaTreeFingerprint and friends; every find takes an optional &why that
-    says why it came back empty."""
+    """A window's UI Automation tree as an outline, one space per level (type, name,
+    automation id): real element names before a step or UiaFind. Web pages virtualize; read
+    the note (cut_at_depth, budget_hit) before concluding a match isn't there. `fingerprint`
+    hashes every node visited, not the listing: compare it at the same max_depth."""
     return _guard(vk.dump_uia_tree, window, max_depth, name_filter, max_lines,
-                  root_id, root_name, bool(positions), bool(visible_only))
+                  root_id, root_name, bool(positions), bool(visible_only),
+                  bool(include_browser_ui), bool(named_only), control_types, start_line, show)
 
 
 # ---------------------------------------------------------------------------
 # Trigger / delete
 # ---------------------------------------------------------------------------
-@mcp.tool
+@mcp.tool(annotations=_ACT)
 def run_automation(
-    name: Annotated[str, "Any spoken automation: a workflow, launch macro, AI action, "
-                    "or VoiceKit tool — e.g. 'Morning Tabs'. 'loop Morning Tabs' starts "
-                    "the workflow's loop companion (repeats until the user stops it). A "
-                    "workflow that uses the File Explorer selection and renames or moves files "
-                    "is refused without a fixture in args (a plain or test run), its loop is "
-                    "refused even with args, and dry_run=True is allowed when it has no "
-                    "inputs. With "
-                    "test=True or dry_run=True, also an ISOLATED hotkey module's name or "
-                    "phrase: its body runs directly under the shims (press_hotkey runs a "
-                    "module for real)."],
-    wait_seconds: Annotated[int, "0 (default) = fire-and-forget. >0 = wait up to this long "
-                            "for it to finish and report the outcome. " + _CAP_TEXT +
-                            " Longer runs: pass 0 and check back (read_workflow_sheet, "
-                            "list_processes). A run still going when the wait ends keeps "
-                            "running; still_running names its processes."] = 0,
-    args: Annotated[Optional[list[str]], "Optional command-line arguments for the script "
-                    "(its A_Args), one list entry per argument — passed as an argv list, no "
-                    "shell, so spaces and & need no quoting. For a WORKFLOW each must be an "
-                    "existing file or folder (full path; %USERPROFILE%/%TEMP% forms accepted): "
-                    "they replace the File Explorer selection as {{selected_file}} / "
-                    "{{selected_files}}, so a selected-file workflow can be tried on a fixture "
-                    "file. Test on a sample you created under %TEMP%, not a real client file. "
-                    "A raw script decides what its arguments mean; for any script, "
-                    "%USERPROFILE%/%TEMP% forms and privacy tokens (<dir#..>, <file#..>) "
-                    "arrive as the real path. Refused for Workflow "
-                    "Studio and for 'loop <name>'."] = None,
-    test: Annotated[bool, "True = a QUIET test run: MsgBox / TrayTip / InputBox / ToolTip / "
-                    "FileSelect / DirSelect are logged (returned in `dialogs`) instead of "
-                    "shown — MsgBox answers its default button (what Enter would), InputBox "
-                    "and the file/folder pickers are CANCELLED, ToolTip returns a real but "
-                    "invisible window; the macro's own OnError handlers run as on a voice "
-                    "run, and an error none of them handles comes back as `uncaught_error` "
-                    "(exit 3, no dialog, its OnExit callbacks skipped); VkTestMode() is true "
-                    "in the macro (only — not in programs it starts). wait_seconds 0 = wait up to "
-                    "the cap; on timeout the run and everything it started are KILLED. Quiet, "
-                    "NOT sandboxed: Gui windows still appear and real side effects (files, "
-                    "keystrokes, emails) still happen — a workflow's waitfile really waits "
-                    "(within the cap; dry_run returns at once) and renamefile/movefile really "
-                    "act. Refused for loops, Workflow Studio and "
-                    "VoiceKit's own tools, a workflow with inputs (ask steps or a {{Name}} no "
-                    "step sets), a workflow that renames/moves the selected file with no "
-                    "fixture in args, a workflow that renames/moves the file a Wait for a new "
-                    "file step finds in Downloads or a folder outside %TEMP% (a file arriving "
-                    "there would really be renamed — use dry_run=True, or a copy watching a "
-                    "folder under %TEMP%), a macro with a dialog-mode #Warn."] = False,
-    dry_run: Annotated[bool, "True = a DRY run (implies test=True): keystrokes, clicks, mouse "
-                       "moves and control writes (Send/SendText/SendInput..., Click, "
-                       "MouseClick/Drag/Move, ControlSend/Click/SetText/Focus/SetChecked/"
-                       "Choose*/AddItem/DeleteItem/SetEnabled/Show/Hide/Move/SetStyle/"
-                       "ShowDropDown..., EditPaste, MenuSelect) and lib\\UIA.ahk's "
-                       "UiaSetValue / UiaInvoke / UiaFocus are LOGGED instead of performed, returned in order as "
-                       "`actions` (a paste records the clipboard it would paste; a Control* "
-                       "call still throws if its control is missing). For a workflow the "
-                       "typed text is withheld (lengths only). NOT covered: what the script "
-                       "Run()s, its file and clipboard writes, window commands (WinActivate/"
-                       "WinClose...), PostMessage/SendMessage, and COM/DllCall it makes "
-                       "itself — VkDryRun() is true in "
-                       "the script so it can skip those. A workflow's waitfile / renamefile / "
-                       "movefile steps ARE covered (logged as fn + step, nothing waited for, "
-                       "renamed or moved); its capture commands still run. A step that checks an action's "
-                       "effect (a fill's read-back, a wait for a window) sees the screen "
-                       "unchanged and may fail there."] = False,
+    name: Annotated[str, "A workflow, launch macro, AI action or VoiceKit tool. 'loop <name>' "
+                    "starts a workflow's loop, which repeats until the user stops it (Stop "
+                    "Looping / Ctrl+Alt+Shift+X) or a step fails: only when the user asked for "
+                    "one. With test/dry_run also an isolated hotkey module."],
+    wait_seconds: Annotated[int, "0 = start and return (test/dry_run: wait up to the cap); "
+                            ">0 = wait for the outcome; a run still going keeps running. "
+                            + _CAP_TEXT] = 0,
+    args: Annotated[Optional[list[str]], "The script's A_Args, one per entry (no shell). For a "
+                    "workflow each is an existing file standing in for the File Explorer "
+                    "selection: a sample under %TEMP%, never a client file. Refused for "
+                    "loops."] = None,
+    test: Annotated[bool, "Quiet run: dialogs logged as `dialogs` (a MsgBox answers its "
+                    "default button, as Enter would; InputBox and file pickers are cancelled), "
+                    "an uncaught error returned, killed at the cap; VkTestMode() is true. Not a "
+                    "sandbox: Guis appear and files, keys and emails really happen. Refused for "
+                    "loops, VoiceKit tools and workflows with inputs."] = False,
+    dry_run: Annotated[bool, "Quiet run with keys, clicks, control writes and UiaSetValue/"
+                       "Invoke/Focus logged as `actions`, not done. Still real: Run(), file and "
+                       "clipboard writes, window commands, PostMessage/SendMessage, the script's "
+                       "own COM/DllCall calls (VkDryRun() is true so it can skip them), a "
+                       "workflow's capture commands; its file steps are only logged. Refused "
+                       "for a workflow with inputs: preview with run_workflow_batch(rows=..., "
+                       "dry_run=True)."] = False,
+    background: Annotated[bool, "With test/dry_run: a job_id now (read_job: the "
+                          "report)."] = False,
 ) -> dict:
-    """Trigger an automation now — the MCP equivalent of the user saying
-    'open <name>', with the same working directory the voice shortcut uses
-    (the macro's own folder). NOTE: this drives the real desktop (moves
-    windows, types, clicks); a failing workflow step stops with a popup naming
-    it. AI actions act on whatever the user currently has selected/focused.
-    Loop runs repeat until stopped (Stop Looping button / Ctrl+Alt+Shift+X / a
-    failing step; a workflow using {{selected_file}} with several files
-    selected runs once per file and ends) — only start one when the user asked
-    for looping; a loop is refused while another loop or batch is still
-    running (only one runs at a time, and a second launch would cut the first
-    short). A workflow that takes the File Explorer selection and renames or
-    moves files would act on whatever the user has selected, so from here it
-    runs only on a fixture: its loop is refused, and so is a plain or test run
-    without args — pass a sample file under %TEMP% in args (with test=True), or
-    use dry_run=True when it has no inputs; with inputs (which a test run
-    can't answer), test a copy whose inputs are set steps. One that also
-    waits for a new file in Downloads (or outside %TEMP%) is refused a test
-    run too: its copy must watch a folder under %TEMP%. For workflows,
-    waiting (wait_seconds > 0) returns what the run did: ok, outcome, the
-    failing step and why. exit_code is not a success signal.
-
-    Any run it waits on returns `result` — the values the macro passed to
-    VkResult(value) (lib\\_Common.ahk), in order — and its `stdout`
-    (FileAppend(x, "*")) and `stderr` (FileAppend(x, "**")), each when
-    non-empty. The result channel is the launched macro's alone: a macro or
-    program it Run()s inherits the variables but VkResult / VkTestMode
-    ignore them there.
-
-    To TEST without disturbing the user: a fixture file you created under
-    %TEMP% in `args`, test=True, and VkResult in the macro for what to check
-    (VkTestMode() lets it skip a real side effect). test=True returns ok,
-    exit_code, result, dialogs, uncaught_error, stdout, stderr, warnings,
-    load_errors (only when it didn't load: exit 2 with AutoHotkey's load
-    error), timed_out and killed (possibly_left_running: COM servers such as
-    EXCEL.EXE started during a run that timed out, which no kill reaches).
-    What it does NOT cover: custom Gui
-    windows (they still appear), anything the macro Run()s in another
-    process, and real side effects — file writes, keystrokes, clicks and
-    emails still happen; it is quiet, not a sandbox. For a workflow, the
-    engine's own popups are suppressed too (their text is withheld — `run`
-    says what failed; under a test run the engine's failure popup carries
-    only the record-safe reason and the step as written, never resolved
-    paths or filled-in values). A workflow's waitfile really waits (bounded
-    by the call cap) and its renamefile / movefile really rename and move —
-    give them a fixture in args.
-
-    dry_run=True is the same quiet run with the input built-ins replaced
-    (lib\\DryRunShim.ahk): nothing is typed or clicked, and `actions` lists
-    what would have been, in order. It takes an isolated hotkey module's name
-    too — the way to run a body's full sequence without touching a live
-    document. Refused for a module running right now (its single-instance
-    guard would end the test at once and read as a pass) and for an
-    isolate=False module (no script of its own)."""
-    return _guard(vk.run_automation, name, wait_seconds, args, test, dry_run)
+    """Run an automation now, as if the user said 'open <name>' - it drives the real desktop
+    (an AI action acts on the current selection), in the macro's own folder; a failing workflow
+    step stops with a popup on the user's screen. wait_seconds > 0 returns what happened (ok,
+    outcome, failing step, VkResult values, status, alerts, dialog); exit_code is not success.
+    Unfinished: job_id (read_job, stop_job). test / dry_run are quiet runs (rules: read_reference('testing')). A workflow that renames or moves
+    the File Explorer selection runs from here only on a fixture in args or as a dry run; a
+    loop is refused while another loop or batch runs."""
+    return _guard(vk.run_automation, name, wait_seconds, args, test, dry_run, bool(background))
 
 
-@mcp.tool
+@mcp.tool(annotations=_ACT)
 def run_workflow_batch(
-    name: Annotated[str, "The workflow to run, e.g. 'Send Invoice' (with or without a "
-                    "leading 'loop')."],
-    rows: Annotated[Optional[list[dict[str, str]]], "EITHER this or source. One object per "
-                    "run: keys are the workflow's inputs — its ask labels plus every {{Name}} "
-                    "no step sets (case-insensitive; read_workflow lists them as `inputs`), "
-                    "values are that pass's answers. Every row must answer "
-                    "every input except a password (read_workflow's `secret_inputs`), and a row "
-                    "whose answers are all blank is refused. A row that gives a password a "
-                    "value is refused: leave it out — the loop asks for it on screen."] = None,
-    source: Annotated[Optional[str], "EITHER this or rows. Full path to a .csv / .tsv / .txt "
-                      "or .xlsx / .xlsm whose rows feed the passes (%USERPROFILE%\\... and "
-                      "%TEMP%\\... forms are fine). A CSV is read as UTF-8 (BOM or not), else "
-                      "Windows-1252; ',' vs ';' vs tab is detected from the first line holding one. Save an "
-                      "open workbook first — the last SAVED version is what's read. Never "
-                      "written to."] = None,
-    sheet: Annotated[Optional[str], "xlsx only: the tab to read (default: the active tab). "
-                     "cell_range may also carry it, as 'Invoices!A2:C40'."] = None,
-    cell_range: Annotated[Optional[str], "Which cells: 'A2:C40', 'A2:C' (row 2 down to the last "
-                          "used row), 'A:C' (every row). Default: the whole used area. Row "
-                          "numbers are sheet rows (CSV: record numbers)."] = None,
-    header: Annotated[bool, "True (default): the FIRST row of the range holds the column "
-                      "headers. False: no header — map every label with 'col:X' or a "
-                      "number."] = True,
-    columns: Annotated[Optional[dict[str, str | int]], "input (read_workflow's `inputs`) -> source column: a header "
-                       "name (case-insensitive), 'col:C' (a column letter) or a column number "
-                       "(A = 1). Labels left out match a header of the same name."] = None,
-    require: Annotated[Optional[list[str]], "Inputs whose cell must be filled — a row "
-                       "where any is blank is skipped (e.g. ['Amount'])."] = None,
-    skip_if_filled: Annotated[Optional[list[str | int]], "Columns (header, 'col:B' or number) "
-                              "that mark a row as already done — a row with any of them filled "
-                              "is skipped (e.g. ['col:B'] for a 'done' column)."] = None,
-    skip_blank: Annotated[bool, "True (default): skip rows whose mapped cells are all "
-                          "blank."] = True,
-    date_format: Annotated[Optional[str], "xlsx date cells: a strftime pattern, e.g. "
-                           "'%m/%d/%Y'. Default ISO 'YYYY-MM-DD'."] = None,
-    dry_run: Annotated[bool, "True: map, filter and report — including a preview of the "
-                       "first rows' VALUES — and launch nothing. Do this first."] = False,
-    preview_rows: Annotated[int, "How many mapped rows a dry run previews (default 10, "
-                            "max 50)."] = 10,
-    wait_seconds: Annotated[int, "0 (default) = fire-and-forget. >0 = wait up to this long "
-                            "for the whole batch to finish and report the outcome. " +
-                            _CAP_TEXT + " For a longer batch pass 0, then poll "
-                            "read_workflow_sheet: loop_running=False means it's done and any "
-                            "collected values are final."] = 0,
+    name: Annotated[str, "The workflow, e.g. 'Send Invoice'."],
+    rows: Annotated[Optional[list[dict[str, str]]], "Or source: one {input: value} object per "
+                    "pass, for every input in read_workflow's `inputs` except passwords."] = None,
+    source: Annotated[Optional[str], "Or rows: full path to a .csv/.tsv/.txt/.xlsx/.xlsm "
+                      "(last saved version; never written)."] = None,
+    sheet: Annotated[Optional[str], "xlsx tab (default: active)."] = None,
+    cell_range: Annotated[Optional[str], "'A2:C40', 'A2:C' or 'A:C' (default: the used "
+                          "area); may carry 'Tab!'."] = None,
+    header: Annotated[bool, "True: the range's first row is headers. False: map with 'col:X' "
+                      "or numbers."] = True,
+    columns: Annotated[Optional[dict[str, str | int]], "input -> column: header name, 'col:C' "
+                       "or number (A=1). Unmapped inputs match a same-named header."] = None,
+    require: Annotated[Optional[list[str]], "Inputs that must be filled; rows with any blank "
+                       "are skipped."] = None,
+    skip_if_filled: Annotated[Optional[list[str | int]], "Columns that mark a row done "
+                              "(header, 'col:B' or number)."] = None,
+    skip_blank: Annotated[bool, "Skip rows whose mapped cells are all blank."] = True,
+    date_format: Annotated[Optional[str], "xlsx dates as strftime, e.g. '%m/%d/%Y' (default "
+                           "YYYY-MM-DD)."] = None,
+    dry_run: Annotated[bool, "Check the rows (or map and preview a source) and launch "
+                       "nothing."] = False,
+    preview_rows: Annotated[int, "Rows a dry run previews (max 50)."] = 10,
+    wait_seconds: Annotated[int, "0 = start and return (then poll read_workflow_sheet); >0 = "
+                            "wait for the outcome. " + _CAP_TEXT] = 0,
 ) -> dict:
-    """Run a workflow once per row of inputs — the programmatic version of its
-    loop, with no dialogs. Use this for 'do X for each of these' requests:
-    e.g. a personalized message per person, one pass per row. NOTE: this
-    drives the real desktop; the floating Stop Looping bar lets the user end
-    it early, and a failing step stops the batch. Refused while any loop or
-    batch is still running (poll read_workflow_sheet's loop_running first):
-    only one runs at a time, and a second launch would cut the first short.
-    Refused for a workflow that takes the File Explorer selection and
-    renames or moves files: every pass would act on whatever the user has
-    selected (a source dry_run, which launches nothing, is still allowed).
-    Test such a workflow on a fixture instead: run_automation(name,
-    args=[fixture], test=True) — or, when it has inputs (a test run can't
-    answer them), the same call on a copy whose inputs are set steps; when
-    it also waits for a new file in Downloads (or outside %TEMP%), that copy
-    must watch a folder under %TEMP% (without inputs, run_automation(name,
-    dry_run=True) previews the original).
-    The workflow's inputs are its ask labels plus every {{Name}} no step
-    sets — read_workflow returns them as `inputs`.
-
-    PASSWORDS (read_workflow's `secret_inputs`) never go through a batch:
-    the batch is written to a file. Leave them out of `rows`; a source
-    file's password column is never mapped or read (`columns`, `require` or
-    `skip_if_filled` naming one is refused). Before the first row the loop
-    asks the user for the password once, on their screen, and waits for the
-    answer — the reply's `asks_on_screen` names it, so `finished: false`
-    then means it's waiting for the user. Only the workflow's own inputs
-    sheet, which the user fills in by hand, can carry a password per row; the
-    loop reads that column itself, and a dry run's preview shows (hidden)
-    for a filled cell. A workflow whose only input is a password is refused
-    (run its loop instead).
-
-    Rows come from `rows` (objects you pass) OR `source` (a CSV or Excel
-    range). With source, every skip happens before launch, so pass N is the
-    Nth row kept and the reply says which sheet rows ran (pass_rows), which
-    were skipped and why (by row number), which column each label read
-    (columns), the file's source_modified time, and next_cell_range /
-    resume_with for the next call. Example — a 'Send Amount' workflow whose
-    inputs are Amount and Label, fed from an Invoices tab where A = amount,
-    B = a 'done' mark, C = label, headers in row 3:
-      run_workflow_batch('Send Amount', source='%USERPROFILE%\\Documents\\Invoices.xlsx',
-        sheet='Invoices', cell_range='A3:C', columns={'Amount': 'col:A', 'Label': 'col:C'},
-        require=['Amount'], skip_if_filled=['col:B'], dry_run=True)
-    then the same call with dry_run=False. Values: CSV text passes exactly as
-    written (leading zeros kept); an xlsx number is its stored value at
-    Excel's 15-digit precision (1234.5, not 1234.4999…; 7, not 7.0; not the
-    displayed '$1,234.50'), a '00000'-formatted number keeps its zeros, dates
-    are YYYY-MM-DD unless date_format says otherwise, and a cell with an
-    Excel error (#N/A, #REF!, ...) refuses the whole batch naming its row.
-    Only a dry run's preview shows cell values.
-
-    Where collected values (collect steps) land: with the workflow's own
-    inputs sheet as source, beside each row in that sheet; otherwise
-    appended to that sheet as new rows. The source file is never written.
-    Read them back with read_workflow_sheet when the batch is done.
-
-    When you wait for it (wait_seconds > 0) the reply carries what the run
-    actually did, not just that the process ended: ok, outcome, the failing
-    step's number/description/reason, passes done vs planned, and a
-    step-by-step trace. Never read success from exit_code."""
+    """Run a workflow once per row of inputs (its loop, no dialogs) on the real desktop, from
+    `rows` or a CSV/Excel `source`; do dry_run=True first. Refused while a loop or batch runs
+    (read_workflow_sheet's loop_running) and for a workflow that renames/moves the File
+    Explorer selection. Passwords never go in a batch: leave them out and the loop asks on
+    screen (asks_on_screen; finished: false then may mean it waits for the user's answer). Read
+    ok / outcome, never exit_code. Mapping, skips, formats, resume: read_reference('batch')."""
     return _guard(vk.run_workflow_batch, name, rows, wait_seconds, source=source, sheet=sheet,
                   cell_range=cell_range, header=header, columns=columns, require=require,
                   skip_if_filled=skip_if_filled, skip_blank=skip_blank,
                   date_format=date_format, dry_run=dry_run, preview_rows=preview_rows)
 
 
-@mcp.tool
+@mcp.tool(annotations=_RO)
 def read_workflow_sheet(
-    name: Annotated[str, "The workflow whose data to read, e.g. 'Send Invoice'."],
+    name: Annotated[str, "The workflow."],
+    rows: Annotated[int, f"How many of the newest rows of each file (max {vk.SHEET_ROWS_CAP})."] = 50,
 ) -> dict:
-    """Read a workflow's data files: its inputs sheet (ask columns plus any
-    collect columns that runs have filled) and, if present, its results
-    overflow file. This is how collected values get back to you after
-    run_workflow_batch or a user-driven loop. Also returns loop_running —
-    after a fire-and-forget batch, poll this: results are written when the
-    loop ends, so loop_running=False means the data is final.
-
-    Includes last_run (outcome, failing step and reason, passes done) whenever
-    this workflow has a run record, and an empty sheet gets a note that tells
-    never-ran from failed from ran-but-collected-nothing rather than reporting
-    all three the same way.
-
-    Passwords are never shown: a column whose header names one (password,
-    passcode, passphrase or the word PIN) keeps its place in `columns`, but
-    each filled cell reads (hidden) and an empty one stays empty (for a
-    password input, the loop asks for it on screen); each file lists them as
-    `hidden_columns`. That includes a collected value named like one (an
-    'IP PIN' collect step): it stays in the sheet for the user only."""
-    return _guard(vk.read_workflow_sheet, name)
+    """A workflow's inputs sheet (with collected values) and results file, plus loop_running
+    (False = a batch is done) and last_run. Password columns read (hidden)
+    (hidden_columns)."""
+    return _guard(vk.read_workflow_sheet, name, rows)
 
 
-@mcp.tool
+@mcp.tool(annotations=_ACT)
 def run_ahk_snippet(
-    code: Annotated[str, "AutoHotkey v2 code (v1 will not run), executed once top to bottom. "
-                    "lib\\_Common.ahk, lib\\UIA.ahk, lib\\Browser.ahk and lib\\ExplorerSel.ahk "
-                    "are pre-included (UiaFocused, UiaFind, UiaFindEdit, UiaDumpTree, "
-                    "UiaClickCenter, BodyStatus, BrowserEnsureDomain, BrowserGrabPage, "
-                    "BrowserTypeVerified, ExplorerSelectedFiles, ...), and Out(value) is predefined — every Out() line comes back in "
-                    "'output', and it takes ANY value: objects print their properties, so "
-                    "Out(UiaRect(el)) just works. The process exits when the code finishes, "
-                    "so hotkeys/timers/GUIs won't persist. Every pre-included name (Out, "
-                    "Log, Notify, Uia*, Browser*, ...) is taken at top level — `out := 1` "
-                    "won't load; use it inside a function or rename. Quote inside \"...\" "
-                    "as `\" (v1's \"\" won't load), or use single quotes."],
-    timeout_s: Annotated[int, "Kill the snippet — and everything it started — after this "
-                         "many seconds (default 15; 0 = up to the cap). " + _CAP_TEXT +
-                         " A timeout still "
-                         "returns whatever Out() wrote before it, and 'killed' lists the "
-                         "processes ended (a COM server it drove — ComObject('Excel."
-                         "Application') — is started by Windows outside its tree: "
-                         "possibly_left_running names it). To run a PROGRAM (python, git, a CLI) use "
-                         "run_process instead — no cmd /c inside an AHK string; for longer "
-                         "work, run_process(background=True) + read_job."] = 15,
+    code: Annotated[str, "AutoHotkey v2 (not v1). _Common, UIA, Browser and ExplorerSel are "
+                    "included and Out(any) defined; their names are taken at top level. A "
+                    "quote inside \"...\" is `\"."],
+    timeout_s: Annotated[int, "Kill it and all it started after this many seconds (0 = the "
+                         "cap). " + _CAP_TEXT] = 15,
     unmask: Annotated[bool | str | list[str], _UNMASK_TEXT] = False,
-    include_module: Annotated[Optional[str], "A hotkey module's name: its FUNCTIONS and "
-                              "CLASSES are included too (the isolated body, or the module "
-                              "file of an isolate=False module), so you can call them without "
-                              "its startup code running. Everything else in it — top-level "
-                              "statements, hotkeys, labels, directives — becomes a blank line "
-                              "(line numbers stay the real file's; an error in it names the "
-                              "real file and line). Globals its top-level code would set are "
-                              "unset: 'included_module' lists them (unset_globals) — assign "
-                              "them in your code first. Class static initializers still run "
-                              "at load (static_initializers). A_ScriptDir / A_ScriptFullPath / "
-                              "A_ScriptName / A_LineFile in its code are the REAL body's, so a "
-                              "path built from them points where the body's does (a write "
-                              "lands there too); A_WorkingDir is a temp folder. There is no "
-                              "whole-file mode: that would run the automation."] = None,
+    include_module: Annotated[Optional[str], "A hotkey module or macro whose functions and "
+                              "classes to include, without its startup code: its globals start "
+                              "unset, and A_ScriptDir in it is the real script's, so a write "
+                              "lands there (read_reference('modules'))."] = None,
+    background: Annotated[bool, "A job_id now (timeout_s = its lifetime, 0 = 600 s; "
+                          "read_job)."] = False,
 ) -> dict:
-    """Run a one-off AutoHotkey v2 snippet in a throwaway process — diagnostics
-    without the registry. No bridge key, no module file, no Voice Access
-    pairing, nothing to delete afterwards. Use it for probes and experiments:
-    'what window titles exist right now?', 'Tab 5 times and Out() each focused
-    element's name', 'does this UiaFind match anything?'. For the two commonest
-    probes, inspect_focus and dump_uia_tree need no code at all. NOTE: the code
-    really runs on the user's desktop — it can type and click like any module,
-    so keep snippets read-only unless the user asked for action. It runs for
-    at most timeout_s seconds, and that is capped at this server's per-call
-    limit (the number is stated under timeout_s; a larger value is clamped
-    and the reply says so).
-
-    Errors never vanish: an uncaught runtime error exits 3 with the message
-    and failing snippet line in 'output' (in sequence with your Out() lines)
-    and in 'errors'; a syntax error exits 2 with the load error in 'errors'.
-    A name clash or a v1-style "" quote gets a 'Hint:' line naming the cause
-    (e.g. which library defines the name).
-
-    Contracts that bite (from a real session): UiaRect returns an OBJECT
-    {x,y,w,h} on success and "" when the element has no rectangle (offscreen
-    or virtualized) — never a string, so check IsObject() before member
-    access. UiaClickEl / UiaClickCenter / UiaClickName / UiaInvoke scroll a
-    rect-less target into view first (UiaScrollIntoView) and on false name
-    the reason in an optional &why out-param, e.g.
-    UiaClickCenter(hwnd, name, 3000, 0, &why) — check it instead of assuming
-    the click landed. Web pages VIRTUALIZE: only content near the viewport
-    exists in the UIA tree, so a find that misses something 'on the page'
-    means scroll it into view or navigate directly by URL —
-    read_reference('web-scrape') shows the robust pattern. Every UIA /
-    Browser helper with its exact signature and contract:
-    read_reference('uia') / read_reference('browser').
-
-    Privacy: a masked path pasted back INSIDE a quoted string ("%USERPROFILE%
-    \\Documents\\<dir#1c2e>\\<file#3a9f>.pdf") is expanded to the real path on
-    this PC; a token outside a string literal is refused. The output is masked
-    like every response; unmask=[tokens] shows just those names in clear
-    (audited). Masking stops
-    incidental leakage only — text a snippet deliberately Out()s (a document's
-    contents) is sent as is.
-
-    Testing a module's pieces: include_module='Karbon File' plus code that
-    calls one of its functions (read-only ones first) — no copy-and-cut of
-    the body file needed."""
-    return _guard(vk.run_ahk_snippet, code, timeout_s, include_module, _unmask=unmask)
+    """Run throwaway AutoHotkey v2 code once in its own process; every Out(value) line comes
+    back in `output`. It really runs on the user's desktop: keep it read-only unless asked, and
+    use run_process for programs (python, git). A masked path works only inside a quoted
+    string. inspect_focus / dump_uia_tree need no code; signatures: read_reference('uia') /
+    ('browser')."""
+    return _guard(vk.run_ahk_snippet, code, timeout_s, include_module, bool(background),
+                  _unmask=unmask)
 
 
-@mcp.tool
+@mcp.tool(annotations=_ACT)
 def run_process(
-    exe: Annotated[str, "The program: a name found on PATH ('python', 'git', 'ffmpeg') or a "
-                   "full path to an .exe (%USERPROFILE% / %TEMP% forms and privacy tokens "
-                   "accepted). .bat/.cmd/.ps1/.py are refused with the explicit form "
-                   "(e.g. exe='cmd.exe', args=['/d', '/c', 'x.bat'])."],
-    args: Annotated[Optional[list[str]], "Arguments, one list entry per argument — an argv "
-                    "list, NO shell: spaces, quotes and & need no escaping, and nothing is "
-                    "redirected or piped. An argument may span lines (python -c with "
-                    "multi-line code works) — except for cmd.exe, which stops at the first "
-                    "line break. %USERPROFILE%/%TEMP% forms and privacy tokens "
-                    "arrive as the real path."] = None,
-    cwd: Annotated[Optional[str], "Working folder (full path). Default: %TEMP% for a "
-                   "foreground run, the job's own folder for a background job."] = None,
-    timeout_s: Annotated[Optional[int], "Foreground: kill the program and everything it "
-                         "started after this many seconds (default 30; 0 = up to the "
-                         "cap). " + _CAP_TEXT +
-                         " Background: its maximum lifetime (default "
-                         f"{vk.JOB_DEFAULT_LIFETIME_S} s; 0 = no limit)."] = None,
-    stdin: Annotated[Optional[str], "Text fed to its standard input (UTF-8). Default: "
-                     "empty — a program that waits for input gets end-of-file, never a "
-                     "hang."] = None,
-    env: Annotated[Optional[dict[str, Optional[str]]], "Environment variables set (or, with "
-                   "null, removed) on top of this server's environment. Values are never "
-                   "echoed back. PYTHONIOENCODING=utf-8 and PYTHONUNBUFFERED=1 are set "
-                   "unless already present (or named here), so python children print any "
-                   "character and their output reaches read_job / a timed-out reply as "
-                   "it is printed."] = None,
-    background: Annotated[bool, "True: start it as a background JOB and return its job_id at "
-                          "once — read_job polls it, stop_job ends it. For anything that "
-                          f"may take longer than {_CAP} s."] = False,
+    exe: Annotated[str, "On PATH ('python', 'git') or a full .exe path. .bat/.cmd/.ps1/.py: "
+                   "run their interpreter (exe='cmd.exe', args=['/d','/c','x.bat'])."],
+    args: Annotated[Optional[list[str]], "One entry per argument (no shell, no quoting, no "
+                    "pipes); for cmd.exe an entry with a line break is refused."] = None,
+    cwd: Annotated[Optional[str], "Working folder (default %TEMP%)."] = None,
+    timeout_s: Annotated[Optional[int], "Kill after this many seconds (default 30; 0 = the "
+                         "cap). " + _CAP_TEXT + " Background: its lifetime (0 = none)."] = None,
+    stdin: Annotated[Optional[str], "Text for standard input (default: none, EOF)."] = None,
+    env: Annotated[Optional[dict[str, Optional[str]]], "Variables to set (null removes); "
+                   "never echoed back."] = None,
+    background: Annotated[bool, f"True: a background job, for anything over {_CAP} s."] = False,
     unmask: Annotated[bool | str | list[str], _UNMASK_TEXT] = False,
 ) -> dict:
-    """Run a program directly and get its exit code, stdout and stderr — no
-    shell, no AutoHotkey, no quoting layers. Use this instead of a
-    run_ahk_snippet that wraps 'cmd /c python ...' in an AHK string.
-
-    Foreground (default): blocks until it exits or timeout_s, then returns
-    exit_code, stdout, stderr (decoded: UTF-8, else the console code page;
-    line endings as \\n; each capped at 100 KB — the first and last 50 KB
-    around a '... N bytes omitted ...' line, with *_truncated saying so),
-    timed_out, killed (pid + image of every process ended) and duration_s.
-    It runs hidden in a Windows job object: on a timeout — or when the
-    request is cancelled — the program AND every process it started are
-    ended (no orphan left holding a log file open), and so is anything it
-    leaves running when it exits. NOT reached: a COM server it drives
-    (Excel.Application from win32com, New-Object -ComObject) or an app it
-    hands work to through the shell — Windows starts those itself, outside
-    the job. After a timeout such COM servers are listed in
-    possibly_left_running (never killed: one could be the user's); check
-    list_processes before re-running on the same file. Start something
-    meant to keep running with background=True.
-
-    Background: returns job_id immediately; stdout/stderr go to files in
-    %TEMP%\\VoiceKit\\jobs\\<id>\\. read_job(job_id) gives its state, exit
-    code and output tails; stop_job ends its whole tree. A job outlives this
-    server (then its exit code is unknown); timeout_s is its maximum
-    lifetime. Finished job folders are pruned after 7 days (at most 50 kept).
-
-    Output is masked like every response (paths under the profile become
-    tokens); unmask=[tokens] shows just those names in clear (audited). This
-    runs real programs with the user's privileges — it is as
-    powerful as run_ahk_snippet."""
+    """Run a program directly - no shell, no AHK quoting - and get exit_code, stdout, stderr. A
+    timeout or cancel ends it and everything it started (not COM servers it drives:
+    possibly_left_running). background=True returns a job_id at once (read_job / stop_job).
+    Runs with the user's privileges. More: read_reference('processes')."""
     return _guard(vk.run_process, exe, args, cwd, timeout_s, stdin, env, bool(background),
                   _unmask=unmask)
 
 
-@mcp.tool
+@mcp.tool(annotations=_RO)
 def read_job(
-    job_id: Annotated[Optional[str], "A job_id from run_process(background=True). Omit to "
-                      "list every job (id, program, state, exit code, start, duration)."] = None,
-    tail_lines: Annotated[int, "How many of the last stdout/stderr lines to return "
-                          "(default 50, max 500)."] = 50,
+    job_id: Annotated[Optional[str], "A job_id from a run or background start; omit to list "
+                      "them."] = None,
+    tail_lines: Annotated[int, "Last lines of stdout/stderr (max 500)."] = 50,
     unmask: Annotated[bool | str | list[str], _UNMASK_TEXT] = False,
 ) -> dict:
-    """A background job's state — running / exited / killed (its lifetime
-    ran out) / stopped — its exit code, duration, the tail of its stdout and
-    stderr with their sizes, and any processes it left running after it
-    exited. Poll this instead of blocking: it returns at once. A job started
-    before this server restarted still shows its output, but its exit code
-    can't be known (the reply says so). Read-only."""
+    """A job's or run's state (running/exited/killed/stopped), exit code, output tails, a
+    run's results/status/alerts/dialog or finished report; omit job_id to list.
+    Returns at once - poll it."""
     return _guard(vk.read_job, job_id, tail_lines, _unmask=unmask)
 
 
-@mcp.tool
+@mcp.tool(annotations=_REPLACE)
 def stop_job(
-    job_id: Annotated[str, "The job to stop (from run_process(background=True) or read_job)."],
-    grace_s: Annotated[int, "Seconds to wait for it to finish on its own first (default 0 = "
-                       "stop now). " + _CAP_TEXT] = 0,
+    job_id: Annotated[str, "The job."],
+    grace_s: Annotated[int, "Seconds to let it finish first. " + _CAP_TEXT] = 0,
 ) -> dict:
-    """End a background job and everything it started (its whole process
-    tree, through the Windows job object it runs in) and report what was
-    killed (pid + image). Also ends processes a finished job left running.
-    After a server restart it falls back to taskkill /T from the job's pid
-    (checked against the process's start time, so a reused pid is never
-    hit)."""
+    """End a background job's whole process tree (and what a finished job left running);
+    reports what was killed. A run: grace_s asks it to close first; only its own AutoHotkey scripts
+    end (left_running: the rest)."""
     return _guard(vk.stop_job, job_id, grace_s)
 
 
-@mcp.tool
+@mcp.tool(annotations=_ENV)
 def ensure_python_env(
-    env: Annotated[str, "A short name for the environment, e.g. 'pdf' — letters, digits, "
-                   "'_', '-', '.'. It is the folder tools\\python\\<env>\\ in the VoiceKit "
-                   "folder, and what a body passes to VkPythonExe(env)."],
-    packages: Annotated[Optional[list[str]], "Requirement specs to have installed: a package "
-                        "name with optional [extras] and version specifiers — 'pypdf', "
-                        "'pypdf>=5', 'requests[socks]==2.32.3'. URLs, file paths, VCS links, "
-                        "markers and pip options are refused. Omit to just make the "
-                        "environment."] = None,
-    upgrade: Annotated[bool, "True: pip install --upgrade even what is already satisfied "
-                       "(needs the network; never read-only)."] = False,
-    wait_s: Annotated[Optional[int], "How long to wait for an install before handing it back "
-                      "as a background job (default and 0: as long as the cap allows). " +
-                      _CAP_TEXT] = None,
+    env: Annotated[str, "Short name: letters, digits, _ - ."],
+    packages: Annotated[Optional[list[str]], "Specs like 'pypdf>=5' or 'requests[socks]==2.32.3' "
+                        "(no URLs, paths or pip options)."] = None,
+    upgrade: Annotated[bool, "True: pip install --upgrade."] = False,
+    wait_s: Annotated[Optional[int], "Wait this long before handing the install back as a job "
+                      "(default: the cap). " + _CAP_TEXT] = None,
 ) -> dict:
-    """Give a hotkey module Python packages without touching VoiceKit's own
-    Python: makes (or reuses) a virtual environment at
-    <VoiceKit>\\tools\\python\\<env>\\ from the base interpreter this server
-    runs on, and pip-installs the given specs into it. Returns python (the
-    environment's python.exe), installed (name==version of each requested
-    package), ok / state ('ready', 'installing', 'incomplete', 'failed') and
-    how_to_use — AutoHotkey for a body: py := VkPythonExe('<env>')
-    (lib\\_Common.ahk; "" when the environment is missing) then RunWait the
-    script with it. Read-only when everything is already satisfied (one
-    check, no pip). An install runs as a background job: if it outlasts the
-    wait the reply carries job_id — read_job shows pip's progress, stop_job
-    cancels it, and calling again afterwards only checks. Installing runs
-    code from the package index with the user's privileges — install only
-    what the user's task needs."""
+    """Make or reuse a Python venv at tools\\python\\<env>\\ for a hotkey module and
+    pip-install packages; a body runs it with VkPythonExe('<env>'). A long install continues
+    as a job (job_id: read_job). It runs package-index code with the user's privileges:
+    install only what the task needs."""
     return _guard(vk.ensure_python_env, env, packages, bool(upgrade), wait_s)
 
 
-@mcp.tool
+@mcp.tool(annotations=_RO)
 def list_processes(
-    name: Annotated[Optional[str], "Only processes whose image name contains this "
-                    "(case-insensitive), e.g. 'python' or 'excel'. Omit for all."] = None,
-    include_command_line: Annotated[bool, "Include each command line (default True; capped "
-                                    "at 2000 characters each)."] = True,
-    max_rows: Annotated[int, "Cap on rows returned (default 200, max 2000); VoiceKit's own "
-                        "processes are listed first."] = 200,
+    name: Annotated[Optional[str], "Image name contains this (case-insensitive)."] = None,
+    include_command_line: Annotated[Optional[bool], "Command lines: omit for VoiceKit's own "
+                                    "rows only; true for every row, false for none."] = None,
+    max_rows: Annotated[int, "Row cap (max 2000)."] = 50,
 ) -> dict:
-    """Running processes with pid, parent pid, image, start time and command
-    line — and a 'voicekit' tag on VoiceKit's own: 'this MCP server',
-    'VoiceKit MCP server (other instance)', 'VoiceKit master', 'module body
-    <name>', 'macro <name>', 'loop <name>', 'job <id>', 'snippet',
-    'run_process'. Note that 'python.exe' includes this MCP server itself:
-    to know whether YOUR program is still running, check its pid (or
-    read_job), never ProcessExist('python.exe'). Read-only."""
+    """Running processes (pid, parent, image, start) with VoiceKit's own tagged; without
+    name= only VoiceKit's own are listed and the rest counted. python.exe includes this
+    server: track your program by pid, not by name."""
     return _guard(vk.list_processes, name, include_command_line, max_rows)
 
 
-@mcp.tool
+@mcp.tool(annotations=_REVEAL)
 def reveal(
-    token: Annotated[str, "A privacy token exactly as a response showed it — '<file#3a9f>', "
-                     "'<dir#1c2e>' — or a whole masked path "
-                     "('%USERPROFILE%\\Documents\\<dir#1c2e>\\<file#3a9f>.pdf')."],
+    token: Annotated[str, "'<file#3a9f>', '<dir#1c2e>' or a whole masked path."],
 ) -> dict:
-    """The real file/folder name behind a privacy token (WP9). Masking is on by
-    default: names under the user's profile show as <dir#..>/<file#..> tokens
-    because on a PC that handles client files they are often client names.
-    You rarely need this — pass tokens back as-is wherever a tool acts on a path or value (they're
-    expanded locally). Call reveal only when you must read the name itself
-    (e.g. to tell the user which file failed). To read a name where it
-    appears in a run's output instead, pass unmask=['<file#..>'] to
-    run_ahk_snippet / run_process / read_job: only the tokens you list are
-    shown in clear (a blanket unmask=True is refused unless the user allowed
-    it in logs\\settings.ini). To learn whether a masked path still exists,
-    use check_path — it reveals nothing. Every reveal is logged locally
-    (token and time, never the name). <ssn#..>/<ein#..> (strict mode) are
-    one-way and refused. Read-only."""
+    """The real name behind a privacy token or masked path (logged locally). Rarely needed -
+    tools take masked paths as shown; use it only to read or tell the user a name, and
+    check_path to test existence."""
     return _guard(vk.reveal, token)
 
 
-@mcp.tool
+@mcp.tool(annotations=_RO)
 def check_path(
-    path: Annotated[str, "A path exactly as a response showed it — %USERPROFILE% / %TEMP% "
-                    "forms and privacy tokens welcome ('%USERPROFILE%\\Documents\\<dir#1c2e>"
-                    "\\<file#3a9f>.pdf'); surrounding quotes are stripped."],
+    path: Annotated[str, "A path exactly as a response showed it."],
 ) -> dict:
-    """Does this (possibly masked) path exist — without revealing any name?
-    Returns exists, kind ('file' / 'dir' / 'missing', or 'unresolved' when a
-    token in it won't expand), size and modified for a file, items for a
-    folder (counted up to 10 000), and tokens_resolved / unknown_tokens. That
-    splits the two cases a bare "doesn't exist" can't: a token this PC never
-    issued (unknown_tokens lists it — re-read the listing that showed the
-    path) versus a path that expanded fine but has nothing there (moved,
-    renamed, deleted) — then deepest_existing is the longest part that still
-    exists and missing_part the first part that doesn't (the last segment
-    of the masked missing_path, so masked even when it is short or
-    all digits). Read-only; not audited (nothing is revealed)."""
+    """Does a (possibly masked) path exist? kind file/dir/missing/unresolved, size or item
+    count, and for a missing path the deepest part that exists - revealing no name."""
     return _guard(vk.check_path, path)
 
 
-@mcp.tool
+@mcp.tool(annotations=_ACT)
 def press_hotkey(
-    name_or_key: Annotated[str, "A hotkey module's voice phrase ('Toggle Timer'), its "
-                           "file base ('ToggleTimer'), its bare key ('A', or a symbol "
-                           "like '['), or — for a companion hotkey — the name of the "
-                           "automation list_automations shows it under ('Record My "
-                           "Steps')."],
+    name_or_key: Annotated[str, "Voice phrase ('Toggle Timer'), file base, bare key ('A'), or "
+                           "the automation a companion hotkey belongs to."],
 ) -> dict:
-    """Trigger an always-on hotkey module by synthesizing its registered
-    Ctrl+Alt+Shift combo (only combos in bridge-map.txt can be pressed, and
-    the key must be one character of VoiceKit's key pool — letters, digits
-    and a few measured-safe symbols). Requires the resident VoiceKit master to
-    be running. Refused for the companion hotkey of a workflow that uses the
-    File Explorer selection and renames or moves files: pressed from here it
-    would act on whatever the user has selected."""
+    """Press a hotkey module's combo (or an automation's companion hotkey) for real; it starts
+    the module and returns, and needs VoiceKit running. Refused for the companion hotkey of a
+    workflow that renames/moves the File Explorer selection. Test a body quietly with
+    run_automation(test/dry_run)."""
     return _guard(vk.press_hotkey, name_or_key)
 
 
-@mcp.tool
+@mcp.tool(annotations=_RO)
 def read_reference(
-    name: Annotated[Optional[str], "A worked example ('web-scrape') or a library's "
-                    "function reference — signatures and return values ('uia', "
-                    "'browser'). Omit for the catalogue."] = None,
+    name: Annotated[Optional[str], "The topic, e.g. 'workflow-steps' or 'uia'."] = None,
+    find: Annotated[Optional[str], "Only the parts of the topic that mention this "
+                    "(case-insensitive)."] = None,
+    brief: Annotated[bool, "One line per function, or a guide's headings."] = False,
 ) -> dict:
-    """Worked example code to copy, or a library's function reference
-    (signatures and return values).
-
-    'uia' / 'browser': every function lib\\UIA.ahk / lib\\Browser.ahk defines
-    — the signature exactly as written (optional params with their defaults,
-    &why / &stats out-params), a '->' line under it saying what it returns
-    (including the empty / failure value — "" / 0 / false / an empty array —
-    and what each &out-param holds), and the comment above it, in file order, under
-    a short preamble of the rules that hold for all of them (own-process rule,
-    nothing throws, UiaRect's object, search from the window root). Generated
-    from the source on each read, so it matches this install — read it
-    instead of probing for names with run_ahk_snippet.
-
-    'web-scrape': start here for a 'scrape a website' request instead of
-    writing a body from scratch — a complete, load-checked scraper body:
-    search term, keyboard walk of the results, background-tab capture, dedupe
-    file, resumable queue, varied pacing, and a stop the user (Esc) or
-    stop_module can trigger. Every guard in it is there because its absence
-    cost a real failed run. Copy it into hotkeys/bodies/<Base>.body.ahk and
-    edit the CONFIGURE ME block; its #Include paths are already correct for
-    that folder."""
-    return _guard(vk.read_reference, name or "")
+    """On-demand reference: guides workflow-steps, testing, batch, modules, privacy, processes;
+    libraries uia, browser, common, excel (signatures generated from the source); examples
+    web-scrape, web-table; instructions (this session's). Omit `name` for the catalogue."""
+    return _guard(vk.read_reference, name or "", find or "", bool(brief))
 
 
-@mcp.tool
+@mcp.tool(annotations=_RO)
 def read_module_status(
-    name: Annotated[str, "The hotkey module to ask about, e.g. 'Web Scrape'."],
+    name: Annotated[str, "The module."],
 ) -> dict:
-    """Is this module's body still going, and how far in? Joins the two halves
-    that answer it — the latest BodyStatus line it published (with how long
-    ago) and whether its process is actually alive — because either alone
-    misleads: a fresh-looking line from a body that died hours ago reads as
-    progress, and a running body with no line reads as nothing happening. Poll
-    this instead of scheduling something to notice a long run finishing.
-    A body that is alive but sitting on a dialog — AutoHotkey's error dialog
-    above all, the usual cause of 'the hotkey hung': every press of its key is
-    ignored meanwhile — carries 'dialog' {title, text, kind, failing_line} and
-    a note saying so; stop_module ends it. Read-only."""
+    """Is a module's body still running, and how far in: its last BodyStatus line (with age)
+    joined with whether its process is alive; a body stuck on a dialog carries `dialog`
+    (stop_module ends it)."""
     return _guard(vk.read_module_status, name)
 
 
-@mcp.tool
+@mcp.tool(annotations=_RO)
 def list_running() -> dict:
-    """Which isolated module bodies are executing right now — name, pid, start
-    time, how long, and the latest BodyStatus line each has published. The
-    lifecycle view: press_hotkey starts a body, this shows it running,
-    stop_module ends it. A long harvest that died shows up by being ABSENT
-    here while its status line in list_automations goes stale. A body alive
-    but sitting on a dialog (an error dialog above all — its key is ignored
-    meanwhile) carries 'dialog' and the top note names it. Read-only."""
+    """Isolated module bodies running now: name, pid, runtime, last BodyStatus line, and any
+    dialog one is stuck on; runs: MCP launches still going."""
     return _guard(vk.list_running)
 
 
-@mcp.tool
+@mcp.tool(annotations=_REPLACE)
 def stop_module(
-    name: Annotated[str, "The hotkey module whose running body to stop, e.g. "
-                    "'Web Scrape'."],
-    grace_s: Annotated[int, "Seconds to wait for a graceful exit before force-killing "
-                       "(default 5; 0 = kill immediately). " + _CAP_TEXT + " Less the ~10 s "
-                       "the call spends around the wait (process scans, the post-kill wait), "
-                       "so the whole call stays inside the cap — grace_capped says when "
-                       "it was clamped."] = 5,
+    name: Annotated[str, "The module, exactly as listed."],
+    grace_s: Annotated[int, "Seconds to wait for a clean exit (0 = kill now). " + _CAP_TEXT] = 5,
 ) -> dict:
-    """Stop a module's running body process. Graceful first: drops the stop
-    flag that BodyStopRequested() (lib/_Common.ahk) consumes — a body that
-    checks it each loop pass finishes the item in hand and exits cleanly —
-    then force-kills whatever is still alive after grace_s. Scoped to the
-    named module's own PIDs, never a name-pattern kill. list_running shows
-    what can be stopped; the flag is cleaned up in every path so a stop can
-    never leak into the module's next run. A process this server may not end
-    (e.g. one running elevated) is reported as stopped=False with
-    still_running, never as stopped; a pid this server couldn't even open is
-    listed in could_not_open, and a stop involving one is never "graceful"
-    (how="exited" when it went away — whether it saw the flag can't be told)."""
+    """Stop a module's running body: set the flag BodyStopRequested() reads, then kill its own
+    pids after grace_s. Reports stopped, or still_running."""
     return _guard(vk.stop_module, name, grace_s)
 
 
-@mcp.tool
+@mcp.tool(annotations=_REPLACE)
 def delete_automation(
-    name: Annotated[str, "Name of the automation (for snippets, the abbreviation)."],
-    type: Annotated[Literal["launch_macro", "workflow", "hotkey_module", "snippet", "ai_action"],
-                    "Which kind to delete."],
+    name: Annotated[str, "Its name exactly as list_automations shows it (a snippet: its "
+                         "abbreviation); 'open <name>' is refused with the name to pass."],
+    type: Annotated[Optional[Literal["launch_macro", "workflow", "hotkey_module", "snippet",
+                                     "ai_action"]],
+                    "Which kind; omit it when the name is one kind only."] = None,
+    confirm: Annotated[bool, "True once the user agreed, where settings ask to confirm."] = False,
 ) -> dict:
-    """Delete an automation and its artifacts (script/steps file, generated stub,
-    prompt file, Start Menu shortcuts, index/bridge-map/snippet line, and any
-    companion hotkey the user assigned in the home window). Destructive.
-    VoiceKit's own tools can't be deleted; a macro without the 'Workflow Studio'
-    marker is only removed via type='launch_macro' (or 'ai_action' if it has a
-    prompt file)."""
-    return _guard(vk.delete_automation, name, type)
+    """Delete an automation with its files, shortcuts, registry lines and companion hotkey (its
+    code is kept 30 days: kept_copy). To change one, edit or replace it instead: a hotkey
+    module's Voice Access pairing can't be recreated. VoiceKit's own tools can't be deleted."""
+    return _guard(vk.delete_automation, name, type, bool(confirm))
+
+
+def _log_start() -> None:
+    """One line at start: versions, root, and whether AutoHotkey was found."""
+    try:
+        from importlib.metadata import version as _ver
+        try:
+            mcp_ver = _ver("mcp")
+        except Exception:               # noqa: BLE001
+            mcp_ver = "unknown"
+        _LOG.info("start: python %s, fastmcp %s, mcp %s, root %s, AutoHotkey %s, pid %s",
+                  sys.version.split()[0], getattr(fastmcp, "__version__", "unknown"), mcp_ver,
+                  vk.REPO_ROOT, "found" if os.path.isfile(str(vk.AHK_EXE)) else
+                  f"missing at {vk.AHK_EXE}", os.getpid())
+    except Exception:                   # noqa: BLE001 — logging never stops the server
+        pass
+
+
+def main() -> None:
+    _setup_file_log()
+    _log_start()
+    try:
+        params = inspect.signature(mcp.run).parameters
+    except (TypeError, ValueError):
+        params = {}
+    try:
+        if "show_banner" in params:
+            mcp.run(show_banner=False)
+        else:
+            mcp.run()
+    except Exception:                   # noqa: BLE001
+        _LOG.exception("the server stopped with an error")
+        raise
 
 
 if __name__ == "__main__":
-    mcp.run()
+    main()

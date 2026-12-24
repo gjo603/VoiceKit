@@ -49,6 +49,33 @@ if exist "%HERE%\.git" goto :keep
 choice /C YN /M "  Delete that folder and everything in it too"
 if errorlevel 2 goto :keep
 
+rem Take VoiceKit out of Claude Desktop and Claude Code first, so neither is
+rem left starting a python.exe that is about to be deleted. Only entries
+rem that point at THIS folder are removed; another copy's are left alone.
+rem connect_claude.py needs only the standard library, so when the folder's
+rem own Python can't run (the Python it was made from is gone) any Python 3
+rem will do. It exits 0 or 1; any other code means that Python didn't run.
+if not exist "%HERE%\mcp\connect_claude.py" goto :unregistered
+echo.
+echo  Disconnecting VoiceKit from Claude...
+set "CCRC=none"
+if exist "%HERE%\mcp\.venv\Scripts\python.exe" call :disconnect "%HERE%\mcp\.venv\Scripts\python.exe"
+if "%CCRC%"=="none" call :disconnect py -3
+if "%CCRC%"=="none" call :disconnect python
+if "%CCRC%"=="none" goto :noremove
+if "%CCRC%"=="1" echo  Some of it couldn't be disconnected - see the lines above.
+echo.
+pause
+goto :unregistered
+:noremove
+echo  No Python could run the disconnect, so Claude may still list VoiceKit.
+echo  To remove it there: in Claude Desktop open Settings, then Developer, then
+echo  Edit Config, and delete the "voicekit" entry; for Claude Code, run:
+echo    claude mcp remove voicekit --scope user
+echo.
+pause
+:unregistered
+
 rem The folder's own Python helpers (the optional Claude connection, a
 rem module's tools) would hold files open and leave the delete half done.
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$h = $env:VK_HERE.ToLower() + '\'; Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'python*.exe' -and $_.ExecutablePath -and $_.ExecutablePath.ToLower().StartsWith($h) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }" >nul 2>&1
@@ -65,8 +92,24 @@ echo.
 echo  Kept. Delete the folder yourself whenever you like; to reinstall,
 echo  run the VoiceKit installer again - what you made will still be there.
 echo  (Voice Access shortcuts you paired by hand are removed in Voice Access.)
+if exist "%HERE%\mcp\.venv\" goto :keepclaude
 echo.
 pause
+exit /b 0
+:keepclaude
+echo  Claude stays connected to this folder's VoiceKit tools. To disconnect it:
+echo    "%HERE%\mcp\.venv\Scripts\python.exe" "%HERE%\mcp\connect_claude.py" --remove
+echo.
+pause
+exit /b 0
+
+rem Runs connect_claude.py --remove with the Python given (one or more words)
+rem and sets CCRC to its exit code when it ran (0 or 1), else leaves "none".
+:disconnect
+%* "%HERE%\mcp\connect_claude.py" --remove
+set "RRC=%ERRORLEVEL%"
+if "%RRC%"=="0" set "CCRC=0"
+if "%RRC%"=="1" set "CCRC=1"
 exit /b 0
 
 :cancel

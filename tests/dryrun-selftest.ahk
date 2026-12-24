@@ -24,6 +24,8 @@ TestBegin("dryrun-selftest")
 
 ; ---------- 1. no shim: the hooks do nothing -------------------------------
 Check("VkDryRun() is false without the shim", VkDryRun() = false)
+Check('VkDryRun("...") is false without the shim too (and has nothing to log to)',
+    VkDryRun("Summary rows 33-42, 10 lines") = false)
 Check("UiaDryRun is a no-op without the shim", UiaDryRun("UiaFocus", "") = false)
 
 hwnd := TargetLaunch("dryrun-selftest-target.ahk", "VKDryRunTarget_ZZ", &tpid)
@@ -88,6 +90,8 @@ Check("UiaSetValue reports success", FxOut("setvalue") = "1")
 Check("UiaFocus reports success", FxOut("focus") = "1")
 Check("UiaInvoke reports success", FxOut("invoke") = "1")
 Check("TestShim came along (MsgBox answered its default)", FxOut("msgbox") = "Yes", FxOut("msgbox"))
+Check('VkDryRun("what") is true under the shim, and so is VkDryRun(an object)',
+    FxOut("dryrunwhat") = "1" && FxOut("dryrunobj") = "1", FxOut("dryrunwhat") "/" FxOut("dryrunobj"))
 
 ; The log: one input record per call.
 logText := ""
@@ -122,6 +126,10 @@ Check("UiaSetValue records its value", InStr(logText, '"fn":"UiaSetValue"') && I
 Check("a mouse record carries its coordinates", RegExMatch(logText, '"fn":"MouseMove","kind":"input","x":\d+,"y":\d+'))
 Check("Control* records name their process", InStr(logText, '"process":"AutoHotkey64.exe"'))
 Check("the MsgBox is logged as a dialog", InStr(logText, '"kind":"MsgBox"'))
+; A COM write the shim can't see, described by the script itself (E15).
+Check('VkDryRun("what") logs one input record with what it would have done',
+    InStr(logText, '{"fn":"VkDryRun","kind":"input","what":"Summary rows 33-42, 10 lines"}', true)
+        && Rec("VkDryRun") = 1, Rec("VkDryRun") " record(s)")
 
 ; Nothing arrived at the target.
 Sleep(400)

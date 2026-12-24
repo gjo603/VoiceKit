@@ -13,6 +13,7 @@
 #Include "%A_ScriptDir%\..\lib\_Common.ahk"
 #Include "%A_ScriptDir%\..\lib\Theme.ahk"
 #Include "%A_ScriptDir%\..\lib\AI.ahk"
+#Include "%A_ScriptDir%\..\lib\ClaudeConnect.ahk"
 
 root := RegExReplace(A_ScriptDir, "\\[^\\]+$")
 ; Self-heal the "Voice Kit" Start Menu entry (the home phrase) so "open voice
@@ -23,6 +24,9 @@ items := []        ; everything sayable/typable, in display order
 rowItems := []     ; items currently shown, parallel to LV rows
 
 ; ---- window ----
+; Started with the argument "connect" (the tray's Connect Claude item), the
+; Connect Claude dialog opens as soon as the window is up.
+openConnect := (A_Args.Length && A_Args[1] = "connect")
 g := Gui("+AlwaysOnTop", "VoiceKit")
 g.SetFont("s10", "Segoe UI")
 g.MarginX := 20, g.MarginY := 16
@@ -37,12 +41,15 @@ SendMessage(0x1501, 1, StrPtr("Search your automations…"), edSearch.Hwnd)   ; 
 lv := g.AddListView("xm y+10 w760 r15 -Multi Grid NoSortHdr NoSort", ["Say this", "Type", "Hotkey", "Details"])
 
 g.SetFont("s10")
-btnRun  := g.AddButton("xm y+12 w100 h34", "▶  Run")
-btnEdit := g.AddButton("x+6 w95 h34", "✎  Edit")
-btnKey  := g.AddButton("x+6 w110 h34", "⌨  Hotkey")
-btnDel  := g.AddButton("x+6 w105 h34", "✕  Delete")
-btnNew  := g.AddButton("x+22 w185 h34 Default", "＋  New Automation")
-btnAI   := g.AddButton("x+6 w120 h34", "AI Settings")
+; 760 px exactly: every caption still fits with room to spare (measured at
+; 150%: the widest, "Connect Claude", needs about 107 of its 126).
+btnRun  := g.AddButton("xm y+12 w74 h34", "▶  Run")
+btnEdit := g.AddButton("x+6 w74 h34", "✎  Edit")
+btnKey  := g.AddButton("x+6 w96 h34", "⌨  Hotkey")
+btnDel  := g.AddButton("x+6 w88 h34", "✕  Delete")
+btnNew  := g.AddButton("x+12 w160 h34 Default", "＋  New Automation")
+btnAI   := g.AddButton("x+6 w100 h34", "AI Settings")
+btnClaude := g.AddButton("x+6 w126 h34", "Connect Claude")
 
 g.SetFont("s9")
 statusBar := g.AddText("xm y+12 w760 h30", "")
@@ -56,6 +63,7 @@ btnKey.OnEvent("Click", HotkeySelected)
 btnDel.OnEvent("Click", DeleteSelected)
 btnNew.OnEvent("Click", (*) => (RunAhk(root "\macros\NewAutomation.ahk"), SB("New Automation is opening…")))
 btnAI.OnEvent("Click", (*) => AISettingsDialog(g))
+btnClaude.OnEvent("Click", (*) => ClaudeConnectDialog(g))
 g.OnEvent("Close", (*) => ExitApp())
 g.OnEvent("Escape", (*) => ExitApp())
 
@@ -75,6 +83,8 @@ else if !HasOwnAutomations()
     SB("Nothing of your own yet — click New Automation (or say “click new automation”) to make your first one. The rows below come with VoiceKit.")
 else
     SB(items.Length " automations. Say any phrase in the list — or select a row for Run, Edit, Delete, or Hotkey (a Ctrl+Alt+Shift key for when you can't use your voice).")
+if openConnect
+    SetTimer(() => ClaudeConnectDialog(g), -1)
 
 ; ============================================================
 ;  Data

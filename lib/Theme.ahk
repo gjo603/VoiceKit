@@ -127,14 +127,20 @@ ThemeApply(g, statusCtrl := 0, forceDark := -1) {
 
     for hwnd, ctrl in g {
         switch ctrl.Type {
-            case "Button", "CheckBox", "Radio":
+            case "Button":
                 ThemeClass(ctrl.Hwnd, pal.dark ? "DarkMode_Explorer" : "Explorer")
+            case "CheckBox", "Radio":
+                ThemeCheckLook(ctrl, pal)
             case "Edit":
                 ThemeClass(ctrl.Hwnd, pal.dark ? "DarkMode_Explorer" : "Explorer")
                 _themeThemed[ctrl.Hwnd] := "edit"
             case "DDL", "ComboBox":
                 ThemeClass(ctrl.Hwnd, pal.dark ? "DarkMode_CFD" : "Explorer")
-            case "ListView", "ListBox":
+                ThemeComboParts(ctrl, pal)
+            case "ListBox":
+                ThemeClass(ctrl.Hwnd, pal.dark ? "DarkMode_Explorer" : "Explorer")
+                _themeThemed[ctrl.Hwnd] := "list"
+            case "ListView":
                 ThemeListView(ctrl, pal)
             case "Text", "Link":
                 ctrl.Opt("c" Format("{:06X}", ctrl = statusCtrl ? pal.dim : pal.text))
@@ -143,8 +149,57 @@ ThemeApply(g, statusCtrl := 0, forceDark := -1) {
 
     if !_themeHooked {
         OnMessage(0x0133, ThemeOnColor)   ; WM_CTLCOLOREDIT
+        OnMessage(0x0134, ThemeOnColor)   ; WM_CTLCOLORLISTBOX (ListBox, a combo's drop-down list)
         OnMessage(0x0138, ThemeOnColor)   ; WM_CTLCOLORSTATIC (read-only edits)
         _themeHooked := true
+    }
+}
+
+; CheckBox / Radio. In dark mode the visual theme draws the caption in the
+; THEME's text colour, which no SetTextColor or "c" option changes, and the
+; dark theme classes get it wrong: measured 2026-12-23 on Windows 11 build
+; 26300 against the 0x202124 window, DarkMode_Explorer drew a Radio caption
+; black (CheckBox white), DarkMode_CFD and DarkMode_ItemsView drew both
+; black. DarkMode_DarkTheme drew both light there, but SetWindowTheme falls
+; back silently for a class a build lacks (OpenThemeData opened even a made-up
+; class), so it can't be detected. So dark mode takes the theme OFF the
+; control: the classic glyph, and the caption in the palette's text colour
+; (the "c" option is obeyed once the theme is off — measured the same day).
+; The control stays a native button with its caption, so Voice Access still
+; clicks it by name. Light mode keeps the Explorer theme.
+ThemeCheckLook(ctrl, pal) {
+    if !pal.dark {
+        ThemeClass(ctrl.Hwnd, "Explorer")
+        return
+    }
+    try DllCall("uxtheme\SetWindowTheme", "ptr", ctrl.Hwnd, "str", "", "str", "")
+    ctrl.Opt("c" Format("{:06X}", pal.text))
+}
+
+; A ComboBox's text box and the drop-down list of a ComboBox or DDL are
+; child windows of their own, which the combo's theme class doesn't reach:
+; in dark mode both stayed white with black text (measured 2026-12-23). Their
+; colour messages reach the Gui with the part's own hwnd, so register both
+; for ThemeOnColor and give the list dark scrollbars. CB_GETCOMBOBOXINFO
+; names the parts; nothing happens when it fails.
+ThemeComboParts(ctrl, pal) {
+    global _themeThemed
+    info := Buffer(40 + 3 * A_PtrSize, 0)            ; COMBOBOXINFO
+    NumPut("uint", info.Size, info, 0)
+    try {
+        if !DllCall("SendMessage", "ptr", ctrl.Hwnd, "uint", 0x164, "ptr", 0, "ptr", info, "ptr")   ; CB_GETCOMBOBOXINFO
+            return
+    } catch
+        return
+    hItem := NumGet(info, 40 + A_PtrSize, "ptr")     ; cbSize, rcItem, rcButton, stateButton = 40; then hwndCombo, hwndItem, hwndList
+    hList := NumGet(info, 40 + 2 * A_PtrSize, "ptr")
+    if (hItem && hItem != ctrl.Hwnd) {
+        ThemeClass(hItem, pal.dark ? "DarkMode_CFD" : "Explorer")
+        _themeThemed[hItem] := "edit"
+    }
+    if hList {
+        ThemeClass(hList, pal.dark ? "DarkMode_Explorer" : "Explorer")
+        _themeThemed[hList] := "list"
     }
 }
 

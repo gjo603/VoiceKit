@@ -47,8 +47,12 @@ def _sandbox(reload=lambda: "not_running", libs=("_Common.ahk",)):
     editing an isolated module load-checks against it. Yields the root."""
     tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
     d = Path(tmp.name)
-    orig = (vk.REPO_ROOT, vk.VOICE_MACROS, vk.reload_voicekit)
+    orig = (vk.REPO_ROOT, vk.VOICE_MACROS, vk.reload_voicekit, vk.JOBS_ROOT)
     vk.REPO_ROOT, vk.VOICE_MACROS = d, d / "startmenu"
+    # Every MCP launch leaves a run record (2026-12-23): a test's go in
+    # its own jobs folder, never the PC's %TEMP%\VoiceKit\jobs.
+    vk.JOBS_ROOT = d / "jobs"
+    jobs_before = set(vk._JOBS)
     if reload is not None:
         vk.reload_voicekit = reload
     try:
@@ -60,7 +64,9 @@ def _sandbox(reload=lambda: "not_running", libs=("_Common.ahk",)):
                 shutil.copyfile(REAL_ROOT / "lib" / lib, d / "lib" / lib)
         yield d
     finally:
-        vk.REPO_ROOT, vk.VOICE_MACROS, vk.reload_voicekit = orig
+        for jid in set(vk._JOBS) - jobs_before:   # its run records go with it
+            vk._JOBS.pop(jid, None)
+        vk.REPO_ROOT, vk.VOICE_MACROS, vk.reload_voicekit, vk.JOBS_ROOT = orig
         tmp.cleanup()
 
 
@@ -75,6 +81,12 @@ def _patched(**attrs):
     finally:
         for k, v in orig.items():
             setattr(vk, k, v)
+
+
+def _lbase(entry: dict) -> str:
+    """A list_automations entry's file stem: 'base' when the listing gives
+    one (it differs from the name), else the name without spaces."""
+    return entry.get("base") or entry["name"].replace(" ", "")
 
 # Adversarial params: pipe, percent, newline, tab, quotes, backslashes, GUID path.
 STEPS = [
@@ -193,13 +205,18 @@ def test_run_record_reads_back_what_the_engine_wrote():
         finally:
             vk._runs_ini, vk._runs_log = orig_ini, orig_log
 
-        assert rep["outcome"] == "failed" and rep["ok"] is False, rep
+        assert rep["outcome"] == "failed" and "ok" not in rep and "log" not in rep, rep
         assert rep["failed_step"] == 2, rep          # not 1, not 3 — the `if` step
         assert rep["steps_total"] == 3, rep
         assert "notacondition" in rep["reason"], rep  # the string the popup used to eat
         assert rep["passes_done"] == 2 and rep["passes_total"] == 5, rep
         assert any("FAILED at step 2/3" in l for l in rep["trace"]), rep["trace"]
         assert not any("step 3/3" in l for l in rep["trace"]), "step after the failure ran"
+        # Each trace line starts with its time only; no start marker, and no
+        # closing 'run failed' line repeating the FAILED line's reason.
+        assert all(re.match(r"\d\d:\d\d:\d\d  ", l) for l in rep["trace"]), rep["trace"]
+        assert not any(name in l or "---- run started" in l or "---- run failed" in l
+                       for l in rep["trace"]), rep["trace"]
 
         # A record older than `since` belongs to an earlier run and must not be
         # reported as this one's.
@@ -391,6 +408,14 @@ def test_dump_uia_tree_says_when_the_walk_was_cut():
         vk._run_uia_probe = fake(base.format(d=8, v=120, c=0, b=0, t=0, n=1), 'Edit "zz"')
         r = vk.dump_uia_tree("x", name_filter="zz")
         assert "note" not in r and r["tree"] == 'Edit "zz"', r
+        # The reply indents one space per level (the probe writes two), and a
+        # dump cut at max_lines names the ways to narrow it.
+        vk._run_uia_probe = fake(base.replace("lines_hit=0", "lines_hit=1").format(
+            d=8, v=120, c=0, b=0, t=0, n=3), 'Pane "p"\n  Button "b"\n    Text "  two  "')
+        r = vk.dump_uia_tree("x")
+        assert r["tree"] == 'Pane "p"\n Button "b"\n  Text "  two  "', r["tree"]
+        assert "max_lines=150" in r["note"] and "name_filter" in r["note"] and \
+            "root_id / root_name" in r["note"], r["note"]
         # An older probe (no stats lines) still parses: zeros, no note.
         vk._run_uia_probe = fake("window_title=T\nlines=1", 'Button "b"')
         r = vk.dump_uia_tree("x")
@@ -427,13 +452,15 @@ def test_dump_uia_tree_root_positions_visible_only():
                                  'Pane "Triage" @10,20 300x400')
         r = vk.dump_uia_tree("ahk_exe chrome.exe", root_id="triage-panel", positions=True,
                              visible_only=True)
-        assert sent[-1] == ["tree", "ahk_exe chrome.exe", 8, 300, "", "triage-panel", "", 1, 1], \
-            sent[-1]
+        # 2026-12: every trailing position is sent, the five new ones too
+        # (include_browser_ui, named_only, types, start_line, show).
+        assert sent[-1] == ["tree", "ahk_exe chrome.exe", 8, 150, "", "triage-panel", "", 1, 1,
+                            0, 0, "", 1, "names"], sent[-1]
         assert r["root"] == 'Pane "Triage" <id=triage-panel>' and "note" not in r, r
         vk.dump_uia_tree("x", root_name="Inbox")
-        assert sent[-1][5:] == ["", "Inbox", 0, 0], sent[-1]
+        assert sent[-1][5:] == ["", "Inbox", 0, 0, 0, 0, "", 1, "names"], sent[-1]
         vk.dump_uia_tree("x")                     # no root: no 'root', defaults sent
-        assert sent[-1][5:] == ["", "", 0, 0], sent[-1]
+        assert sent[-1][5:] == ["", "", 0, 0, 0, 0, "", 1, "names"], sent[-1]
 
         # A subtree walk that matched nothing: "under <root>", not "in the tree".
         vk._run_uia_probe = fake(base.format(v=40, c=0, n=0, root=root))
@@ -511,6 +538,289 @@ def test_dump_uia_tree_subtree_of_a_real_window():
         finally:
             p.terminate()
             p.wait(timeout=10)
+
+
+def test_dump_uia_tree_page_and_line_options():
+    """2026-12 field feedback (a Chrome dump that was 119 lines of the
+    browser's own toolbar and bookmarks, then a complete-looking walk with no
+    page in it; hand-written length / checksum snippets; repeating a capped
+    dump; Excel's grid as 357 cell addresses): include_browser_ui, named_only,
+    control_types, start_line and show reach the probe in its argument
+    order; `scope`, `next_line` and the notes come back; a bad control_types
+    entry or show is refused without echoing it. A fake probe drives it."""
+    sent = []
+
+    def fake(header: str, tree: str = ""):
+        def run(args, timeout=30):
+            sent.append(args)
+            return header + "\n\n" + tree
+        return run
+
+    base = ("window_title=Return - Google Chrome\nwindow_class=Chrome_WidgetWin_1\n"
+            "window_exe=chrome.exe\n{extra}max_depth=8\nvisited=40\ncut_at_depth=0\n"
+            "budget_hit=0\ntime_hit={t}\nlines_hit={lh}\nfingerprint=0badf00d\nlines={n}")
+    orig = vk._run_uia_probe
+    try:
+        vk._run_uia_probe = fake(base.format(extra="", t=0, lh=0, n=1), 'Button "b"')
+        vk.dump_uia_tree("x", include_browser_ui=True, named_only=True,
+                         control_types=["Button", " edit ", "50029"], start_line=7,
+                         show="LENGTHS")
+        assert sent[-1][9:] == [1, 1, "Button,edit,50029", 7, "lengths"], sent[-1]
+        vk.dump_uia_tree("x", start_line=0, control_types=[])
+        assert sent[-1][9:] == [0, 0, "", 1, "names"], sent[-1]          # clamped to 1
+        # Refusals name the position, never the text the caller sent.
+        n = len(sent)
+        for bad in (["Button", "Bu tton; zz"], ["Button", ""], ["x" * 31], [7]):
+            msg = _raises(lambda: vk.dump_uia_tree("x", control_types=bad), "control_types entry",
+                          exc=vk.VoiceKitError)
+            assert "tton; zz" not in msg and "xxxx" not in msg, msg
+        assert "entry 2" in _raises(lambda: vk.dump_uia_tree("x", control_types=["A", "B C"]),
+                                    exc=vk.VoiceKitError)
+        _raises(lambda: vk.dump_uia_tree("x", control_types="Button"), "is a list",
+                exc=vk.VoiceKitError)
+        msg = _raises(lambda: vk.dump_uia_tree("x", show="secretzz"), "'names'",
+                      exc=vk.VoiceKitError)
+        assert "secretzz" not in msg, msg
+        assert len(sent) == n, "a refused argument never runs the probe"
+        # The probe's own refusal (an unknown type name) is raised as is.
+        vk._run_uia_probe = fake("error=Unknown control type (entry 2 of control_types); "
+                                 "known: Button, Calendar")
+        _raises(lambda: vk.dump_uia_tree("x", control_types=["Button", "Buttton"]),
+                "entry 2 of control_types", exc=vk.VoiceKitError)
+
+        # Page mode: scope 'page', root = the Document, no note.
+        vk._run_uia_probe = fake(base.format(extra='scope=page\nroot=Document "Return" '
+                                             '<id=RootWebArea>\n', t=0, lh=0, n=1),
+                                 'Document "Return" <id=RootWebArea>')
+        r = vk.dump_uia_tree("ahk_exe chrome.exe")
+        assert r["scope"] == "page" and r["root"].startswith("Document") and "note" not in r, r
+        # A plain (non-browser) dump carries no scope.
+        vk._run_uia_probe = fake(base.format(extra="", t=0, lh=0, n=1), 'Button "b"')
+        assert "scope" not in vk.dump_uia_tree("x")
+        # No page in a whole-window dump: the note says so first.
+        why = ("no web page in this browser window's UI Automation tree yet. Two known "
+               "causes: Chromium publishes ... (try again in a moment); and a covered, "
+               "minimised or locked-screen window is treated like a background tab (bring "
+               "it to the front, then retry)")
+        vk._run_uia_probe = fake(base.format(extra=f"page_why={why}\n", t=0, lh=0, n=1),
+                                 'Window "w"')
+        r = vk.dump_uia_tree("x", include_browser_ui=True)
+        assert r["note"].startswith("The page is missing from this walk") and \
+            "background tab" in r["note"] and "page_why" not in r, r
+        # ...and page mode without a page is the probe's error.
+        vk._run_uia_probe = fake("error=No web page in this browser window's UI Automation "
+                                 "tree yet. Two known causes: ... Only the browser's own tabs "
+                                 "and toolbars are there (include_browser_ui dumps them)")
+        _raises(lambda: vk.dump_uia_tree("x"), "include_browser_ui dumps them",
+                exc=vk.VoiceKitError)
+
+        # next_line only when the listing was cut, = start_line + lines.
+        vk._run_uia_probe = fake(base.format(extra="", t=0, lh=1, n=3),
+                                 'Pane "p"\n  Button "b"\n  Button "c"')
+        r = vk.dump_uia_tree("x", start_line=4)
+        assert r["next_line"] == 7, r
+        assert "continue with start_line=7 and the same arguments" in r["note"] and \
+            "max_lines=150" in r["note"] and "control_types" in r["note"] and \
+            "Continuing is unreliable" not in r["note"], r["note"]
+        vk._run_uia_probe = fake(base.format(extra="", t=1, lh=1, n=3), 'Pane "p"')
+        r = vk.dump_uia_tree("x")
+        assert r["next_line"] == 4 and "Continuing is unreliable" in r["note"], r
+        vk._run_uia_probe = fake(base.format(extra="", t=0, lh=0, n=2), 'Pane "p"\n  Button "b"')
+        assert "next_line" not in vk.dump_uia_tree("x", start_line=5)
+        # A start_line past the end of an unfiltered listing says so.
+        vk._run_uia_probe = fake(base.format(extra="", t=0, lh=0, n=0))
+        r = vk.dump_uia_tree("x", start_line=500)
+        assert "Nothing at start_line=500" in r["note"] and "matched" not in r["note"], r
+        # Review 2026-12-23 (F5): with a filter the probe can't tell "fewer
+        # than N matched" from "none matched" (it sends no match count), so
+        # the note never claims either; after a cut walk it never says the
+        # listing ends.
+        r = vk.dump_uia_tree("x", start_line=500, name_filter="zz")
+        assert "Nothing was listed from start_line=500" in r["note"] and "perhaps none at " \
+            "all" in r["note"] and "start_line=1" in r["note"] and "ends before" not in \
+            r["note"], r["note"]
+        vk._run_uia_probe = fake(base.format(extra="", t=1, lh=0, n=0))
+        r = vk.dump_uia_tree("x", start_line=3)
+        assert "in what was walked" in r["note"] and "ends before" not in r["note"], r["note"]
+        vk._run_uia_probe = fake(base.format(extra="", t=0, lh=0, n=0))
+        r = vk.dump_uia_tree("x", control_types=["Table"])
+        assert "Nothing of the types in control_types was listed in the complete walk" \
+            in r["note"], r["note"]
+        # Review 2026-12-23 (F1): a listing that exactly fills max_lines is
+        # not cut when the probe says lines_hit=0 — no note, no next_line.
+        vk._run_uia_probe = fake(base.format(extra="", t=0, lh=0, n=2), 'Pane "p"\n  Button "b"')
+        r = vk.dump_uia_tree("x", max_lines=2)
+        assert "note" not in r and "next_line" not in r, r
+        # A probe with no lines_hit line at all: "may have been cut", never "were".
+        vk._run_uia_probe = fake(base.replace("lines_hit={lh}\n", "").format(extra="", t=0, n=2),
+                                 'Pane "p"\n  Button "b"')
+        r = vk.dump_uia_tree("x", max_lines=2)
+        assert "may have been cut" in r["note"] and "were cut" not in r["note"], r
+        # F2: in lengths mode the reply carries no window title and no root
+        # name, whatever the probe sends; kept captions stay; name_filter /
+        # root_name are refused before the probe runs, never echoed.
+        vk._run_uia_probe = fake(base.format(extra='root=TabItem "Smith John 2025" <id=t1>\n',
+                                             t=0, lh=0, n=1), 'TabItem [15 chars] <id=t1>')
+        r = vk.dump_uia_tree("x", root_id="t1", show="lengths")
+        assert r["window_title"] == "[22 chars]" and r["root"] == "TabItem [15 chars] <id=t1>" \
+            and "Smith" not in json.dumps(r) and "Chrome" not in r["window_title"], r
+        vk._run_uia_probe = fake(base.format(extra='root=Button "Pay now"\n', t=0, lh=0, n=1),
+                                 'Button "Pay now"')
+        r = vk.dump_uia_tree("x", root_id="b", show="lengths")
+        assert r["root"] == 'Button "Pay now"', r
+        # A root line of another shape (an id with '>', positions after it,
+        # an unclosed quote) never goes out with its name in clear.
+        for raw, want in (('Text "Smith" <id=a>b> @1,2 3x4', "Text [5 chars] <id=a>b> @1,2 3x4"),
+                          ('Text "Smith <id=a>', "Text [12 chars]")):
+            got = {"root": raw}
+            vk._dump_lengths_header(got)
+            assert got["root"] == want, got
+        r = vk.dump_uia_tree("x", root_id="b")
+        assert r["window_title"] == "Return - Google Chrome", "names mode is unchanged"
+        n = len(sent)
+        for kw in ({"name_filter": "Smithzz"}, {"root_name": "Smithzz"}):
+            msg = _raises(lambda: vk.dump_uia_tree("x", show="lengths", **kw),
+                          "can't be used with show='lengths'", exc=vk.VoiceKitError)
+            assert "Smithzz" not in msg, msg
+        assert len(sent) == n, "refused before the probe"
+
+        # Excel's grid (D7): a sentence only for Excel, pointing at COM.
+        xl = base.replace("Chrome_WidgetWin_1", "XLMAIN").replace("chrome.exe", "EXCEL.EXE")
+        vk._run_uia_probe = fake(xl.format(extra="", t=0, lh=0, n=3),
+                                 'Pane "Grid"\n  DataItem "A1"\n  DataItem "B1"')
+        r = vk.dump_uia_tree("x")
+        assert "cells on screen" in r["note"] and "read_reference('excel')" in r["note"], r
+        r = vk.dump_uia_tree("x", show="values")
+        assert "reported no values" in r["note"], r["note"]
+        vk._run_uia_probe = fake(xl.format(extra="", t=0, lh=0, n=2),
+                                 'Pane "Grid"\n  DataItem "A1" = "Smith"')
+        assert "note" not in vk.dump_uia_tree("x", show="values")
+        vk._run_uia_probe = fake(base.format(extra="", t=0, lh=0, n=2),
+                                 'Pane "Grid"\n  DataItem "A1"')
+        assert "note" not in vk.dump_uia_tree("x"), "never for another program"
+    finally:
+        vk._run_uia_probe = orig
+
+
+def test_dump_uia_tree_values_are_page_content():
+    """What show='values' sends: an element's value is page content, so the
+    reply's masking treats it like any UIA text - a path under the profile in
+    it becomes %USERPROFILE% and tokens, a name or figure is sent as it is
+    (the privacy guide says so, and points at show='lengths', which redacts
+    in the probe). The default stays show='names'."""
+    with _privacy_sandbox() as s:
+        prof = str(pv.profile_dir()).rstrip("\\")
+        tree = ('Pane "Form"\n  Edit "Client" = "Zebra Holdings 1234.50"\n'
+                f'  Edit "File" = "{prof}\\Documents\\Clients\\Smith John\\2025 Invoice Smith.pdf"')
+        hdr = ("window_title=Form - Notepad\nwindow_class=Notepad\nwindow_exe=notepad.exe\n"
+               "visited=3\ncut_at_depth=0\nbudget_hit=0\ntime_hit=0\nlines_hit=0\n"
+               "fingerprint=ab\nlines=3")
+        sent = []
+
+        def run(args, timeout=30):
+            sent.append(args)
+            return hdr + "\n\n" + tree
+        with _patched(_run_uia_probe=run):
+            r = _pv(vk.dump_uia_tree(None, show="values"),
+                    text_fields=vk.TEXT_FIELDS["dump_uia_tree"])
+            assert sent[-1][-1] == "values", sent[-1]
+            vk.dump_uia_tree(None)
+            assert sent[-1][-1] == "names", "the default is today's names-only output"
+        assert '= "Zebra Holdings 1234.50"' in r["tree"], r["tree"]
+        assert "Smith" not in r["tree"] and "%USERPROFILE%\\Documents\\" in r["tree"], r["tree"]
+        assert re.search(rf"<file#{_T}>\.pdf", r["tree"]), r["tree"]
+    g = vk.read_reference("privacy", find="show='values'")
+    assert g["sections"] >= 1 and "show='lengths'" in g["code"], g
+
+
+def test_dump_uia_tree_options_on_a_real_window():
+    """The new options against the real probe and a throwaway window: show
+    'lengths' redacts in the probe (the label's text never arrives, a
+    button's name does), 'values' adds an edit's text and never a password
+    box's, control_types and named_only filter lines without changing the
+    walk, start_line continues a cut dump, and the probe-only seam
+    VOICEKIT_PROBE_AS_BROWSER drives the page branch on a Win32 window
+    (page mode: an error; include_browser_ui: a note)."""
+    with tempfile.TemporaryDirectory() as d:
+        target = Path(d) / "target.ahk"
+        target.write_text(
+            '#Requires AutoHotkey v2.0\n'
+            '#SingleInstance Off\n'
+            'g := Gui("+AlwaysOnTop", "VKConformanceUiaOpts_ZZ")\n'
+            # The edits first: an edit after a Text would take its name.
+            'g.AddEdit("w220 vAmt", "1234.50")\n'
+            'g.AddEdit("w220 Password", "hunter2zz")\n'
+            'g.AddButton("w220", "Opts Button Zz")\n'
+            'g.AddText("w220", "Opts Label Zz")\n'
+            'g.Show("x0 y0 NoActivate")\n'
+            'SetTimer(() => ExitApp(0), -90000)\n', encoding="utf-8")
+        p = subprocess.Popen([vk.AHK_EXE, "/ErrorStdOut", str(target)])
+        win = "VKConformanceUiaOpts_ZZ"
+        try:
+            plain = vk.dump_uia_tree(win, max_lines=100)
+            assert "Opts Label Zz" in plain["tree"] and "scope" not in plain, plain
+            low = vk.dump_uia_tree(win, max_lines=100, show="lengths")
+            assert "Opts Label Zz" not in json.dumps(low), low
+            # Review 2026-12-23 (F2): nor the window's own title, anywhere.
+            assert win not in json.dumps(low) and low["window_title"] == f"[{len(win)} chars]", low
+            assert re.search(r"(?m)^ *Text \[13 chars\]", low["tree"]), low["tree"]
+            assert 'Button "Opts Button Zz"' in low["tree"], low["tree"]
+            assert "hunter2zz" not in json.dumps(low) and "1234.50" not in low["tree"], low
+            val = vk.dump_uia_tree(win, max_lines=100, show="values")
+            assert '= "1234.50"' in val["tree"] and "= (password)" in val["tree"], val["tree"]
+            assert "hunter2zz" not in json.dumps(val), val
+            only = vk.dump_uia_tree(win, max_lines=100, control_types=["Button"])
+            lines = only["tree"].split("\n")
+            assert lines and all(ln.strip().startswith("Button ") for ln in lines), lines
+            named = vk.dump_uia_tree(win, max_lines=100, named_only=True)
+            for got in (low, val, only, named):
+                assert (got["nodes"], got["fingerprint"]) == (plain["nodes"],
+                                                              plain["fingerprint"]), got
+            # A cut dump continued from next_line lists exactly the rest.
+            first = vk.dump_uia_tree(win, max_lines=2)
+            assert first["lines"] == 2 and first["next_line"] == 3, first
+            rest = vk.dump_uia_tree(win, max_lines=100, start_line=first["next_line"])
+            assert first["tree"].split("\n") + rest["tree"].split("\n") == \
+                plain["tree"].split("\n"), (first["tree"], rest["tree"], plain["tree"])
+            assert rest["fingerprint"] == first["fingerprint"] == plain["fingerprint"]
+            assert "next_line" not in rest, rest
+            msg = _raises(lambda: vk.dump_uia_tree(win, control_types=["Button", "Buttton"]),
+                          "entry 2 of control_types", exc=vk.VoiceKitError)
+            assert "Buttton" not in msg, msg
+            # The page branch, through the probe's own test seam.
+            old = os.environ.get("VOICEKIT_PROBE_AS_BROWSER")
+            os.environ["VOICEKIT_PROBE_AS_BROWSER"] = "1"
+            try:
+                _raises(lambda: vk.dump_uia_tree(win), "No web page",
+                        "include_browser_ui dumps them", exc=vk.VoiceKitError)
+                whole = vk.dump_uia_tree(win, max_lines=100, include_browser_ui=True)
+                assert whole["note"].startswith("The page is missing from this walk") and \
+                    "Opts Button Zz" in whole["tree"] and "scope" not in whole, whole
+            finally:
+                if old is None:
+                    os.environ.pop("VOICEKIT_PROBE_AS_BROWSER", None)
+                else:
+                    os.environ["VOICEKIT_PROBE_AS_BROWSER"] = old
+        finally:
+            p.terminate()
+            p.wait(timeout=10)
+
+
+def test_dump_lengths_keeps_the_library_types_and_the_guide_names_them():
+    """Review 2026-12-23 (F2): the types whose names show='lengths' keeps are
+    lib\\UIA.ahk's _UiaDumpKeepsName; the writer's DUMP_LENGTHS_KEEP (which
+    redacts the root line) and the modules guide's list are the same set."""
+    src = (vk.REPO_ROOT / "lib" / "UIA.ahk").read_text(encoding="utf-8-sig")
+    names = dict((int(i), n) for i, n in re.findall(r'(5\d{4}), "(\w+)"', src))
+    body = src.split("_UiaDumpKeepsName(tid) {", 1)[1].split("\n}", 1)[0]
+    ids = [int(i) for i in re.findall(r"(5\d{4}), 1", body)]
+    assert ids and {names[i] for i in ids} == set(vk.DUMP_LENGTHS_KEEP), \
+        (sorted(names[i] for i in ids), vk.DUMP_LENGTHS_KEEP)
+    g = " ".join(vk.read_reference("modules", find="show='lengths'")["code"].split())
+    para = g.split("show='lengths' prints", 1)[1].split("It hides content", 1)[0]
+    listed = set(re.findall(r"\b([A-Z][A-Za-z]+)\b", para.split("except the names of", 1)[1]
+                            .split("(", 1)[0]))
+    assert listed == set(vk.DUMP_LENGTHS_KEEP), (listed, vk.DUMP_LENGTHS_KEEP)
 
 
 def test_uia_probe_focus_report_parses():
@@ -1589,7 +1899,7 @@ def test_ahk_str_lit_matches_ahk():
         assert ok, f"a generated literal doesn't load:\n{err}"
         # ...and the opener that used to be unreachable now gets created.
         got = vk.create_launch_macro("Semi Probe Zz", opens="https://example.com/?q=a ;b")
-        assert Path(got["file"]).exists(), got
+        assert (d / "macros" / "SemiProbeZz.ahk").exists(), got
 
 
 def test_builtin_tools_match_ahk():
@@ -1632,9 +1942,10 @@ def test_editable_tools_list_as_raw_scripts_and_refuse_delete():
     with _sandbox() as d:
         for base in ("SplitPages", "SortFiles"):
             shutil.copyfile(REAL_ROOT / "macros" / f"{base}.ahk", d / "macros" / f"{base}.ahk")
-        listing = {e["base"]: e for e in vk.list_automations()["launch_macros"]}
-        for base, about in (("SplitPages", "About: splits the PDF you select"),
-                            ("SortFiles", "About: files the documents you select into folders")):
+        listing = {_lbase(e): e for e in vk.list_automations()["launch_macros"]}
+        # The listing shows the '; About:' line, without its label.
+        for base, about in (("SplitPages", "splits the PDF you select"),
+                            ("SortFiles", "files the documents you select into folders")):
             e = listing[base]
             assert e["kind"] == "raw_script" and "opens" not in e, e
             assert about in e.get("description", ""), e
@@ -1647,7 +1958,7 @@ def test_editable_tools_list_as_raw_scripts_and_refuse_delete():
                 assert "part of VoiceKit itself" in str(err) and \
                     "can still be changed with update_macro / edit_macro" in str(err), err
             assert (d / "macros" / f"{base}.ahk").exists()
-        assert "SortFiles" not in [t["base"] for t in vk.list_automations()["voicekit_tools"]]
+        assert "SortFiles" not in [_lbase(t) for t in vk.list_automations()["voicekit_tools"]]
 
 
 def _build_must_list() -> list[str]:
@@ -1671,7 +1982,9 @@ def test_build_must_list():
     assert not missing, f"the build would abort: not in the tree: {missing}"
     assert (REAL_ROOT / "build" / "Install-VoiceKit.cmd").is_file()
     for p in ("macros\\SortFiles.ahk", "lib\\SortRules.ahk", "lib\\pdf_match.py",
-              "lib\\RecTidy.ahk", "lib\\RecReview.ahk", "lib\\RecFiles.ahk", "lib\\split_pdf.py"):
+              "lib\\RecTidy.ahk", "lib\\RecReview.ahk", "lib\\RecFiles.ahk", "lib\\split_pdf.py",
+              # read_reference('excel') is generated from it on the installed copy.
+              "lib\\Excel.ahk"):
         assert p in must, f"{p} isn't on the build's must-exist list"
     # Every lib\ file a listed script #Includes (and what those include in
     # turn) is listed too: a package without one has a tool that won't load.
@@ -1778,6 +2091,930 @@ def test_installer_keeps_an_edited_tool():
         assert run() == "KEEPFAIL", "a failed backup must stop the install"
 
 
+@contextlib.contextmanager
+def _connect_sandbox(claude_exe=None, running=False):
+    """mcp\\connect_claude.py against throwaway folders, never the real Claude
+    configs: APPDATA, LOCALAPPDATA and USERPROFILE point at a temp dir, "this
+    copy" is a fake install there (a folder name with a space and an '&'),
+    the claude command is `claude_exe` (None = not installed) and every call
+    to it is recorded instead of run, and Claude Desktop's running check
+    answers `running`. Yields (connect_claude module, temp root, calls)."""
+    import connect_claude as cc
+    tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+    d = Path(tmp.name)
+    env_keys = ("APPDATA", "LOCALAPPDATA", "USERPROFILE")
+    old_env = {k: os.environ.get(k) for k in env_keys}
+    attrs = ("PYTHON", "SERVER", "_claude_exe", "_run_claude", "desktop_running")
+    old = {k: getattr(cc, k) for k in attrs}
+    calls: list = []
+    try:
+        for k in env_keys:
+            (d / k).mkdir()
+            os.environ[k] = str(d / k)
+        inst = d / "Voice Kit & Co" / "mcp"
+        (inst / ".venv" / "Scripts").mkdir(parents=True)
+        cc.PYTHON = inst / ".venv" / "Scripts" / "python.exe"
+        cc.PYTHON.write_bytes(b"")
+        cc.SERVER = inst / "server.py"
+        cc.SERVER.write_text("# the server\n", encoding="utf-8")
+        cc._claude_exe = lambda: claude_exe
+
+        def run(exe, *args):
+            calls.append(list(args))
+            return True, ""
+        cc._run_claude = run
+        cc.desktop_running = lambda: running
+        yield cc, d, calls
+    finally:
+        for k, v in old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        for k, v in old.items():
+            setattr(cc, k, v)
+        tmp.cleanup()
+
+
+def _desktop_cfg(d: Path) -> Path:
+    return d / "APPDATA" / "Claude" / "claude_desktop_config.json"
+
+
+def _desktop_backups(d: Path) -> list:
+    return sorted((d / "APPDATA" / "Claude").glob("claude_desktop_config.json.before-voicekit-*"))
+
+
+def test_connect_claude_desktop_status_and_connect():
+    """Claude Desktop's side of connect_claude.py, in throwaway folders: not
+    installed; installed but never opened (the Store package folder only: the
+    config is created); a config with other settings (kept, backed up, and a
+    second run changes nothing); an entry of ANOTHER copy (replaced, and the
+    message says where it pointed); invalid JSON (left byte for byte)."""
+    other = {"command": r"D:\Old VoiceKit\mcp\.venv\Scripts\python.exe",
+             "args": [r"D:\Old VoiceKit\mcp\server.py"]}
+    with _connect_sandbox() as (cc, d, _):
+        out: list = []
+        assert cc.desktop_status() == {"state": "not_installed", "running": False}
+        assert cc.connect_desktop(out) == "absent" and not _desktop_cfg(d).exists()
+        # Installed from the Store, never opened: no %APPDATA%\Claude yet.
+        (d / "LOCALAPPDATA" / "Packages" / "Claude_pzs8sxrjxfjjc").mkdir(parents=True)
+        assert cc.desktop_status()["state"] == "not_connected"
+        assert cc.connect_desktop(out) == "connected", out
+        data = json.loads(_desktop_cfg(d).read_text(encoding="utf-8"))
+        assert data == {"mcpServers": {"voicekit": {"command": str(cc.PYTHON),
+                                                    "args": [str(cc.SERVER)]}}}, data
+        assert not _desktop_backups(d), "there was nothing to back up"
+        assert cc.desktop_status()["state"] == "connected"
+        # Other settings are kept; a backup is made; a second run is a no-op.
+        _desktop_cfg(d).write_text(json.dumps(
+            {"globalShortcut": "Ctrl+Space", "mcpServers": {"files": {"command": "npx"}}}),
+            encoding="utf-8")
+        assert cc.connect_desktop(out) == "connected"
+        data = json.loads(_desktop_cfg(d).read_text(encoding="utf-8"))
+        assert data["globalShortcut"] == "Ctrl+Space" and data["mcpServers"]["files"] == {"command": "npx"}
+        assert cc._is_ours(data["mcpServers"]["voicekit"])
+        assert len(_desktop_backups(d)) == 1
+        before = _desktop_cfg(d).read_bytes()
+        out.clear()
+        assert cc.connect_desktop(out) == "already", out
+        assert _desktop_cfg(d).read_bytes() == before and len(_desktop_backups(d)) == 1
+        # Ours under another name counts: no second entry.
+        _desktop_cfg(d).write_text(json.dumps({"mcpServers": {"VoiceKit-dev": cc._our_spec()}}),
+                                   encoding="utf-8")
+        assert cc.connect_desktop(out) == "already"
+        assert "voicekit" not in json.loads(_desktop_cfg(d).read_text(encoding="utf-8"))["mcpServers"]
+        # Another copy's entry: reported, then replaced, saying where it pointed.
+        _desktop_cfg(d).write_text(json.dumps({"mcpServers": {"voicekit": other, "files": {}}}),
+                                   encoding="utf-8")
+        assert cc.desktop_status()["state"] == "other_copy"
+        out.clear()
+        assert cc.connect_desktop(out) == "replaced"
+        assert any(r"D:\Old VoiceKit\mcp\server.py" in m for m in out), out
+        servers = json.loads(_desktop_cfg(d).read_text(encoding="utf-8"))["mcpServers"]
+        assert cc._is_ours(servers["voicekit"]) and servers["files"] == {}
+        # Invalid JSON: status still answers, connect fails and leaves it alone.
+        bad = b'{"mcpServers": {"voicekit": '
+        _desktop_cfg(d).write_bytes(bad)
+        n = len(_desktop_backups(d))
+        assert cc.desktop_status()["state"] == "not_connected"
+        out.clear()
+        assert cc.connect_desktop(out) == "failed" and "untouched" in out[-1], out
+        assert _desktop_cfg(d).read_bytes() == bad and len(_desktop_backups(d)) == n
+
+
+def test_connect_claude_desktop_backups_and_concurrent_change():
+    """The Claude Desktop config is never written over a change made after
+    it was read (re-read right before the replace: one retry, then a failure
+    that writes nothing); backups are one per distinct previous content, the
+    newest three, never overwritten within the same second; and a failed
+    write leaves no .voicekit-tmp behind."""
+    import stat
+    with _connect_sandbox() as (cc, d, _):
+        cfg = _desktop_cfg(d)
+        cfg.parent.mkdir(parents=True)
+        tmp_file = cfg.with_name(cfg.name + ".voicekit-tmp")
+
+        def ours_on():
+            return any(cc._is_ours(s) for s in json.loads(cfg.read_text(encoding="utf-8"))
+                       ["mcpServers"].values())
+        # Connect / disconnect / connect within one second: each previous
+        # content is kept once, under its own name.
+        # (written the way connect_claude writes it, so the disconnect
+        # brings back exactly these bytes and they are not kept twice)
+        cfg.write_text(json.dumps({"mcpServers": {"files": {"command": "npx"}}}, indent=2) + "\n",
+                       encoding="utf-8")
+        original = cfg.read_bytes()
+        out: list = []
+        assert cc.connect_desktop(out) == "connected", out
+        assert cc.remove_desktop(out) == "removed", out
+        assert cc.connect_desktop(out) == "connected", out
+        backups = _desktop_backups(d)
+        contents = [p.read_bytes() for p in backups]
+        assert original in contents, "the user's original config must be kept"
+        assert len(contents) == len(set(contents)) == 2, [p.name for p in backups]
+        # Many more writes: only the newest three backups stay.
+        for i in range(5):
+            cfg.write_text(json.dumps({"n": i, "mcpServers": {}}), encoding="utf-8")
+            assert cc.connect_desktop(out) == "connected"
+        backups = _desktop_backups(d)
+        assert len(backups) == cc.BACKUPS_KEPT, [p.name for p in backups]
+        assert json.loads(backups[-1].read_text(encoding="utf-8"))["n"] == 4, "the newest must be kept"
+        assert not tmp_file.exists()
+        # Another program writes the file between our read and our replace:
+        # it is read again, and its change survives next to ours.
+        cfg.write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
+        real_read = cc._read_raw
+        state = {"n": 0}
+
+        def racing(path, every=False):
+            state["n"] += 1
+            if state["n"] == 2 or (every and state["n"] % 2 == 0):
+                data = json.loads(path.read_text(encoding="utf-8"))
+                data["mcpServers"][f"other{state['n']}"] = {"command": "npx"}
+                path.write_text(json.dumps(data), encoding="utf-8")
+            return real_read(path)
+        cc._read_raw = racing
+        try:
+            out.clear()
+            assert cc.connect_desktop(out) == "connected", out
+            servers = json.loads(cfg.read_text(encoding="utf-8"))["mcpServers"]
+            assert "other2" in servers and ours_on(), servers
+            # It keeps changing: nothing is written, the message says so.
+            cfg.write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
+            state["n"] = 0
+            cc._read_raw = lambda p: racing(p, every=True)
+            out.clear()
+            assert cc.connect_desktop(out) == "failed", out
+            assert "changed while VoiceKit was editing it" in out[-1], out
+            assert not ours_on() and not tmp_file.exists()
+        finally:
+            cc._read_raw = real_read
+        # A file that can't be replaced (read-only): failed, no temp file left.
+        cfg.write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
+        os.chmod(cfg, stat.S_IREAD)
+        try:
+            out.clear()
+            assert cc.connect_desktop(out) == "failed" and "couldn't write" in out[-1], out
+            assert not tmp_file.exists(), "a failed write left its temp file"
+        finally:
+            os.chmod(cfg, stat.S_IREAD | stat.S_IWRITE)
+
+
+def test_connect_claude_connect_result_and_restart():
+    """connect(): restart_desktop only when Claude Desktop was changed AND is
+    running (found by its executable's folder, never by the name claude.exe,
+    which Claude Code's binary has too), 'nothing found' says to install
+    Claude Desktop and exits 2, and an unchanged connection says so."""
+    with _connect_sandbox(running=True) as (cc, d, _):
+        res, rc = cc.connect()
+        assert rc == 2 and res["desktop"] == "absent" and res["code"] == "absent", res
+        assert cc.NOT_FOUND_ADVICE in res["messages"][-1] and "claude.ai/download" in cc.NOT_FOUND_ADVICE
+        assert res["restart_desktop"] is False
+        (d / "APPDATA" / "Claude").mkdir()
+        res, rc = cc.connect()
+        assert rc == 0 and res["desktop"] == "connected" and res["restart_desktop"] is True, res
+        assert cc.RESTART_ADVICE in res["messages"] and "tray icon" in cc.RESTART_ADVICE
+        res, rc = cc.connect()
+        assert rc == 0 and res["desktop"] == "already" and res["restart_desktop"] is False, res
+        assert "already connected" in res["messages"][-1]
+        assert set(res) == {"desktop", "code", "restart_desktop", "messages"}
+        import io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            assert cc.main(["--connect", "--json"]) == 0
+        assert len(buf.getvalue().splitlines()) == 1 and json.loads(buf.getvalue())["desktop"] == "already"
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            assert cc.main([]) == 0
+        assert "already connected" in buf.getvalue() and not buf.getvalue().lstrip().startswith("{")
+    local = os.environ.get("LOCALAPPDATA", r"C:\Users\x\AppData\Local")
+    import connect_claude as cc
+    assert cc._is_desktop_exe(r"C:\Program Files\WindowsApps\Claude_6.28899.6.0_x64__pzs8sxrjxfjjc\app\Claude.exe")
+    assert cc._is_desktop_exe(local + r"\AnthropicClaude\app-0.9.3\claude.exe")
+    assert not cc._is_desktop_exe(r"C:\Users\x\.local\bin\claude.exe"), "Claude Code's binary"
+    assert not cc._is_desktop_exe(local + r"\Programs\claude\claude.exe")
+
+
+def test_connect_claude_remove_drops_only_ours():
+    """--remove (Uninstall.bat runs it before deleting the folder) takes out
+    only entries that point at THIS copy: Desktop's with a backup and the
+    other servers kept, Code's through `claude mcp remove <name> --scope
+    user`. Another copy's 'voicekit' entry is reported and left alone."""
+    other = {"command": r"D:\Old\mcp\.venv\Scripts\python.exe", "args": [r"D:\Old\mcp\server.py"]}
+    with _connect_sandbox(claude_exe=r"C:\npm\claude.cmd") as (cc, d, calls):
+        out: list = []
+        assert cc.remove_desktop(out) == "absent" and cc.remove_code(out) == "absent"
+        assert not calls
+        _desktop_cfg(d).parent.mkdir(parents=True)
+        _desktop_cfg(d).write_text(json.dumps(
+            {"theme": "dark", "mcpServers": {"voicekit": cc._our_spec(), "files": {"command": "npx"}}}),
+            encoding="utf-8")
+        assert cc.remove_desktop(out) == "removed", out
+        data = json.loads(_desktop_cfg(d).read_text(encoding="utf-8"))
+        assert data == {"theme": "dark", "mcpServers": {"files": {"command": "npx"}}}, data
+        assert len(_desktop_backups(d)) == 1
+        _desktop_cfg(d).write_text(json.dumps({"mcpServers": {"voicekit": other}}), encoding="utf-8")
+        before = _desktop_cfg(d).read_bytes()
+        assert cc.remove_desktop(out) == "other_copy" and _desktop_cfg(d).read_bytes() == before
+        code_cfg = d / "USERPROFILE" / ".claude.json"
+        code_cfg.write_text(json.dumps({"mcpServers": {"voicekit": other}}), encoding="utf-8")
+        assert cc.remove_code(out) == "other_copy" and not calls
+        ours = {"command": str(cc.PYTHON).replace("\\", "/"), "args": [str(cc.SERVER).replace("\\", "/")]}
+        code_cfg.write_text(json.dumps({"mcpServers": {"voicekit": ours}}), encoding="utf-8")
+        assert cc.remove_code(out) == "removed"
+        assert calls == [["mcp", "remove", "voicekit", "--scope", "user"]], calls
+        res, rc = cc.remove()
+        assert set(res) == {"desktop", "code", "messages"} and rc == 0, res
+
+
+def test_connect_claude_code_commands():
+    """Claude Code's side: a user-scope 'voicekit' of another copy is removed
+    first (an add on the taken name fails), then added with --scope user;
+    the by-hand fix it prints carries --scope user (without it the CLI adds
+    for the current folder only). An npm .cmd shim gets one command line with
+    every argument quoted, so a path with a space or '&' stays one argument."""
+    other = {"command": r"D:\Old\mcp\.venv\Scripts\python.exe", "args": [r"D:\Old\mcp\server.py"]}
+    with _connect_sandbox() as (cc, d, calls):
+        out: list = []
+        assert cc.code_status() == {"state": "not_installed"}
+        assert cc.connect_code(out) == "absent" and not calls
+    with _connect_sandbox(claude_exe=r"C:\npm\claude.cmd") as (cc, d, calls):
+        out = []
+        add = ["mcp", "add", "--scope", "user", "voicekit", "--", str(cc.PYTHON), str(cc.SERVER)]
+        assert cc.code_status() == {"state": "not_connected"}
+        assert cc.connect_code(out) == "connected" and calls == [add], calls
+        code_cfg = d / "USERPROFILE" / ".claude.json"
+        code_cfg.write_text(json.dumps({"mcpServers": {"voicekit": other}}), encoding="utf-8")
+        assert cc.code_status() == {"state": "other_copy"}
+        calls.clear()
+        out.clear()
+        assert cc.connect_code(out) == "replaced", out
+        assert calls == [["mcp", "remove", "voicekit", "--scope", "user"], add], calls
+        assert r"D:\Old\mcp\server.py" in out[-1]
+        code_cfg.write_text(json.dumps({"mcpServers": {"voicekit": cc._our_spec()}}), encoding="utf-8")
+        calls.clear()
+        assert cc.connect_code(out) == "already" and not calls
+        assert cc.code_status() == {"state": "connected"}
+        # A failed add prints a by-hand fix that would work.
+        code_cfg.write_text(json.dumps({"mcpServers": {"voicekit": other}}), encoding="utf-8")
+        cc._run_claude = lambda exe, *args: (args[1] == "remove", "MCP server voicekit already exists")
+        out.clear()
+        assert cc.connect_code(out) == "failed"
+        assert "claude mcp remove voicekit --scope user then claude mcp add --scope user voicekit -- " \
+            in out[-1], out
+        line = cc._claude_cmd(r"C:\Users\Smith & Co\npm\claude.cmd", *add)
+        assert isinstance(line, str) and line.startswith('"C:\\Users\\Smith & Co\\npm\\claude.cmd" "mcp" "add"')
+        assert line.endswith(f'"--" "{cc.PYTHON}" "{cc.SERVER}"'), line
+        assert cc._claude_cmd(r"C:\bin\claude.exe", "mcp", "list") == [r"C:\bin\claude.exe", "mcp", "list"]
+
+
+def test_connect_claude_json_is_one_line():
+    """--json makes stdout exactly ONE JSON line (the Connect Claude dialog
+    parses it), for --status and --remove, run as the real script with the
+    Claude folders pointed at an empty temp dir (nothing there to change)."""
+    import sys
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        env = dict(os.environ)
+        for k in ("APPDATA", "LOCALAPPDATA", "USERPROFILE"):
+            (Path(tmp) / k).mkdir()
+            env[k] = str(Path(tmp) / k)
+        script = str(REAL_ROOT / "mcp" / "connect_claude.py")
+        for flag, keys in (("--status", {"server_ready", "problem", "ahk_found", "desktop", "code"}),
+                           ("--remove", {"desktop", "code", "messages"})):
+            r = subprocess.run([sys.executable, script, flag, "--json"], capture_output=True,
+                               text=True, env=env, stdin=subprocess.DEVNULL, timeout=60)
+            lines = r.stdout.splitlines()
+            assert len(lines) == 1, f"{flag}: {r.stdout!r} {r.stderr!r}"
+            data = json.loads(lines[0])
+            assert set(data) == keys and r.returncode == 0, (flag, data, r.returncode)
+            if flag == "--status":
+                assert data["desktop"]["state"] == "not_installed", data
+                assert set(data["desktop"]) == {"state", "running"} and set(data["code"]) == {"state"}
+                assert data["code"]["state"] in ("not_connected", "not_installed")
+            else:
+                assert data["desktop"] == "absent" and data["code"] == "absent", data
+        assert not list((Path(tmp) / "APPDATA").iterdir()), "a status or remove wrote something"
+
+
+def test_connect_claude_json_on_every_path():
+    """--json gives exactly one JSON line even for --help ({"help"}, exit 0)
+    and wrong arguments ({"error"}, exit 2); and plain text written to a
+    file (Setup-MCP.bat's log) never fails on a character outside the code
+    page, such as a user name in a path (it is written as UTF-8)."""
+    import io
+    import sys
+    import connect_claude as cc
+    for argv, rc, key in ((["--help", "--json"], 0, "help"), (["--json", "--bogus"], 2, "error"),
+                          (["--status", "--check", "--json"], 2, "error")):
+        buf, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(err):
+            got = cc.main(argv)
+        lines = buf.getvalue().splitlines()
+        assert got == rc and len(lines) == 1 and set(json.loads(lines[0])) == {key}, \
+            (argv, got, buf.getvalue(), err.getvalue())
+        assert err.getvalue() == "", (argv, err.getvalue())
+        if key == "help":
+            assert "--status" in json.loads(lines[0])["help"]
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        env = {k: v for k, v in os.environ.items() if k.upper() not in ("PYTHONIOENCODING", "PYTHONUTF8")}
+        for k in ("APPDATA", "LOCALAPPDATA", "USERPROFILE"):
+            (Path(tmp) / k).mkdir()
+            env[k] = str(Path(tmp) / k)
+        env["VOICEKIT_AHK"] = "C:\\Tools\\Zebra Holdings \u0141\u00f3d\u017a\\AutoHotkey64.exe"
+        script = str(REAL_ROOT / "mcp" / "connect_claude.py")
+        r = subprocess.run([sys.executable, script, "--status"], capture_output=True, env=env,
+                           stdin=subprocess.DEVNULL, timeout=60)
+        assert r.returncode == 0, r.stderr.decode("utf-8", "replace")
+        assert "Zebra Holdings \u0141\u00f3d\u017a" in r.stdout.decode("utf-8"), r.stdout
+        r = subprocess.run([sys.executable, script, "--bogus"], capture_output=True, env=env,
+                           stdin=subprocess.DEVNULL, timeout=60)
+        assert r.returncode == 2 and b"unrecognized arguments" in r.stderr, r
+
+
+def test_connect_claude_needs_restart_answer():
+    """`--status --needs-restart` (the installer's restart advice) answers
+    by its exit code alone: 0 only when Claude Desktop is connected to THIS
+    copy and running; 1 when it isn't running, isn't connected, or points
+    at another copy; 2 without --status. --json gives one line."""
+    import io
+    other = {"command": r"D:\Old\mcp\.venv\Scripts\python.exe", "args": [r"D:\Old\mcp\server.py"]}
+
+    def ask(cc, *extra):
+        buf, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(err):
+            rc = cc.main(["--status", "--needs-restart", *extra])
+        return rc, buf.getvalue()
+
+    for running in (True, False):
+        with _connect_sandbox(running=running) as (cc, d, _):
+            assert ask(cc)[0] == 1, "Claude Desktop isn't installed"
+            _desktop_cfg(d).parent.mkdir(parents=True)
+            assert ask(cc)[0] == 1, "installed, not connected"
+            _desktop_cfg(d).write_text(json.dumps({"mcpServers": {"voicekit": other}}), encoding="utf-8")
+            assert ask(cc)[0] == 1, "connected to another copy"
+            _desktop_cfg(d).write_text(json.dumps({"mcpServers": {"voicekit": cc._our_spec()}}),
+                                       encoding="utf-8")
+            rc, out = ask(cc)
+            assert rc == (0 if running else 1) and len(out.splitlines()) == 1, (running, rc, out)
+            rc, out = ask(cc, "--json")
+            assert rc == (0 if running else 1) and json.loads(out) == {"needs_restart": running}, out
+            buf, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(err):
+                assert cc.main(["--needs-restart", "--json"]) == 2
+            assert set(json.loads(buf.getvalue())) == {"error"}, buf.getvalue()
+
+
+def test_connect_claude_finds_claude_code_off_path():
+    """Claude Code installed after VoiceKit started isn't on the PATH it
+    inherited, so `claude` is also looked for where its installers put it:
+    %USERPROFILE%\\.local\\bin\\claude.exe (the native installer),
+    %APPDATA%\\npm\\claude.cmd (npm) and the winget links folder - by
+    existence only, in throwaway profile folders. Claude Desktop's own
+    claude.exe is never taken for it."""
+    import connect_claude as cc
+    real = cc._claude_exe
+    with _connect_sandbox() as (_cc, d, _):
+        old_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = str(d / "empty")
+        try:
+            assert real() is None
+            npm =d / "APPDATA" / "npm" / "claude.cmd"
+            npm.parent.mkdir(parents=True)
+            npm.write_text("@echo off\r\n", encoding="ascii")
+            assert real() == str(npm)
+            native = d / "USERPROFILE" / ".local" / "bin" / "claude.exe"
+            native.parent.mkdir(parents=True)
+            native.write_bytes(b"")
+            assert real() == str(native), "the native installer's command comes first"
+            native.unlink()
+            npm.unlink()
+            wg = d / "LOCALAPPDATA" / "Microsoft" / "WinGet" / "Links" / "claude.exe"
+            wg.parent.mkdir(parents=True)
+            wg.write_bytes(b"")
+            assert real() == str(wg)
+            wg.unlink()
+            desk = d / "LOCALAPPDATA" / "AnthropicClaude" / "app-1.0.0" / "claude.exe"
+            desk.parent.mkdir(parents=True)
+            desk.write_bytes(b"")
+            assert real() is None, "Claude Desktop's claude.exe is not Claude Code"
+            (d / "USERPROFILE" / ".local" / "bin" / "claude.exe").mkdir(parents=True)
+            assert real() is None, "a folder named claude.exe is not the command"
+            # On PATH it is found there first, as before.
+            onpath = d / "bin"
+            onpath.mkdir()
+            (onpath / "claude.exe").write_bytes(b"")
+            os.environ["PATH"] = str(onpath)
+            assert Path(real()).parent == onpath
+        finally:
+            os.environ["PATH"] = old_path
+
+
+def _fake_venv(root: Path, dists=("fastmcp-3.4.4", "mcp-1.28.1", "pydantic-2.13.4",
+                                  "openpyxl-3.1.5"), version="3.12.10") -> Path:
+    """A venv laid out on disk the way python -m venv + pip leave it (empty
+    files, no interpreter that runs). Returns its python.exe."""
+    base = root / "Base Python"
+    base.mkdir(parents=True, exist_ok=True)
+    (base / "python.exe").write_bytes(b"")
+    venv = root / ".venv"
+    (venv / "Scripts").mkdir(parents=True, exist_ok=True)
+    (venv / "Scripts" / "python.exe").write_bytes(b"")
+    (venv / "pyvenv.cfg").write_text(f"home = {base}\ninclude-system-site-packages = false\n"
+                                     f"version = {version}\n", encoding="utf-8")
+    site = venv / "Lib" / "site-packages"
+    site.mkdir(parents=True, exist_ok=True)
+    for dist in dists:
+        (site / f"{dist}.dist-info").mkdir()
+    return venv / "Scripts" / "python.exe"
+
+
+def test_connect_claude_status_reads_the_disk():
+    """--status decides server_ready from the files on disk, starting no
+    process (the dialog waits on it): the venv python, the Python it was made
+    from (pyvenv.cfg 'home'), and each distribution's metadata in
+    site-packages, fastmcp 3 or newer. The real --status stays well under a
+    second; --check stays the real proof."""
+    import connect_claude as cc
+    orig = cc.PYTHON
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        try:
+            root = Path(tmp)
+            cc.PYTHON = root / "none" / "python.exe"
+            ok, why = cc.server_ready()
+            assert not ok and "isn't set up yet" in why
+            cc.PYTHON = _fake_venv(root / "good")
+            assert cc.server_ready() == (True, ""), cc.server_ready()
+            cc.PYTHON = _fake_venv(root / "slim", dists=("fastmcp_slim-3.4.4", "mcp-1.28.1",
+                                                         "pydantic-2.13.4", "openpyxl-3.1.5"))
+            ok, why = cc.server_ready()
+            assert not ok and "missing (fastmcp)" in why, why
+            cc.PYTHON = _fake_venv(root / "old", dists=("fastmcp-2.14.0", "mcp-1.28.1",
+                                                        "pydantic-2.13.4", "openpyxl-3.1.5"))
+            ok, why = cc.server_ready()
+            assert not ok and "fastmcp 3 or newer" in why, why
+            cc.PYTHON = _fake_venv(root / "noxl", dists=("fastmcp-3.4.4", "MCP-1.28.1", "pydantic-2.13.4"))
+            ok, why = cc.server_ready()
+            assert not ok and "missing (openpyxl)" in why, why
+            cc.PYTHON = _fake_venv(root / "gone")
+            (root / "gone" / "Base Python" / "python.exe").unlink()
+            ok, why = cc.server_ready()
+            assert not ok and "is gone" in why, why
+            cc.PYTHON = _fake_venv(root / "py39", version="3.9.13")
+            ok, why = cc.server_ready()
+            assert not ok and "older than Python 3.10" in why, why
+        finally:
+            cc.PYTHON = orig
+    if cc.PYTHON.exists():
+        t0 = time.perf_counter()
+        s = cc.status()
+        took = time.perf_counter() - t0
+        print(f"      (status() on the real venv: {took * 1000:.0f} ms, server_ready {s['server_ready']})")
+        assert took < 1.5, f"--status took {took:.2f} s"
+        assert set(s) == {"server_ready", "problem", "ahk_found", "desktop", "code"}
+
+
+def _server_tool_count() -> int:
+    import ast
+    src = (REAL_ROOT / "mcp" / "server.py").read_text(encoding="utf-8")
+    n = 0
+    for node in ast.walk(ast.parse(src)):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in node.decorator_list:
+                target = dec.func if isinstance(dec, ast.Call) else dec
+                if isinstance(target, ast.Attribute) and target.attr == "tool" \
+                        and isinstance(target.value, ast.Name) and target.value.id == "mcp":
+                    n += 1
+    return n
+
+
+def test_connect_claude_check_starts_the_real_server():
+    """--check starts exactly the registered command (this folder's venv
+    python + server.py) on stdio pipes and does initialize ->
+    notifications/initialized -> tools/list: the real server answers with
+    every tool. A server that dies names its last stderr line; one that
+    never answers is ended, whole tree, at the bound."""
+    import connect_claude as cc
+    if not cc.PYTHON.exists():
+        print("      (skipped: mcp\\.venv isn't set up)")
+        return
+    res = cc.check()
+    assert res["ok"] and res["error"] == "", res
+    assert res["tools"] == _server_tool_count(), (res, _server_tool_count())
+    assert 0 < res["seconds"] < cc.CHECK_TIMEOUT_S
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        dies = Path(tmp) / "dies.py"
+        dies.write_text("import sys\nsys.stderr.write('ImportError: no fastmcp here\\n')\nsys.exit(1)\n",
+                        encoding="utf-8")
+        pidfile = Path(tmp) / "pids.txt"
+        hangs = Path(tmp) / "hangs.py"
+        hangs.write_text(
+            "import subprocess, sys, time\n"
+            "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+            f"open({str(pidfile)!r}, 'w').write(f'{{c.pid}}')\n"
+            "sys.stdin = None\ntime.sleep(120)\n", encoding="utf-8")
+        orig = cc.SERVER
+        try:
+            cc.SERVER = dies
+            res = cc.check()
+            assert not res["ok"] and "no fastmcp here" in res["error"], res
+            cc.SERVER = hangs
+            t0 = time.monotonic()
+            res = cc.check(timeout_s=4)
+            assert not res["ok"] and "didn't answer within 4 s" in res["error"], res
+            assert time.monotonic() - t0 < 25, "the bound wasn't kept"
+        finally:
+            cc.SERVER = orig
+        grandchild = int(pidfile.read_text())
+        deadline = time.time() + 10
+        while time.time() < deadline and vk._pid_image(grandchild):
+            time.sleep(0.2)
+        assert not vk._pid_image(grandchild), "the server's child outlived the check"
+
+
+def test_connect_claude_ahk_lookup_matches_the_writer():
+    """--status's ahk_found uses the same AutoHotkey lookup as
+    voicekit_writer.AHK_EXE, repeated in connect_claude.py so that script
+    stays standard-library only."""
+    import connect_claude as cc
+    assert cc.ahk_exe() == vk.AHK_EXE or os.environ.get("VOICEKIT_AHK"), (cc.ahk_exe(), vk.AHK_EXE)
+    old = os.environ.get("VOICEKIT_AHK")
+    os.environ["VOICEKIT_AHK"] = r"C:\Tools\AutoHotkey64.exe"
+    try:
+        assert cc.ahk_exe() == r"C:\Tools\AutoHotkey64.exe"
+    finally:
+        if old is None:
+            os.environ.pop("VOICEKIT_AHK", None)
+        else:
+            os.environ["VOICEKIT_AHK"] = old
+
+
+def _pip_line(text: str) -> str:
+    m = re.search(r"-m pip install ([^\r\n>]*)", text)
+    assert m, "no pip install line"
+    return m.group(1).strip()
+
+
+def test_setup_installs_the_tested_set():
+    """requirements.txt no longer admits fastmcp 2 (its sync tools run on the
+    event loop: cancelling and concurrent calls stop working) and bounds the
+    mcp SDK the cancel patch was verified on; constraints.txt pins the tested
+    versions of what the server's behaviour depends on - unconditionally only
+    pure-Python packages (an exact pin of a compiled one has no ready-made
+    package on a newer Python or on ARM64, and setup failed there), and
+    pydantic/pydantic-core only up to a Python version; Setup-MCP.bat and
+    the installer's refresh use the same pip line, and both retry once
+    without the constraints; the batch files stay ASCII with CRLF; quiet
+    mode's exit codes are all there; the installer says to restart Claude
+    Desktop only when it is running this copy's server and something changed;
+    and Uninstall.bat disconnects Claude (with any Python 3 when the folder's
+    own can't run) before it deletes the folder."""
+    from importlib import metadata
+    mcp_dir = REAL_ROOT / "mcp"
+    req = (mcp_dir / "requirements.txt").read_text(encoding="utf-8")
+    assert re.search(r"(?m)^fastmcp>=3\.4,<4$", req) and re.search(r"(?m)^mcp>=1\.\d+,<1\.\d+$", req), req
+    pinned = re.findall(r"(?m)^([A-Za-z0-9_.\-]+)==([^\s;]+)[ \t]*(?:;(.*))?$",
+                        (mcp_dir / "constraints.txt").read_text(encoding="utf-8"))
+    norm = {re.sub(r"[-_.]+", "-", k).lower(): v for k, v, _ in pinned}
+    markers = {re.sub(r"[-_.]+", "-", k).lower(): (m or "").strip() for k, _, m in pinned}
+    for pkg in ("fastmcp", "fastmcp-slim", "mcp", "openpyxl"):
+        assert pkg in norm and not markers[pkg], f"constraints.txt doesn't pin {pkg}"
+    for pkg in ("pydantic", "pydantic-core"):
+        assert pkg in norm and re.fullmatch(r'python_version\s*<\s*"3\.\d+"', markers[pkg]), \
+            f"{pkg} must be pinned only up to a Python version: {markers.get(pkg)!r}"
+    for pkg in ("cryptography", "rpds-py", "pyyaml", "pywin32", "cffi", "watchfiles"):
+        assert pkg not in norm, f"{pkg} is compiled: an exact pin breaks setup on a newer Python or ARM64"
+    try:
+        from packaging.markers import Marker
+    except ImportError:
+        Marker = None
+    for pkg, pin in norm.items():
+        try:
+            have = metadata.version(pkg)
+        except metadata.PackageNotFoundError:
+            continue
+        if markers[pkg] and (Marker is None or not Marker(markers[pkg]).evaluate()):
+            continue
+        assert have == pin, f"{pkg} {have} is installed but constraints.txt pins {pin}"
+        if not markers[pkg]:
+            compiled = [str(f) for f in (metadata.files(pkg) or []) if str(f).endswith(".pyd")]
+            assert not compiled, f"{pkg} is pinned on every Python but isn't pure Python: {compiled}"
+    assert int(norm["fastmcp"].split(".")[0]) == 3
+    lo, hi = re.search(r"(?m)^mcp>=([\d.]+),<([\d.]+)$", req).groups()
+    ver = tuple(int(x) for x in norm["mcp"].split("."))
+    assert tuple(int(x) for x in lo.split(".")) <= ver < tuple(int(x) for x in hi.split("."))
+    setup = (mcp_dir / "Setup-MCP.bat").read_bytes()
+    installer = (REAL_ROOT / "build" / "Install-VoiceKit.cmd").read_bytes()
+    uninstall = (REAL_ROOT / "Uninstall.bat").read_bytes()
+    for name, raw in (("Setup-MCP.bat", setup), ("Install-VoiceKit.cmd", installer),
+                      ("Uninstall.bat", uninstall)):
+        raw.decode("ascii")
+        assert b"\n" not in raw.replace(b"\r\n", b""), f"{name} must keep CRLF endings"
+    setup_t, inst_t, un_t = (b.decode("ascii") for b in (setup, installer, uninstall))
+    line = _pip_line(setup_t)
+    assert line == _pip_line(inst_t), "the installer's refresh must use Setup-MCP.bat's pip line"
+    assert "--upgrade" in line and "-r requirements.txt -c constraints.txt" in line
+    for name, text in (("Setup-MCP.bat", setup_t), ("Install-VoiceKit.cmd", inst_t)):
+        lines = [m.strip() for m in re.findall(r"-m pip install ([^\r\n>]*)", text)]
+        assert lines == [line, line.replace(" -c constraints.txt", "")], \
+            f"{name}: one install with the constraints, then one retry without: {lines}"
+    for code in (10, 11, 12, 13, 14, 15, 16):
+        assert f"exit /b {code}" in setup_t, f"Setup-MCP.bat never exits {code}"
+        assert re.search(rf"(?m)^rem +{code} ", setup_t), f"Setup-MCP.bat's header doesn't explain {code}"
+    assert "Likely cause: %PIPCAUSE%" in setup_t
+    assert "connect_claude.py --check" in setup_t and "connect_claude.py --connect" in setup_t
+    assert r'logs\mcp-setup.lock' in setup_t and r'logs\mcp-setup.lock' in inst_t, "one lock for both"
+    lock_ps = [ln for ln in setup_t.splitlines() if ln.startswith("powershell") and "$env:LOCK" in ln]
+    assert len(lock_ps) == 2 and lock_ps == [ln for ln in inst_t.splitlines()
+                                             if ln.startswith("powershell") and "$env:LOCK" in ln], \
+        "the installer must take and release the setup lock exactly as Setup-MCP.bat does"
+    assert 'rmdir /s /q "%LOCK%"' in setup_t and 'rmdir /s /q "%LOCK%"' in inst_t
+    assert "connect_claude.py --status --needs-restart" in inst_t and "findstr /r" not in inst_t, \
+        "the restart advice asks connect_claude.py for an exit code, never matches its JSON text"
+    restart = [ln for ln in inst_t.splitlines() if "Restart Claude Desktop" in ln]
+    assert len(restart) == 1 and restart[0].startswith("if defined DRESTART echo"), restart
+    assert "Quit Claude Desktop" not in inst_t.split("\r\n:mcpfail\r\n", 1)[1].split("\r\n:mcpbusy\r\n", 1)[0], \
+        "a failure that isn't a locked file must not blame Claude Desktop"
+    assert un_t.index("call :disconnect") < un_t.index("rmdir /s /q \"%HERE%\"")
+    assert '%* "%HERE%\\mcp\\connect_claude.py" --remove' in un_t
+    assert "call :disconnect py -3" in un_t and "call :disconnect python" in un_t
+    assert "claude mcp remove voicekit --scope user" in un_t, "what to do when nothing could run it"
+    assert "click Connect Claude" in inst_t
+
+
+def _pid_alive(pid: int) -> bool:
+    import ctypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.restype = ctypes.c_void_p
+    h = k32.OpenProcess(0x101000, False, pid)        # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return False
+    try:
+        return k32.WaitForSingleObject(ctypes.c_void_p(h), 0) == 0x102   # WAIT_TIMEOUT: still running
+    finally:
+        k32.CloseHandle(ctypes.c_void_p(h))
+
+
+def _start_ticks(pid: int) -> str:
+    """A process's start time the way Setup-MCP.bat's lock records it."""
+    r = subprocess.run(["powershell", "-NoProfile", "-Command",
+                        f"(Get-Process -Id {pid}).StartTime.ToUniversalTime().Ticks"],
+                       capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+    assert r.stdout.strip().isdigit(), (r.stdout, r.stderr)
+    return r.stdout.strip()
+
+
+def test_setup_mcp_quiet_exit_codes():
+    """`Setup-MCP.bat quiet` run for real on a COPY in a temp folder whose
+    name has a space and an '&': empty requirements, and a stub
+    connect_claude.py whose --check / --connect exit codes are set per run;
+    pip never reaches the network (PIP_NO_INDEX). It never pauses, writes
+    everything to <root>\\logs\\mcp-setup.log, and exits 0 / 13 / 14 (no
+    Claude app) / 15 (connecting failed) / 16 (another setup holds the lock,
+    which a stale one doesn't: its owner has ended, or it has no owner file
+    and is 25 minutes old - a live owner's lock is never taken); the lock
+    names its owner and is always removed. A working venv is
+    used without looking for a base Python (none on PATH); a failed install
+    is retried without the constraints, and one that still fails exits 12
+    with a 'Likely cause:' line, a 'python' cause making the next run look
+    for a better Python and rebuild; a venv whose base Python is gone is
+    rebuilt. Then the installer's refresh block is lifted and run against
+    the same copy: the restart advice only when Claude Desktop runs this
+    copy's server and something changed; the lock is respected."""
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        root = Path(tmp) / "Voice Kit & Co"
+        mcp_dir = root / "mcp"
+        mcp_dir.mkdir(parents=True)
+        shutil.copyfile(REAL_ROOT / "mcp" / "Setup-MCP.bat", mcp_dir / "Setup-MCP.bat")
+        req, cons = mcp_dir / "requirements.txt", mcp_dir / "constraints.txt"
+        req.write_text("# nothing to install\n", encoding="ascii")
+        cons.write_text("", encoding="ascii")
+        # The stub's exit code comes from VK_STUB_<its last flag>; with
+        # VK_STUB_SHOWLOCK it also prints the setup lock's owner file.
+        (mcp_dir / "connect_claude.py").write_text(
+            "import os, sys\n"
+            "flag = sys.argv[-1][2:].replace('-', '_') if len(sys.argv) > 1 else 'none'\n"
+            "print(f'stub {flag}')\n"
+            "if os.environ.get('VK_STUB_SHOWLOCK'):\n"
+            "    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'logs',\n"
+            "                     'mcp-setup.lock', 'owner')\n"
+            "    print('owner=' + (open(p).read().strip() if os.path.exists(p) else 'none'))\n"
+            "sys.exit(int(os.environ.get('VK_STUB_' + flag.upper(), '0')))\n",
+            encoding="utf-8")
+        log = root / "logs" / "mcp-setup.log"
+        lock = root / "logs" / "mcp-setup.lock"
+        base_env = {k: v for k, v in os.environ.items() if not k.upper().startswith("VK_STUB")}
+        base_env["PIP_NO_INDEX"] = "1"
+
+        def run(**env):
+            e = dict(base_env, **env)
+            r = subprocess.run(f'cmd.exe /d /s /c ""{mcp_dir / "Setup-MCP.bat"}" quiet"',
+                               capture_output=True, text=True, env=e, stdin=subprocess.DEVNULL,
+                               timeout=240)
+            assert r.stdout.strip() == "", f"quiet mode printed: {r.stdout!r}"
+            text = log.read_text(encoding="mbcs", errors="replace") if log.exists() else ""
+            if r.returncode != 16:
+                assert not lock.exists(), f"exit {r.returncode} left the lock behind"
+            return r.returncode, text
+
+        rc, text = run()
+        if rc == 10:
+            print("      (skipped: no Python 3.10+ that Setup-MCP.bat can find on PATH)")
+            return
+        assert rc == 0, (rc, text)
+        assert "stub check" in text and "stub connect" in text, text
+        assert (mcp_dir / ".venv" / "Scripts" / "python.exe").is_file()
+        rc, text = run(VK_STUB_CHECK="1")
+        assert rc == 13 and "stub connect" not in text, (rc, text)
+        rc, text = run(VK_STUB_CONNECT="2")
+        assert rc == 14, (rc, text)
+        rc, text = run(VK_STUB_CONNECT="1")
+        assert rc == 15, (rc, text)
+        # The venv works, so no base Python is needed: none on PATH, none
+        # where the installers put one (a window opened before the install).
+        empty = Path(tmp) / "empty"
+        empty.mkdir()
+        sysdir = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
+        # (os.environ's keys are upper case here; a mixed-case key would be a second entry)
+        rc, text = run(PATH=sysdir, LOCALAPPDATA=str(empty), PROGRAMFILES=str(empty))
+        assert rc == 0 and "Using the existing Python environment" in text, (rc, text)
+        assert "Looking for Python" not in text, text
+        # The lock names its owner (the setup's cmd.exe: id and start time),
+        # which has ended once the setup has.
+        rc, text = run(VK_STUB_SHOWLOCK="1")
+        own = re.search(r"owner=(\d+) (\d+)", text)
+        assert rc == 0 and own, (rc, text)
+        assert own.group(1) != str(os.getpid()) and not _pid_alive(int(own.group(1))), own.group(0)
+        # Another setup holds the lock: 16, nothing touched. A lock with no
+        # owner file (an older VoiceKit's, or one being made this instant)
+        # is stale only after 25 minutes.
+        lock.mkdir()
+        before = log.read_bytes()
+        rc, _ = run()
+        assert rc == 16 and lock.is_dir() and log.read_bytes() == before, rc
+        old = time.time() - 3600
+        os.utime(lock, (old, old))
+        rc, text = run()
+        assert rc == 0 and not lock.exists(), (rc, text)
+        # A lock whose owner still runs is never taken, however old it is.
+        live = f"{os.getpid()} {_start_ticks(os.getpid())}"
+        lock.mkdir()
+        (lock / "owner").write_text(live, encoding="ascii")
+        os.utime(lock, (old, old))
+        rc, _ = run()
+        assert rc == 16 and (lock / "owner").read_text(encoding="ascii") == live, rc
+        # Its owner has ended (a setup stopped by the dialog's time limit, a
+        # window closed mid-way), or the id now belongs to another process
+        # (the start time differs): taken over at once.
+        gone = subprocess.Popen(["cmd", "/d", "/c", "exit"], stdin=subprocess.DEVNULL)
+        gone.wait()
+        for owner in (f"{gone.pid} 1", f"{os.getpid()} 1"):
+            shutil.rmtree(lock, ignore_errors=True)
+            lock.mkdir()
+            (lock / "owner").write_text(owner, encoding="ascii")
+            rc, text = run()
+            assert rc == 0 and not lock.exists(), (owner, rc, text)
+            assert not list(lock.parent.glob("mcp-setup.lock.stale-*")), "a stale lock was left renamed"
+        # The tested versions can't be installed: retried without them.
+        cons.write_text("this is not a requirement ===\n", encoding="ascii")
+        rc, text = run()
+        assert rc == 0 and "trying again with the newest versions" in text, (rc, text)
+        assert text.count("Installing the tested versions") == 1, text
+        # Still failing: 12, with the cause, and a 'python' cause makes the
+        # next run look for a better Python and rebuild the venv.
+        req.write_text("zebra-holdings-no-such-package==1.0\n", encoding="ascii")
+        rc, text = run()
+        assert rc == 12 and "Likely cause: python - " in text, (rc, text)
+        assert (mcp_dir / ".venv" / "voicekit-rebuild").exists()
+        req.write_text("# nothing to install\n", encoding="ascii")
+        cons.write_text("", encoding="ascii")
+        rc, text = run()
+        assert rc == 0 and "Looking for Python" in text and "rebuilding" in text, (rc, text)
+        assert not (mcp_dir / ".venv" / "voicekit-rebuild").exists()
+        cfg = mcp_dir / ".venv" / "pyvenv.cfg"
+        cfg.write_text(re.sub(r"(?m)^home = .*$", r"home = C:\\NoSuchPython",
+                              cfg.read_text(encoding="utf-8")), encoding="utf-8")
+        rc, text = run()
+        assert rc == 0 and "broken" in text, (rc, text)
+
+        # The installer's refresh, lifted, on this copy (TARGET = root).
+        inst = (REAL_ROOT / "build" / "Install-VoiceKit.cmd").read_text(encoding="ascii")
+        m = re.search(r'(?ms)^if not exist "%TARGET%\\mcp\\\.venv\\Scripts\\python\.exe" goto :mcpdone\r?$'
+                      r'.*?^:mcpdone\r?$', inst)
+        assert m, "the installer's refresh block wasn't found"
+        wrapper = Path(tmp) / "refresh.cmd"
+        wrapper.write_bytes(("@echo off\r\nsetlocal enableextensions\r\n"
+                             f'set "TARGET={root}"\r\n'
+                             + m.group(0).replace("\r\n", "\n").replace("\n", "\r\n")
+                             + "\r\nexit /b 0\r\n").encode("ascii"))
+
+        def refresh(**env):
+            r = subprocess.run(["cmd", "/d", "/c", str(wrapper)], capture_output=True, text=True,
+                               env=dict(base_env, **env), stdin=subprocess.DEVNULL, timeout=240)
+            assert not lock.exists(), "the refresh left the lock behind"
+            return r.stdout
+
+        # connect_claude.py --status --needs-restart: exit 0 = Claude Desktop
+        # is connected to this copy and running.
+        running, stopped = {"VK_STUB_NEEDS_RESTART": "0"}, {"VK_STUB_NEEDS_RESTART": "1"}
+        out = refresh(**running)
+        assert "Updating the Claude connection" in out and "Restart" not in out, out
+        out = refresh(**running, MCPNEW="1")
+        assert "Restart Claude Desktop" in out, out
+        out = refresh(**stopped, MCPNEW="1")
+        assert "Restart" not in out, out
+        cons.write_text("this is not a requirement ===\n", encoding="ascii")
+        out = refresh(**running)
+        assert "couldn't be updated" not in out, out
+        assert "trying again without constraints.txt" in log.read_text(encoding="mbcs", errors="replace")
+        req.write_text("zebra-holdings-no-such-package==1.0\n", encoding="ascii")
+        out = refresh()
+        assert "couldn't be updated" in out and "Quit Claude Desktop" not in out, out
+        req.write_text("# nothing to install\n", encoding="ascii")
+        lock.mkdir()
+        try:
+            r = subprocess.run(["cmd", "/d", "/c", str(wrapper)], capture_output=True, text=True,
+                               env=base_env, stdin=subprocess.DEVNULL, timeout=60)
+            assert "being set up right now" in r.stdout and lock.is_dir(), r.stdout
+            # A setup that has ended doesn't stop the refresh.
+            (lock / "owner").write_text(f"{gone.pid} 1", encoding="ascii")
+            out = refresh()
+            assert "Updating the Claude connection" in out and "being set up" not in out, out
+        finally:
+            shutil.rmtree(lock, ignore_errors=True)
+
+
+def test_uninstall_disconnects_with_any_python():
+    """Uninstall.bat's disconnect, lifted and run against a throwaway folder
+    with a stub connect_claude.py: when the folder's own venv python can't
+    run (the Python it was made from is gone: the launcher exits 103), it
+    disconnects with another Python 3; a failed removal says so; and when no
+    Python can run it, it says Claude may still list VoiceKit and how to
+    remove it there. It waits for a key before the folder is deleted."""
+    import sys
+    text = (REAL_ROOT / "Uninstall.bat").read_text(encoding="ascii")
+    main = re.search(r'(?ms)^if not exist "%HERE%\\mcp\\connect_claude\.py" goto :unregistered\r?$'
+                     r'.*?^:unregistered\r?$', text)
+    sub = re.search(r"(?ms)^:disconnect\r?$.*?^exit /b 0\r?$", text)
+    assert main and sub, "Uninstall.bat's disconnect wasn't found"
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        here = Path(tmp) / "Voice Kit & Co"
+        scripts = here / "mcp" / ".venv" / "Scripts"
+        scripts.mkdir(parents=True)
+        launcher = Path(sys.executable)
+        if (launcher.parent.parent / "pyvenv.cfg").is_file():
+            shutil.copyfile(launcher, scripts / "python.exe")      # the venv launcher itself
+            (scripts.parent / "pyvenv.cfg").write_text("home = C:\\NoSuchPython\n"
+                                                       "include-system-site-packages = false\n",
+                                                       encoding="ascii")
+        (here / "mcp" / "connect_claude.py").write_text(
+            "import os, sys\nprint('stub', ' '.join(sys.argv[1:]))\n"
+            "sys.exit(int(os.environ.get('VK_STUB_REMOVE', '0')))\n", encoding="ascii")
+        wrapper = Path(tmp) / "disconnect.cmd"
+        body = (main.group(0) + "\r\necho END\r\nexit /b 0\r\n" + sub.group(0))
+        wrapper.write_bytes(("@echo off\r\nsetlocal enableextensions\r\n"
+                             f'set "HERE={here}"\r\n'
+                             + body.replace("\r\n", "\n").replace("\n", "\r\n")).encode("ascii"))
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("VK_STUB")}
+        base_dir = Path(sys.base_prefix)
+
+        def run(**extra):
+            r = subprocess.run(["cmd", "/d", "/c", str(wrapper)], input="\r\n\r\n", capture_output=True,
+                               text=True, env=dict(env, **extra), timeout=120)
+            assert "END" in r.stdout, r.stdout
+            return r.stdout
+
+        sysdir = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
+        # Only a base Python on PATH (as 'python'): the broken venv is skipped.
+        out = run(PATH=f"{sysdir};{base_dir}")
+        assert "stub --remove" in out and "No Python could run" not in out, out
+        assert "Press any key" in out, "the result must stay on screen before the delete"
+        out = run(PATH=f"{sysdir};{base_dir}", VK_STUB_REMOVE="1")
+        assert "couldn't be disconnected" in out, out
+        out = run(PATH=sysdir)
+        assert "stub" not in out and "No Python could run" in out, out
+        assert "claude mcp remove voicekit --scope user" in out and "Edit Config" in out, out
+
+
 def test_tool_names_refused_and_delete_protection_is_for_the_tool():
     """Delete protection is for the tool's script in macros\\ (lib\\_Common.ahk
     DeleteMacroArtifacts / DeleteWorkflowArtifacts): a hotkey module named
@@ -1857,7 +3094,8 @@ def test_new_workflow_refuses_a_taken_loop_entry():
         assert not (sm / "Smith.lnk").exists()
         got = vk.create_workflow("James", [["wait", "100", "", ""]])
         again = vk.create_workflow("James", [["wait", "200", "", ""]])
-        assert again["replaced"] and (sm / "loop James.lnk").exists(), (got, again)
+        assert again.get("replaced") and "replaced" not in got and \
+            (sm / "loop James.lnk").exists(), (got, again)
 
 
 def _shortcut_fields(lnk: Path, root: Path) -> tuple:
@@ -1973,7 +3211,10 @@ def test_delete_module_takes_its_status_and_stop_files():
         got = vk.delete_automation("StatusProbeZz", "hotkey_module")
         assert not status.exists() and not stop.exists(), got
         assert other.exists(), "another module's status line must stay"
-        assert str(status) in got["removed"], got["removed"]
+        # Short names, never full paths.
+        assert "logs\\body-status-StatusProbeZz.txt" in got["removed"], got["removed"]
+        assert "hotkeys\\StatusProbeZz.ahk" in got["removed"], got["removed"]
+        assert not any(str(d).lower() in r.lower() for r in got["removed"]), got["removed"]
 
 
 def test_snippet_guards_reject_before_writing():
@@ -2019,6 +3260,62 @@ def test_wait_step_guard_matches_the_engine():
             assert "wait" in str(e), e
 
 
+def test_list_automations_is_compact_and_flags_unwired_modules():
+    """A listing entry
+    carries only what its name doesn't say — no file path, base only when it
+    isn't the name without spaces, voice_phrase only where it isn't "open
+    <name>" (one top-level note states the rule) — and a hotkey module whose
+    file exists but isn't wired in says so instead of looking like a working
+    one: not_loaded (not in hotkeys\\_index.ahk, or quarantined there) or
+    unregistered (loads, but no bridge-map.txt line). read_hotkey_module
+    says the same and how to wire it in again."""
+    with _sandbox() as d:
+        hk = d / "hotkeys"
+        for stem in ("WiredZz", "LooseZz", "ParkedZz", "UnregZz"):
+            (hk / f"{stem}.ahk").write_text(f"; {stem}\n", encoding="utf-8")
+        (hk / "_index.ahk").write_text(
+            "#Requires AutoHotkey v2.0\n"
+            '#Include "%A_ScriptDir%\\hotkeys\\WiredZz.ahk"\n'
+            '; #Include "%A_ScriptDir%\\hotkeys\\ParkedZz.ahk"   ; quarantined 2026-11-01\n'
+            '#Include "%A_ScriptDir%\\hotkeys\\UnregZz.ahk"\n', encoding="utf-8")
+        (d / "bridge-map.txt").write_text(
+            "Ctrl+Alt+Shift+Q|Wired Zz|hotkeys\\WiredZz.ahk|2026-11-01\n"
+            "Ctrl+Alt+Shift+R|say parked|hotkeys\\ParkedZz.ahk|2026-11-01\n", encoding="utf-8")
+        (d / "workflows" / "SmithFlowZz.steps.txt").write_text("; p\nwait|100||\n", encoding="utf-8")
+        (d / "macros" / "SmithFlowZz.ahk").write_text(vk.workflow_stub("Smith Flow Zz", "SmithFlowZz"),
+                                                      encoding="utf-8")
+        (d / "macros" / "MadeByMcpZz.ahk").write_text(
+            vk._launch_content("Made By Mcp Zz", 'TrayTip("x")'), encoding="utf-8")
+
+        listing = vk.list_automations()
+        assert 'open <name>' in listing["note"] and 'open loop <name>' in listing["note"], listing
+        assert "not_loaded" in listing["note"], "an unwired module's flag is explained once"
+        blob = json.dumps(listing)
+        assert str(d).replace("\\", "\\\\") not in blob and '"file":' not in blob, \
+            "no entry carries a file path"
+        assert listing["workflows"] == [{"name": "Smith Flow Zz"}], listing["workflows"]
+        made = next(e for e in listing["launch_macros"] if e["name"] == "Made By Mcp Zz")
+        assert made == {"name": "Made By Mcp Zz", "kind": "raw_script"}, \
+            f"a generated header is no description: {made}"
+        mods = {e["name"]: e for e in listing["hotkey_modules"]}
+        assert mods["Wired Zz"] == {"name": "Wired Zz", "combo": "Ctrl+Alt+Shift+Q"}, mods
+        assert mods["Loose Zz"]["not_loaded"] == "not in hotkeys\\_index.ahk", mods
+        assert "quarantined" not in mods["Parked Zz"]["not_loaded"] and \
+            "failed load" in mods["Parked Zz"]["not_loaded"], mods
+        assert mods["Parked Zz"]["voice_phrase"] == "say parked", "a differing phrase is kept"
+        assert "not_loaded" not in mods["Unreg Zz"] and \
+            mods["Unreg Zz"]["unregistered"] == "no line in bridge-map.txt", mods
+
+        loose = vk.read_hotkey_module("Loose Zz")
+        assert loose["not_loaded"] == "not in hotkeys\\_index.ahk", loose
+        assert "does nothing" in loose["note"] and "create_hotkey_module" in loose["note"], loose
+        wired = vk.read_hotkey_module("Wired Zz")
+        assert not {"not_loaded", "unregistered", "note", "base"} & set(wired), wired
+        assert wired["bridge_key"] == "Ctrl+Alt+Shift+Q" and wired["name"] == "Wired Zz", wired
+        unreg = vk.read_hotkey_module("Unreg Zz")
+        assert unreg["unregistered"] and "does nothing" not in unreg["note"], unreg
+
+
 def test_list_and_bridge_resolution():
     """list_automations categories exist; VoiceKit's tools are separated out;
     bridge entries resolve by phrase and by key letter."""
@@ -2026,10 +3323,10 @@ def test_list_and_bridge_resolution():
     for k in ("workflows", "launch_macros", "ai_actions", "hotkey_modules",
               "snippets", "voicekit_tools"):
         assert k in listing, f"missing category {k}"
-    tool_bases = {t["base"] for t in listing["voicekit_tools"]}
+    tool_bases = {_lbase(t) for t in listing["voicekit_tools"]}
     if (vk.REPO_ROOT / "macros" / "VoiceKitHome.ahk").exists():
         assert "VoiceKitHome" in tool_bases
-        home = next(t for t in listing["voicekit_tools"] if t["base"] == "VoiceKitHome")
+        home = next(t for t in listing["voicekit_tools"] if _lbase(t) == "VoiceKitHome")
         assert home["voice_phrase"] == "open voice kit"
     entries = vk.get_bridge_map()["entries"]
     if entries:
@@ -2097,7 +3394,7 @@ def test_delete_guards_are_nondestructive():
     # A non-workflow macro must not lose its .lnk to type='workflow'.
     listing = vk.list_automations()
     guardable = [e for e in listing["launch_macros"] + listing["ai_actions"]
-                 if e["base"].lower() not in vk._DELETE_PROTECTED_LOWER]
+                 if _lbase(e).lower() not in vk._DELETE_PROTECTED_LOWER]
     if guardable:
         try:
             vk.delete_automation(guardable[0]["name"], "workflow")
@@ -2172,9 +3469,9 @@ def test_companion_hotkey_folds_into_listing_and_delete_cleans_up():
             encoding="utf-8")
 
         listing = vk.list_automations()
-        wf = next(w for w in listing["workflows"] if w["base"] == base)
+        wf = next(w for w in listing["workflows"] if _lbase(w) == base)
         assert wf.get("hotkey") == "Ctrl+Alt+Shift+K", "companion must fold into its automation"
-        assert all(not h["base"].lower().endswith(".hotkey")
+        assert all(not _lbase(h).lower().endswith(".hotkey")
                    for h in listing["hotkey_modules"]), \
             "companion must not be listed as a hotkey module of its own"
         assert "K" not in vk.get_bridge_map()["free_keys"], "companion key must count as used"
@@ -2197,11 +3494,11 @@ def test_create_workflow_replace_reports_the_kept_companion_hotkey():
     with _sandbox(reload=lambda: False) as d, _patched(make_shortcut=lambda *a, **k: None,
                                                        validate_ahk=lambda *a, **k: (True, "")):
         plain = vk.create_workflow("No Companion Zz", [("wait", "100", "", "")])
-        assert "hotkey" not in plain and plain["replaced"] is False, plain
+        assert "hotkey" not in plain and "replaced" not in plain, plain
 
         base = "KeepComboZz"
         first = vk.create_workflow("Keep Combo Zz", [("wait", "100", "", "")])
-        assert first["replaced"] is False and "hotkey" not in first, first
+        assert "replaced" not in first and "hotkey" not in first, first
         comp = d / "hotkeys" / f"{base}.hotkey.ahk"
         comp.write_text("#Requires AutoHotkey v2.0\n^!+V:: {\n}\n", encoding="utf-8")
         idx = (f'#Requires AutoHotkey v2.0\n'
@@ -2214,13 +3511,128 @@ def test_create_workflow_replace_reports_the_kept_companion_hotkey():
         assert again["replaced"] is True, again
         assert again.get("hotkey") == "Ctrl+Alt+Shift+V", again
         assert "Ctrl+Alt+Shift+V was kept" in again["note"], again["note"]
-        listed = next(w for w in vk.list_automations()["workflows"] if w["base"] == base)
+        listed = next(w for w in vk.list_automations()["workflows"] if _lbase(w) == base)
         assert listed.get("hotkey") == again["hotkey"], "create and list must agree"
         assert comp.exists(), "the companion module must survive a replace"
         assert (d / "hotkeys" / "_index.ahk").read_text(encoding="utf-8") == idx
         assert (d / "bridge-map.txt").read_text(encoding="utf-8") == bmap, \
             "a replace must keep the companion's bridge key"
         assert "wait|200" in (d / "workflows" / f"{base}.steps.txt").read_text(encoding="utf-8-sig")
+
+
+def test_update_that_drops_the_include_names_the_line():
+    """An update_hotkey_module that dropped the body's #Include of
+    lib\\_Common.ahk while still calling VkResult() fails its load check on a
+    'variable never assigned' warning that never says what went missing. The
+    failure now ends with one sentence naming the dropped line, the file and
+    the function, and the body is left as it was. Code that keeps the line,
+    or no longer needs it, saves."""
+    with _sandbox(reload=lambda: False) as d:
+        (d / "hotkeys" / "_index.ahk").write_text("#Requires AutoHotkey v2.0\n", encoding="utf-8")
+        (d / "bridge-map.txt").write_text("; map\n", encoding="utf-8")
+        vk.create_hotkey_module("Include Check Zz", "VkResult(1)")
+        body = d / vk._body_rel("IncludeCheckZz")
+        before = body.read_bytes()
+        inc = next(ln for ln in before.decode("utf-8-sig").splitlines()
+                   if ln.lstrip().lower().startswith("#include"))
+        _raises(lambda: vk.update_hotkey_module(
+            "Include Check Zz", "#Requires AutoHotkey v2.0\nVkResult(1)\n"),
+            "left exactly as it was", "VkResult() among them", "_Common.ahk",
+            inc.strip(), "Put that line back (read_hotkey_module", exc=vk.VoiceKitError)
+        assert body.read_bytes() == before
+        # Calls only: the name in a comment or a string doesn't count.
+        vk.update_hotkey_module("Include Check Zz",
+                                '#Requires AutoHotkey v2.0\n; VkResult(1) used to be here\n'
+                                'MsgBox("VkResult(2)")\n')
+        vk.update_hotkey_module("Include Check Zz",
+                                f"#Requires AutoHotkey v2.0\n{inc}\nVkResult(3)\n")
+        # An edit that drops the line fails the same way, with the same sentence.
+        _raises(lambda: vk.edit_hotkey_module("Include Check Zz", inc + "\n", ""),
+                "VkResult() among them", "Put that line back", exc=vk.VoiceKitError)
+
+
+# New macro code for a file that #Includes lib\_Common.ahk and calls Notify():
+# every shape here loads, so a save never stops it, whatever it does with the
+# include. The dropped-include sentence only ever joins a load check that failed.
+_INC_LINE = '#Include "%A_ScriptDir%\\..\\lib\\_Common.ahk"'
+_INC_OLD = _INC_LINE + '\nNotify("hi")\n'
+_INC_LOADS = {
+    "own K&R": 'Notify(m) {\n    ToolTip(m)\n}\nNotify("hi")\n',
+    "own Allman": 'Notify(m)\n{\n    ToolTip(m)\n}\nNotify("hi")\n',
+    "own Allman, comment between": 'Notify(m)  ; shows it\n; explained here\n{\n    ToolTip(m)\n}\nNotify("hi")\n',
+    "own Allman, blank line": 'Notify(m)\n\n{\n    ToolTip(m)\n}\nNotify("hi")\n',
+    "own, signature over 2 lines": 'Notify(m,\n       t := 1) {\n    ToolTip(m)\n}\nNotify("hi")\n',
+    "own fat arrow": 'Notify(m) => ToolTip(m)\nNotify("hi")\n',
+    "own fat arrow, indented": '  Notify(m) => ToolTip(m)\nNotify("hi")\n',
+    "nested function": 'Outer() {\n    Notify(m) {\n        ToolTip(m)\n    }\n    Notify("hi")\n}\nOuter()\n',
+    "method call only": 'o := {}\no.Notify := (this, m) => ToolTip(m)\no.Notify("hi")\n',
+    "class static method": 'class T {\n    static Notify(m) => ToolTip(m)\n}\nT.Notify("hi")\n',
+    "string only": 'x := "Notify(1)"\nMsgBox(x)\n',
+    "string with escaped quote": 'x := "say `"Notify(1)`" now"\nMsgBox(x)\n',
+    "single-quoted string": "x := 'Notify(1)'\nMsgBox(x)\n",
+    "line comment": 'MsgBox(1) ; Notify("hi")\n',
+    "block comment": '/*\nNotify("hi")\n*/\nMsgBox(1)\n',
+    "block comment, one line": '/* Notify("hi") */\nMsgBox(1)\n',
+    "continuation section": 'x := "\n(\nNotify(1)\n)"\nMsgBox(x)\n',
+    "continuation with options": 'x := "\n( LTrim Join`n\n    Notify(1)\n)"\nMsgBox(x)\n',
+    "property / map key": 'o := {Notify: 1}\nm := Map("Notify", 2)\nMsgBox(o.Notify m["Notify"])\n',
+    "include re-spelled relative": '#Include "..\\lib\\_Common.ahk"\nNotify("hi")\n',
+    "include re-spelled A_LineFile": '#Include "%A_LineFile%\\..\\..\\lib\\_Common.ahk"\nNotify("hi")\n',
+    "include unquoted": '#Include %A_ScriptDir%\\..\\lib\\_Common.ahk\nNotify("hi")\n',
+    "include forward slashes": '#Include "%A_ScriptDir%/../lib/_Common.ahk"\nNotify("hi")\n',
+    "include upper case path": '#Include "%A_ScriptDir%\\..\\LIB\\_COMMON.AHK"\nNotify("hi")\n',
+    "include with comment": _INC_LINE + '  ; the library\nNotify("hi")\n',
+    "include moved lower": 'Notify("hi")\n' + _INC_LINE + '\n',
+    "folder include, then the file": '#Include "%A_ScriptDir%\\..\\lib"\n#Include _Common.ahk\nNotify("hi")\n',
+    "library no longer called": 'MsgBox("plain")\n',
+    "dynamic call by name": 'f := "Notify"\ntry %f%("hi")\n',
+    "own def + apostrophe string": "Notify(m) {\n    ToolTip(m)\n}\nNotify(\"it's fine\")\n",
+    "built-in Log": 'x := Log(10)\nMsgBox(x)\n',
+}
+# ...and these drop the include and still need it: each fails to load, and the
+# failure names the dropped line.
+_INC_BREAKS = {
+    "top-level call": ('Notify("hi")\n', "Notify"),
+    "call in a function": ('F() {\n    Notify("hi")\n}\nF()\n', "Notify"),
+    "call in a hotkey": ('^!+F12::Notify("hi")\n', "Notify"),
+    "call in an expression": ('x := 1\nEnsureDir(A_Temp) , x += 1\n', "EnsureDir"),
+    "include misspelled": ('#Include "%A_ScriptDir%\\..\\lib\\_Commn.ahk"\nNotify("hi")\n', ""),
+}
+
+
+def test_dropped_include_never_blocks_code_that_loads():
+    """No reading of the source decides whether a dropped #Include still
+    matters: the load check does. Every valid shape — the function defined
+    in the new code in any brace style or over two lines, a class's static
+    method of the same name, a folder #Include followed by a relative one,
+    the name only in a comment, a string or a continuation section, the
+    include re-spelled or moved — saves; code that really lost the functions
+    it calls fails to load, keeps the file's bytes, and is told which line
+    went missing."""
+    with _sandbox() as d:
+        f = d / "macros" / "IncZz.ahk"
+        for label, code in _INC_LOADS.items():
+            f.write_text(_INC_OLD, encoding="utf-8")
+            try:
+                vk.update_macro("IncZz", code)
+            except vk.VoiceKitError as e:
+                raise AssertionError(f"{label}: valid code was not saved: {e}")
+            assert f.read_text(encoding="utf-8-sig") == code, label
+        for label, (code, fn) in _INC_BREAKS.items():
+            f.write_text(_INC_OLD, encoding="utf-8")
+            before = f.read_bytes()
+            msg = _raises(lambda: vk.update_macro("IncZz", code),
+                          "left exactly as it was", f"no longer has the line {_INC_LINE}",
+                          "lib\\_Common.ahk defines", "Put that line back (read_macro_source",
+                          exc=vk.VoiceKitError)
+            if fn:
+                assert f"({fn}() among them)" in msg, (label, msg)
+            assert f.read_bytes() == before, label
+        # A load failure with every include kept carries no such sentence.
+        f.write_text(_INC_OLD, encoding="utf-8")
+        msg = _raises(lambda: vk.update_macro("IncZz", _INC_LINE + "\nNotify(\n"),
+                      exc=vk.VoiceKitError)
+        assert "no longer has the line" not in msg, msg
 
 
 def test_hotkey_module_replace_keeps_key_and_guards_reserved_names():
@@ -2236,7 +3648,7 @@ def test_hotkey_module_replace_keeps_key_and_guards_reserved_names():
 
         first = vk.create_hotkey_module("Replace Probe Zz", 'MsgBox("one")')
         key = first["bridge_key"]
-        assert first["replaced"] is False
+        assert "replaced" not in first
         assert first["voice_pairing"], "a new module must return pairing steps"
 
         second = vk.create_hotkey_module("Replace Probe Zz", 'MsgBox("two")')
@@ -2248,7 +3660,7 @@ def test_hotkey_module_replace_keeps_key_and_guards_reserved_names():
             "the overwritten body must stay retrievable so a replace can be undone"
         assert 'MsgBox("two")' in (Path(d) / vk._body_rel("ReplaceProbeZz")).read_text(
             encoding="utf-8-sig"), "the new body must be on disk"
-        assert not second["voice_pairing"], "a replace needs no re-pairing"
+        assert "voice_pairing" not in second, "a replace needs no re-pairing"
 
         idx = (Path(d) / "hotkeys" / "_index.ahk").read_text(encoding="utf-8-sig")
         bmap = (Path(d) / "bridge-map.txt").read_text(encoding="utf-8-sig")
@@ -2366,16 +3778,21 @@ def test_hotkey_replace_returns_hash_not_body():
         assert got["replaced"] is True, got
         assert "previous_body" not in got, "the full body must not be echoed"
         assert got["previous_body_sha256"] == hashlib.sha256(prev.encode("utf-8")).hexdigest()
-        assert got["previous_body_length"] == len(prev)
-        assert got["previous_body_first_lines"] == prev.splitlines()[:3]
+        # Only the hash: no length, first lines or backup path in the reply.
+        assert not [k for k in got if k.startswith("previous_body_") and
+                    k != "previous_body_sha256"], got
 
         back = vk.read_hotkey_module("Hash Probe Zz", previous=True)
         assert back["body"] == prev, "the backup must hold the exact overwritten text"
-        assert Path(got["previous_body_backup"]).exists()
+        # Saved versions (2026-12-23): a folder, not the one .prev.ahk file.
+        vdir = vk._versions_dir("module-backups", "HashProbeZz")
+        assert vdir.is_dir() and not vk._module_backup_file("HashProbeZz").exists()
 
-        vk.delete_automation("Hash Probe Zz", "hotkey_module")
-        assert not Path(got["previous_body_backup"]).exists(), \
-            "delete must remove the backup with the module"
+        got = vk.delete_automation("Hash Probe Zz", "hotkey_module")
+        assert not vdir.exists(), "delete must remove the saved versions with the module"
+        kept = vk.REPO_ROOT / got["kept_copy"]
+        assert (kept / "logs" / "module-backups" / "HashProbeZz").is_dir(), \
+            "the saved versions go into the delete's kept copy"
 
 
 def test_edit_hotkey_module_splices_and_rolls_back():
@@ -2398,9 +3815,11 @@ def test_edit_hotkey_module_splices_and_rolls_back():
         after = vk.read_hotkey_module("Edit Probe Zz")["body"]
         assert 'TrayTip("two")' in after and 'TrayTip("keep me")' in after
         assert 'TrayTip("one")' not in after
-        assert got["isolated"] is True and "reloaded" not in got
+        assert "reload_status" not in got and "reloaded" not in got
         assert not reloads, "a body edit must not reload the master"
         assert got["body_sha256"] == hashlib.sha256(after.encode("utf-8")).hexdigest()
+        # A single splice with an exact inverse: only the hash comes back.
+        assert set(got) == {"body_sha256"}, got
 
         # Guards: no match / ambiguous / identical / reserved / missing.
         for bad, why in [
@@ -2439,7 +3858,7 @@ def test_edit_hotkey_module_splices_and_rolls_back():
         vk.create_hotkey_module("Inline Probe Zz", 'MsgBox("aa")', isolate=False)
         reloads.clear()
         got = vk.edit_hotkey_module("Inline Probe Zz", 'MsgBox("aa")', 'MsgBox("bb")')
-        assert got["isolated"] is False and got["reloaded"] is True
+        assert got["reload_status"] == "reloaded" and "note" not in got, got
         assert reloads, "an in-process edit must reload the master"
         assert 'MsgBox("bb")' in vk.read_hotkey_module("Inline Probe Zz")["body"]
 
@@ -2464,19 +3883,23 @@ def test_update_hotkey_module_replaces_verbatim_and_guards():
         got = vk.update_hotkey_module("Upd Probe Zz", new_body)
         after = vk.read_hotkey_module("Upd Probe Zz")["body"]
         assert after == new_body, "the file must be written verbatim (no re-wrap)"
-        assert got["updated"] is True and got["isolated"] is True
-        assert "reloaded" not in got and not reloads, \
+        assert "reload_status" not in got and not reloads, \
             "a body update must not reload the master"
-        assert got["bridge_key"].startswith("Ctrl+Alt+Shift+")
+        assert got["body_sha256"] == vk._text_sha256(new_body), got
         assert "previous_body" not in got, "the full old body must not be echoed"
         assert got["previous_body_sha256"] == \
             hashlib.sha256(before.encode("utf-8")).hexdigest()
         assert vk.read_hotkey_module("Upd Probe Zz", previous=True)["body"] == before, \
             "the bank must hold the exact overwritten text"
 
+        # --- the same code again is no write and keeps nothing (an update
+        #     retried with the same text used to overwrite the one backup of
+        #     the version before, backlog 2026-11-27 #9) ---
+        same = vk.update_hotkey_module("Upd Probe Zz", after)
+        assert same["unchanged"] is True and "previous_body_sha256" not in same, same
+        assert vk.read_hotkey_module("Upd Probe Zz", previous=True)["body"] == before
         # --- a breaking rewrite is rolled back by the real load check,
-        #     and the bank still holds the last GOOD previous ---
-        vk.update_hotkey_module("Upd Probe Zz", after)   # banks `after`
+        #     and the saved versions are untouched ---
         try:
             vk.update_hotkey_module(
                 "Upd Probe Zz", after.replace('TrayTip("two")', 'TrayTip("two"'))
@@ -2485,8 +3908,9 @@ def test_update_hotkey_module_replaces_verbatim_and_guards():
             assert "left exactly as it was" in str(e), e
         assert vk.read_hotkey_module("Upd Probe Zz")["body"] == after, \
             "the file must be byte-identical after the failed update"
-        assert vk.read_hotkey_module("Upd Probe Zz", previous=True)["body"] == after, \
+        assert vk.read_hotkey_module("Upd Probe Zz", previous=True)["body"] == before, \
             "a failed update must not touch the bank"
+        assert len(vk.read_hotkey_module("Upd Probe Zz", version="list")["versions"]) == 1
 
         # --- guards: empty code / reserved name / unknown name ---
         for name, code, why in [
@@ -2517,7 +3941,7 @@ def test_update_hotkey_module_replaces_verbatim_and_guards():
         reloads.clear()
         got = vk.update_hotkey_module(
             "Inline Upd Zz", src.replace('MsgBox("aa")', 'MsgBox("bb")'))
-        assert got["isolated"] is False and got["reloaded"] is True
+        assert got["reload_status"] == "reloaded", got
         assert reloads, "an in-process update must reload the master"
         assert 'MsgBox("bb")' in vk.read_hotkey_module("Inline Upd Zz")["body"]
         # A different modifier ORDER still counts as defining the combo.
@@ -2534,7 +3958,9 @@ def test_edit_batches_apply_together_with_one_load_check():
     sequencing — the half-way file failed its check (or hung 20 s on a
     warning dialog). edits=[...] applies every splice to an in-memory copy,
     then one check, one write; a failing splice names itself and changes
-    nothing; the reply's undo is replayed before it is offered."""
+    nothing. Since 2026-12-23 the reply echoes nothing back (it carried the
+    inverse splices, undo_edits): every edit keeps the file it overwrote as a
+    saved version, and restore='previous' undoes it."""
     body = 'Go()\nGo() {\n    TrayTip("go")\n}'
     call = ('TrayTip("go")', 'TrayTip("go")\n    Later(1)')
     func = ("Go() {", "Later(x) {\n    return x\n}\nGo() {")
@@ -2559,12 +3985,13 @@ def test_edit_batches_apply_together_with_one_load_check():
             {"old_string": func[0], "new_string": func[1]}])
         after = vk.read_hotkey_module("Batch Probe Zz")["body"]
         assert "Later(1)" in after and "Later(x) {" in after, after
-        assert got["edits_applied"] == 2 and got["body_sha256"] == vk._text_sha256(after)
-        # The offered undo is the reversed, swapped list — and it really undoes.
-        assert got["undo_edits"] == [{"old_string": func[1], "new_string": func[0]},
-                                     {"old_string": call[1], "new_string": call[0]}], got
-        vk.edit_hotkey_module("Batch Probe Zz", edits=got["undo_edits"])
+        assert got["body_sha256"] == vk._text_sha256(after)
+        # Nothing but the new hash comes back; the undo is a restore.
+        assert set(got) == {"body_sha256"}, got
+        back = vk.update_hotkey_module("Batch Probe Zz", restore="previous")
         assert vk.read_hotkey_module("Batch Probe Zz")["body"] == before
+        assert back["restored"] == vk._text_sha256(before)[:12], back
+        assert back["previous_body_sha256"] == vk._text_sha256(after), back
 
         # A splice that misses names itself; nothing changes.
         _refused(lambda: vk.edit_hotkey_module("Batch Probe Zz", edits=[
@@ -2587,14 +4014,22 @@ def test_edit_batches_apply_together_with_one_load_check():
         _refused(lambda: vk.edit_hotkey_module("Batch Probe Zz", edits=[{"old_string": "x"}]),
                  "Edit 1 of 1", "both text")
 
-        # An undo that couldn't match exactly once is not promised: a
-        # deletion (empty new_string) has nothing to find again.
+        # A deletion (empty new_string) can't be undone by swapping the
+        # strings; the saved version undoes it all the same.
+        was = vk.read_hotkey_module("Batch Probe Zz")["body"]
         got = vk.edit_hotkey_module("Batch Probe Zz", 'TrayTip("g2")\n', "")
-        assert "undo_edits" not in got and "No exact inverse" in got["undo"], got
-        assert got["undo"].startswith("No exact inverse")
-        got = vk.edit_hotkey_module("Batch Probe Zz", "Go()\nGo() {", "Go()\nGo() {\n    x := 1")
-        assert got["undo"] == ("Call edit_hotkey_module again with old_string and "
-                               "new_string swapped."), got
+        assert set(got) == {"body_sha256"}, got
+        assert vk.read_hotkey_module("Batch Probe Zz", version="previous")["body"] == was
+        vk.update_hotkey_module("Batch Probe Zz", restore="previous")   # the undo works
+        assert vk.read_hotkey_module("Batch Probe Zz")["body"] == was
+        # A big batch: still only the hash, still a saved version.
+        big = "; " + "x" * 1600
+        was = vk.read_hotkey_module("Batch Probe Zz")["body"]
+        got = vk.edit_hotkey_module("Batch Probe Zz", edits=[
+            {"old_string": "Go()\nGo() {", "new_string": f"{big}\nGo()\nGo() {{"},
+            {"old_string": "TrayTip(\"g2\")", "new_string": "TrayTip(\"g3\")"}])
+        assert set(got) == {"body_sha256"}, got
+        assert vk.read_hotkey_module("Batch Probe Zz", version="previous")["body"] == was
 
         # edit_macro takes the same batch.
         mac = d / "macros" / "BatchMacZz.ahk"
@@ -2604,10 +4039,751 @@ def test_edit_batches_apply_together_with_one_load_check():
             {"old_string": call[0], "new_string": call[1]},
             {"old_string": func[0], "new_string": func[1]}])
         src = vk.read_macro_source("Batch Mac Zz")["source"]
-        assert got["edits_applied"] == 2 and "Later(x) {" in src
-        assert got["source_sha256"] == vk._text_sha256(src)
-        vk.edit_macro("Batch Mac Zz", edits=got["undo_edits"])
+        assert "edits_applied" not in got and "Later(x) {" in src
+        assert got["source_sha256"] == vk._text_sha256(src) and set(got) == {"source_sha256"}
+        vk.update_macro("Batch Mac Zz", restore="previous")
         assert "Later" not in vk.read_macro_source("Batch Mac Zz")["source"]
+
+
+def test_versions_keep_ten_and_restore():
+    """The saved versions (2026-12-23): every update and edit keeps the file
+    it overwrote under logs\\macro-backups\\<Base>\\ (module-backups for a
+    module), the last VERSIONS_KEEP, the same text once; ids are the read
+    hashes' first 12 characters; version= lists and reads them, restore=
+    writes one back through the same checks and keeps what it replaces; the
+    old one-step <Base>.prev.ahk is moved in on first touch; delete takes the
+    folder into its kept copy."""
+    def src(n):
+        return f'#Requires AutoHotkey v2.0\nTrayTip("v{n}")\n'
+    with _sandbox(reload=lambda: True) as d:
+        mac = d / "macros" / "VerProbeZz.ahk"
+        mac.write_text(src(0), encoding="utf-8")
+        # The old one-step backup is listed and read IN PLACE (review
+        # 2026-12-23: these reads are readOnlyHint, and a version= read used
+        # to move and delete it): the store's folder is byte-identical after
+        # every kind of version read. The first write migrates it.
+        legacy = vk._macro_backup_file("VerProbeZz")
+        legacy.parent.mkdir(parents=True, exist_ok=True)
+        legacy.write_bytes(src("old").encode("utf-8"))
+        os.utime(legacy, (time.time() - 86400, time.time() - 86400))
+
+        def store_state():
+            root = d / "logs" / "macro-backups"
+            return {str(p.relative_to(root)): (p.read_bytes(), p.stat().st_mtime_ns)
+                    for p in sorted(root.rglob("*")) if p.is_file()}, \
+                sorted(str(p.relative_to(root)) for p in root.rglob("*"))
+        before = store_state()
+        listed = vk.read_macro_source("Ver Probe Zz", version="list")["versions"]
+        assert len(listed) == 1, listed
+        assert listed[0]["id"] == vk._text_sha256(src("old"))[:12], listed
+        got = vk.read_macro_source("Ver Probe Zz", version="previous")
+        assert got["source"] == src("old"), got
+        vk.read_macro_source("Ver Probe Zz", version=listed[0]["id"], part="2-2")
+        assert store_state() == before and legacy.exists(), "a version read changed files"
+        vk.update_macro("Ver Probe Zz", src(0) + "; same\n")      # a write migrates it
+        assert not legacy.exists(), "the first write moves the old backup in"
+        assert vk._text_sha256(src("old"))[:12] in [
+            h for _s, h, _p in vk._version_files("macro-backups", "VerProbeZz")]
+        vk.update_macro("Ver Probe Zz", src(0))
+        for n in range(1, 13):
+            got = vk.update_macro("Ver Probe Zz", src(n))
+            assert got["previous_source_sha256"] == vk._text_sha256(src(n - 1)), got
+        files = vk._version_files("macro-backups", "VerProbeZz")
+        assert len(files) == vk.VERSIONS_KEEP == 10, files
+        vers = vk.read_macro_source("Ver Probe Zz", version="list")["versions"]
+        # Newest first: v11 (overwritten by v12) down to v2; v0, v1 and the
+        # migrated one are gone.
+        assert [v["id"] for v in vers] == [vk._text_sha256(src(n))[:12]
+                                           for n in range(11, 1, -1)], vers
+        assert [v["chars"] for v in vers] == [len(src(n)) for n in range(11, 1, -1)], vers
+        assert all(re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d", v["saved"])
+                   for v in vers), vers
+        # Reading one: 'previous' is the newest; an id prefix of 6+ names one.
+        prev = vk.read_macro_source("Ver Probe Zz", version="previous")
+        assert prev["source"] == src(11) and prev["version"] == vers[0]["id"], prev
+        assert "restore=" in prev["note"], prev
+        five = vk.read_macro_source("Ver Probe Zz", version=vers[6]["id"][:6])
+        assert five["source"] == src(5), five
+        full = vk.read_macro_source("Ver Probe Zz", version=vk._text_sha256(src(5)))
+        assert full["source"] == src(5), full
+        _refused(lambda: vk.read_macro_source("Ver Probe Zz", version="abcdef0123"),
+                 "has that id", vers[0]["id"])
+        _refused(lambda: vk.read_macro_source("Ver Probe Zz", version="abc"), "6 or more")
+        _refused(lambda: vk.read_macro_source("Ver Probe Zz", version="soon"), "'list'")
+        # A part of a saved version.
+        part = vk.read_macro_source("Ver Probe Zz", version="previous", part="2-2")
+        assert part["code"] == 'TrayTip("v11")' and "source" not in part, part
+
+        # restore: through the checks, keeping what it replaces; undoable.
+        back = vk.update_macro("Ver Probe Zz", restore=vers[6]["id"])
+        assert mac.read_text(encoding="utf-8-sig") == src(5), "restore writes that version"
+        assert back["restored"] == vers[6]["id"], back
+        assert back["previous_source_sha256"] == vk._text_sha256(src(12)), back
+        assert vk.read_macro_source("Ver Probe Zz", version="previous")["source"] == src(12)
+        vk.update_macro("Ver Probe Zz", restore="previous")          # undo the restore
+        assert mac.read_text(encoding="utf-8-sig") == src(12)
+        # The same content is kept once: v5 and v12 traded places, no duplicates.
+        ids = [h for _s, h, _p in vk._version_files("macro-backups", "VerProbeZz")]
+        assert len(ids) == len(set(ids)) == 10 and ids[0] == vk._text_sha256(src(5))[:12], ids
+        # Identical text: no write, nothing kept.
+        same = vk.update_macro("Ver Probe Zz", src(12))
+        assert same["unchanged"] is True and "previous_source_sha256" not in same, same
+        assert [h for _s, h, _p in vk._version_files("macro-backups", "VerProbeZz")] == ids
+        # Both forms, or a restore of a version that wouldn't load: refused.
+        _refused(lambda: vk.update_macro("Ver Probe Zz", src(1), restore="previous"), "not both")
+        bad = d / "logs" / "macro-backups" / "VerProbeZz" / "20200101-000000-000_0123456789ab.ahk"
+        bad.write_text('TrayTip("unterminated\n', encoding="utf-8")
+        _refused(lambda: vk.update_macro("Ver Probe Zz", restore="0123456789ab"),
+                 "left exactly as it was")
+        assert mac.read_text(encoding="utf-8-sig") == src(12), "a failed restore changes nothing"
+        # The log line says which state replaced which.
+        logtxt = (d / "logs" / "created.log").read_text(encoding="utf-8-sig")
+        assert f"macro updated | VerProbeZz | {vk._text_sha256(src(5))[:12]} -> " \
+               f"{vk._text_sha256(src(12))[:12]}" in logtxt, logtxt[-600:]
+        assert f"| restored {vk._text_sha256(src(12))[:12]}" in logtxt, logtxt[-600:]
+
+        # A module the same way: an edit keeps a version, restore undoes it.
+        vk.create_hotkey_module("Ver Mod Zz", 'TrayTip("a")')
+        _refused(lambda: vk.read_hotkey_module("Ver Mod Zz", version="previous"),
+                 "No saved version")
+        assert "versions" not in vk.read_hotkey_module("Ver Mod Zz", version="list")
+        before = vk.read_hotkey_module("Ver Mod Zz")["body"]
+        vk.edit_hotkey_module("Ver Mod Zz", 'TrayTip("a")', 'TrayTip("b")')
+        r = vk.update_hotkey_module("Ver Mod Zz", restore="previous")
+        assert vk.read_hotkey_module("Ver Mod Zz")["body"] == before and r["restored"], r
+        # Delete takes the versions folder with it (into the kept copy).
+        vdir = vk._versions_dir("macro-backups", "VerProbeZz")
+        got = vk.delete_automation("Ver Probe Zz", "launch_macro")
+        assert not vdir.exists() and (vk.REPO_ROOT / got["kept_copy"] / "logs" / "macro-backups"
+                                      / "VerProbeZz").is_dir(), got
+        # A base that isn't a plain file name never names a folder.
+        for b in ("", " . ", "..", "a\\b", "x:y"):
+            assert not vk._store_base_ok(b), b
+            _raises(lambda: vk._versions_dir("macro-backups", b), "can't", exc=vk.VoiceKitError)
+
+
+def test_partial_source_reads():
+    """part= on read_macro_source / read_hotkey_module (2026-12-23): an
+    outline with line ranges, a line range (capped), the lines around a text
+    (merged, capped) and one function with its comment block. The hash in
+    every reply is the WHOLE file's, and a piece of `code` works as
+    old_string."""
+    text = ("#Requires AutoHotkey v2.0\n"                   # 1
+            '#Include "%A_ScriptDir%\\..\\lib\\_Common.ahk"\n'  # 2
+            "^!+F9::Go()\n"                                  # 3
+            "\n"                                             # 4
+            "; Adds one.\n"                                  # 5
+            "; Returns n + 1.\n"                             # 6
+            "AddOne(n) {\n"                                  # 7
+            "    return n + 1\n"                             # 8
+            "}\n"                                            # 9
+            "Arrow(x) => x * 2\n"                            # 10
+            "class Thing {\n"                                # 11
+            "    Go() {\n"                                   # 12
+            '        return "excel"\n'                       # 13
+            "    }\n"                                        # 14
+            "}\n"                                            # 15
+            "Go() {\n"                                       # 16
+            '    MsgBox("Excel " AddOne(1))\n'               # 17
+            "}\n")                                           # 18
+    with _sandbox() as d:
+        (d / "macros" / "PartProbeZz.ahk").write_text(text, encoding="utf-8")
+        whole = vk.read_macro_source("Part Probe Zz")
+        sha = whole["source_sha256"]
+        out = vk.read_macro_source("Part Probe Zz", part="outline")
+        assert out["outline"] == ['2 #Include "%A_ScriptDir%\\..\\lib\\_Common.ahk"',
+                                  "3 ^!+F9::Go()", "7-9 AddOne(n)", "10 Arrow(x) => x * 2",
+                                  "11-15 class Thing", "16-18 Go()"], out["outline"]
+        assert out["lines"] == 18 and out["source_sha256"] == sha and "source" not in out, out
+        fn = vk.read_macro_source("Part Probe Zz", part="addone")
+        assert fn["code"] == "; Adds one.\n; Returns n + 1.\nAddOne(n) {\n    return n + 1\n}", fn
+        assert (fn["start_line"], fn["end_line"]) == (5, 9) and fn["source_sha256"] == sha, fn
+        cls = vk.read_macro_source("Part Probe Zz", part="Thing")
+        assert (cls["start_line"], cls["end_line"]) == (11, 15), cls
+        _refused(lambda: vk.read_macro_source("Part Probe Zz", part="AddOn"), "Close: AddOne")
+        rng = vk.read_macro_source("Part Probe Zz", part="16-99")
+        assert (rng["start_line"], rng["end_line"]) == (16, 18) and rng["code"].startswith("Go() {")
+        _refused(lambda: vk.read_macro_source("Part Probe Zz", part="40-50"), "18 lines")
+        _refused(lambda: vk.read_macro_source("Part Probe Zz", part="9-3"), "no larger")
+        hits = vk.read_macro_source("Part Probe Zz", part="find:EXCEL")
+        # Lines 13 and 17 match; their 3-line contexts (10-16, 14-18) merge.
+        assert hits["matching_lines"] == 2 and hits["hits"] == [
+            {"line": 10, "code": "\n".join(text.split("\n")[9:18])}], hits
+        none = vk.read_macro_source("Part Probe Zz", part="find:nowhere")
+        assert "hits" not in none and "No line" in none["note"], none
+        # A big file: the range and the hit list are capped.
+        big = "\n".join(f"x{i} := {i}  ; hit" for i in range(1, 1001)) + "\n"
+        (d / "macros" / "BigProbeZz.ahk").write_text(big, encoding="utf-8")
+        r = vk.read_macro_source("Big Probe Zz", part="1-1000")
+        assert r["end_line"] == vk.SOURCE_PART_MAX_LINES and "next part" in r["note"], r
+        h = vk.read_macro_source("Big Probe Zz", part="find:hit")
+        assert h["matching_lines"] == 1000 and "first 20" in h["note"], h
+        assert h["hits"][0]["line"] == 1 and h["hits"][-1]["code"].endswith("x23 := 23  ; hit"), h
+        # Capped in characters too (review 2026-12-23: a 200,000-character
+        # line came back whole): a find shows a long line's start, a range
+        # stops before the cap, a line past the cap alone is cut, each with
+        # a note saying so and where the rest is.
+        long_line = 'js := "' + "a" * 200_000 + '"'
+        wide = "x := 1\n" + long_line + "\n" + "".join(
+            f'y{i} := "{"b" * 900}"\n' for i in range(40))
+        (d / "macros" / "WideProbeZz.ahk").write_text(wide, encoding="utf-8")
+        f = vk.read_macro_source("Wide Probe Zz", part="find:js :=")
+        assert len(f["hits"][0]["code"]) < 5 * vk.SOURCE_LINE_MAX_CHARS and "Line 2 is longer" \
+            in f["note"], (len(f["hits"][0]["code"]), f.get("note"))
+        one = vk.read_macro_source("Wide Probe Zz", part="2-2")
+        assert one["code"] == long_line[:vk.SOURCE_PART_MAX_CHARS] and "Read without part" \
+            in one["note"], one["note"]
+        rng = vk.read_macro_source("Wide Probe Zz", part="3-42")
+        assert len(rng["code"]) <= vk.SOURCE_PART_MAX_CHARS and rng["end_line"] < 42 and \
+            f"lines {rng['end_line'] + 1}-42 are the next part" in rng["note"], rng["note"]
+        # The first group of hits and the outline are capped too (the first
+        # group went out whole: 46,000 characters).
+        (d / "macros" / "DenseProbeZz.ahk").write_text("".join(
+            f"v{i} := 'zz{'q' * 3000}'\n" for i in range(30)), encoding="utf-8")
+        g = vk.read_macro_source("Dense Probe Zz", part="find:zz")
+        assert sum(len(h["code"]) for h in g["hits"]) <= vk.SOURCE_PART_MAX_CHARS, g["note"]
+        stop = g["hits"][0]["line"] + g["hits"][0]["code"].count("\n") + 1
+        assert f"part='{stop}-" in g["note"], g["note"]
+        (d / "macros" / "ManyProbeZz.ahk").write_text("".join(
+            f"Fn{i}{'a' * 80}() {{\n}}\n" for i in range(400)), encoding="utf-8")
+        o = vk.read_macro_source("Many Probe Zz", part="outline")
+        assert sum(len(x) + 1 for x in o["outline"]) <= vk.SOURCE_PART_MAX_CHARS and \
+            "the outline stops before line" in o["note"], o.get("note")
+        # A function named like a part word reads by 'fn:<name>'.
+        (d / "macros" / "OlProbeZz.ahk").write_text(
+            "#Requires AutoHotkey v2.0\nOutline() {\n    return 1\n}\n", encoding="utf-8")
+        ol = vk.read_macro_source("Ol Probe Zz", part="outline")
+        assert ol["outline"] == ["2-4 Outline()"] and "fn:Outline" in ol["note"], ol
+        assert vk.read_macro_source("Ol Probe Zz", part="fn:outline")["code"] == \
+            "Outline() {\n    return 1\n}"
+        # A piece of code is an old_string, and the whole-file hash still works.
+        got = vk.edit_macro("Part Probe Zz", fn["code"].split("\n")[3],
+                            "    return n + 2", expected_sha256=sha)
+        assert got["source_sha256"] == vk.read_macro_source("Part Probe Zz")["source_sha256"]
+        # The same on a hotkey module's body.
+        vk.create_hotkey_module("Part Mod Zz", "PmHelp() {\n    return 1\n}")
+        m = vk.read_hotkey_module("Part Mod Zz", part="PmHelp")
+        assert m["code"] == "PmHelp() {\n    return 1\n}" and "body" not in m, m
+        assert m["body_sha256"] == vk.read_hotkey_module("Part Mod Zz")["body_sha256"], m
+
+
+def test_list_automations_filters_by_kind_and_name():
+    """list_automations(kind=, name_contains=) (2026-12-23): one category,
+    entries whose name / base / voice phrase / abbreviation hold the text,
+    empty categories left out, and a filter that matches nothing says so
+    with close names (the 'is this name free' check)."""
+    with _sandbox() as d:
+        (d / "macros" / "SmithReportZz.ahk").write_text(
+            vk._launch_content("Smith Report Zz", 'TrayTip("x")'), encoding="utf-8")
+        (d / "macros" / "JamesNotesZz.ahk").write_text(
+            vk._launch_content("James Notes Zz", 'TrayTip("x")'), encoding="utf-8")
+        (d / "hotkeys" / "SmithKeyZz.ahk").write_text("; k\n", encoding="utf-8")
+        (d / "bridge-map.txt").write_text(
+            "Ctrl+Alt+Shift+Q|zebra holdings|hotkeys\\SmithKeyZz.ahk|2026-12-23\n",
+            encoding="utf-8")
+        (d / "hotkeys" / "Snippets.ahk").write_text(":*:/smithsig::Regards, Smith\n",
+                                                    encoding="utf-8")
+        got = vk.list_automations(name_contains="smith")
+        assert set(got) == {"note", "launch_macros", "hotkey_modules", "snippets"}, got
+        assert [e["name"] for e in got["launch_macros"]] == ["Smith Report Zz"], got
+        assert got["snippets"] == [{"abbrev": "/smithsig", "expansion_preview": "Regards, Smith"}]
+        # A voice phrase counts.
+        assert [e["name"] for e in vk.list_automations(name_contains="ZEBRA")["hotkey_modules"]] \
+            == ["Smith Key Zz"]
+        only = vk.list_automations(kind="launch_macro")
+        assert set(only) == {"note", "launch_macros"} and len(only["launch_macros"]) == 2, only
+        both = vk.list_automations(kind="hotkey_module", name_contains="james")
+        assert set(both) == {"note"} and "Nothing of kind hotkey_module" in both["note"], both
+        free = vk.list_automations(name_contains="Smith Reprot Zz")
+        assert set(free) == {"note"} and "Did you mean 'Smith Report Zz'" in free["note"], free
+        # The file stem's spelling (no spaces, any case) finds it too (review
+        # 2026-12-23: 'InvoiceScrape' said nothing had it, and a create of that
+        # name would have replaced it).
+        for stem in ("SmithReportZz", "smithreportzz", "Smith ReportZz"):
+            got = vk.list_automations(name_contains=stem)
+            assert [e["name"] for e in got.get("launch_macros", [])] == ["Smith Report Zz"], \
+                (stem, got)
+        free = vk.list_automations(name_contains="SmithReprotZz")
+        assert set(free) == {"note"} and "Did you mean 'Smith Report Zz'" in free["note"], free
+        _refused(lambda: vk.list_automations(kind="macro"), "kind is one of")
+        full = vk.list_automations()
+        assert "workflows" in full and "voicekit_tools" in full, "no filter: every category"
+
+
+def test_listing_flags_a_body_not_run_since_edit():
+    """C4 (2026-12-23): BodySingleInstance records each REAL run of a body
+    (logs\\body-lastrun-<Base>.txt: when|body mtime|press or workflow). The
+    listing marks a body changed since (or never run for real)
+    not_run_since_edit, read_module_status adds last_real_run, and a status
+    line a week old is left out of the listing (read_module_status still
+    shows it)."""
+    from datetime import datetime, timedelta
+    with _sandbox() as d:
+        bodies = d / "hotkeys" / "bodies"
+        bodies.mkdir()
+        for b in ("RanZz", "EditedZz", "NeverZz"):
+            (d / "hotkeys" / f"{b}.ahk").write_text("; launcher\n", encoding="utf-8")
+            (bodies / f"{b}.body.ahk").write_text("TrayTip(1)\n", encoding="utf-8")
+
+        def stamp(p):
+            return datetime.fromtimestamp(int(p.stat().st_mtime)).strftime("%Y%m%d%H%M%S")
+        for b in ("RanZz", "EditedZz"):
+            vk._body_lastrun_file(b).write_text(
+                f"20261223101500|{stamp(bodies / f'{b}.body.ahk')}|press", encoding="utf-8-sig")
+        later = time.time() + 120
+        os.utime(bodies / "EditedZz.body.ahk", (later, later))     # edited since its run
+        old = (datetime.now() - timedelta(days=8)).strftime("%Y%m%d%H%M%S")
+        vk._body_status_file("RanZz").write_text(f"{old}|Page 3 of 7", encoding="utf-8")
+        vk._body_status_file("NeverZz").write_text(
+            datetime.now().strftime("%Y%m%d%H%M%S") + "|working", encoding="utf-8")
+        mods = {e["name"]: e for e in vk.list_automations()["hotkey_modules"]}
+        assert "not_run_since_edit" not in mods["Ran Zz"] and "status" not in mods["Ran Zz"], mods
+        assert mods["Edited Zz"]["not_run_since_edit"] is True, mods
+        assert mods["Never Zz"]["not_run_since_edit"] is True and \
+            mods["Never Zz"]["status"]["text"] == "working", mods
+        st = vk.read_module_status("Ran Zz")
+        assert st["last_real_run"] == {"when": "20261223101500", "via": "press"}, st
+        assert "not_run_since_edit" not in st and st["status"]["text"] == "Page 3 of 7", st
+        assert vk.read_module_status("Never Zz")["not_run_since_edit"] is True
+        assert "last_real_run" not in vk.read_module_status("Never Zz")
+
+
+def test_body_lastrun_file_matches_ahk():
+    """BodyLastRunFile (lib\\_Common.ahk) and _body_lastrun_file are a
+    mirrored pair: the body writes the file, the MCP reads it, so both must
+    name the same file for a tricky base (AutoHotkey's \\w is ASCII)."""
+    names = ["Plain", "My Module!", "Café Zz", "a-b_c", "x.y", "Ünï"]
+    sep = "\x1e"
+    with _sandbox() as d:
+        src, out = d / "names.txt", d / "out.txt"
+        src.write_text(sep.join(names), encoding="utf-8", newline="")
+        _run_common_probe(
+            d,
+            's := ""\n'
+            'for v in StrSplit(FileRead(A_Args[1], "UTF-8"), Chr(30))\n'
+            '    s .= (A_Index > 1 ? Chr(30) : "") BodyLastRunFile(v, A_Args[3])\n'
+            'f := FileOpen(A_Args[2], "w", "UTF-8-RAW"), f.Write(s), f.Close()',
+            str(src), str(out), str(d))
+        got = out.read_text(encoding="utf-8").split(sep)
+        for nm, a in zip(names, got):
+            assert _path_key_t(a) == _path_key_t(vk._body_lastrun_file(nm)), (nm, a)
+
+
+def test_delete_keeps_a_restorable_copy():
+    """C3 (2026-12-23): a delete moves the CODE files into logs\\deleted\\
+    <stamp>-<Base>\\ under their own relative paths, with restore.json
+    (files, registry lines, Start Menu entries); data and state files are
+    deleted as before; a module's reply says to remove its Voice Access
+    shortcut by hand; a kept copy past 30 days goes on the next delete (only
+    folders named like one); a module's draft, versions and last-run file go
+    with it."""
+    from datetime import datetime
+    with _sandbox(reload=lambda: True,
+                  libs=tuple(p.name for p in (REAL_ROOT / "lib").glob("*.ahk"))) as d:
+        vk.create_hotkey_module("Keep Probe Zz", 'TrayTip("one")')
+        vk.edit_hotkey_module("Keep Probe Zz", 'TrayTip("one")', 'TrayTip("two")')
+        bodies = d / "hotkeys" / "bodies"
+        draft = bodies / "KeepProbeZz.draft.ahk"
+        draft.write_text("; draft\n", encoding="utf-8")
+        lastrun = vk._body_lastrun_file("KeepProbeZz")
+        lastrun.write_text("20261223101500|20261223101400|press", encoding="utf-8")
+        status = vk._body_status_file("KeepProbeZz")
+        status.write_text("20261223101500|done", encoding="utf-8")
+        body_text = (bodies / "KeepProbeZz.body.ahk").read_bytes()
+        index_line = next(ln for ln in (d / "hotkeys" / "_index.ahk").read_text(
+            encoding="utf-8-sig").splitlines() if "KeepProbeZz" in ln)
+        # An old kept copy and a folder that only looks old: only the first goes.
+        old = d / "logs" / "deleted" / "20200101-000000-OldZz"
+        old.mkdir(parents=True)
+        (old / "restore.json").write_text("{}", encoding="utf-8")
+        other = d / "logs" / "deleted" / "notes"
+        other.mkdir()
+        got = vk.delete_automation("Keep Probe Zz", "hotkey_module")
+        kept = d / got["kept_copy"]
+        assert got["kept_copy"].startswith("logs\\deleted\\") and kept.is_dir(), got
+        assert not old.exists() and other.exists(), "prune only kept copies past 30 days"
+        assert (kept / "hotkeys" / "bodies" / "KeepProbeZz.body.ahk").read_bytes() == body_text
+        assert (kept / "hotkeys" / "KeepProbeZz.ahk").is_file()
+        assert (kept / "hotkeys" / "bodies" / "KeepProbeZz.draft.ahk").is_file()
+        assert (kept / "logs" / "module-backups" / "KeepProbeZz").is_dir()
+        for f in (draft, lastrun, status, bodies / "KeepProbeZz.body.ahk"):
+            assert not f.exists(), f
+        assert not (kept / "logs" / lastrun.name).exists(), "state files are deleted, not kept"
+        info = json.loads((kept / "restore.json").read_text(encoding="utf-8"))
+        assert info["type"] == "hotkey_module" and info["base"] == "KeepProbeZz", info
+        assert "hotkeys\\bodies\\KeepProbeZz.draft.ahk" in info["files"], info
+        assert info["lines"]["hotkeys\\_index.ahk"] == [index_line], info
+        assert len(info["lines"]["bridge-map.txt"]) == 1, info
+        assert "by hand" in got["voice_pairing"] and "30 days" in got["note"], got
+        assert "hotkeys\\bodies\\KeepProbeZz.draft.ahk" in got["removed"], got
+
+        # A launch macro: the macro and its Start Menu entry name; a workflow:
+        # the steps file kept, its sheet deleted.
+        vk.create_launch_macro("Keep Mac Zz", 'TrayTip("x")')
+        got = vk.delete_automation("Keep Mac Zz", "launch_macro")
+        info = json.loads((d / got["kept_copy"] / "restore.json").read_text(encoding="utf-8"))
+        assert info["files"] == ["macros\\KeepMacZz.ahk"] and \
+            info["start_menu"] == ["Keep Mac Zz.lnk"], info
+        assert "voice_pairing" not in got, got
+        vk.create_workflow("Keep Flow Zz", [("wait", "100", "", "")])
+        sheet = d / "workflows" / "KeepFlowZz.inputs.csv"
+        sheet.write_text("Name\nSmith\n", encoding="utf-8")
+        got = vk.delete_automation("Keep Flow Zz", "workflow")
+        kept = d / got["kept_copy"]
+        assert (kept / "workflows" / "KeepFlowZz.steps.txt").is_file() and not sheet.exists()
+        assert not (kept / "workflows" / sheet.name).exists(), "a sheet holds client data"
+
+        # The 30-day prune by the stamp in the name, with a patched clock.
+        young = d / "logs" / "deleted" / "20261201-120000-YoungZz"
+        young.mkdir()
+        vk._prune_deleted(datetime(2026, 12, 30))
+        assert young.exists()
+        vk._prune_deleted(datetime(2027, 1, 1))
+        assert not young.exists()
+
+
+def test_confirm_deletes_setting_previews_first():
+    """[MCP] ConfirmDeletes=1 (logs\\settings.ini, set by the user only):
+    delete_automation without confirm=True says what would go and changes
+    nothing; with confirm=True it deletes. Off by default."""
+    with _sandbox(reload=lambda: True) as d:
+        vk.create_launch_macro("Ask Probe Zz", 'TrayTip("x")')
+        mac = d / "macros" / "AskProbeZz.ahk"
+        assert vk.confirm_deletes() is False
+        ini = d / "logs" / "settings.ini"
+        ini.write_text("[MCP]\nConfirmDeletes=1\n", encoding="utf-8")
+        assert vk.confirm_deletes() is True
+        got = vk.delete_automation("Ask Probe Zz", "launch_macro")
+        assert set(got) == {"type", "would_remove", "note"} and "confirm=True" in got["note"], got
+        assert "macros\\AskProbeZz.ahk" in got["would_remove"], got
+        assert mac.exists() and not (d / "logs" / "deleted").exists(), "a preview changes nothing"
+        # A snippet and a module preview the same way.
+        (d / "hotkeys" / "Snippets.ahk").write_text(":*:/zzsig::Regards\n", encoding="utf-8")
+        snip = vk.delete_automation("/zzsig", "snippet")
+        assert snip["would_remove"] == ["snippet /zzsig"], snip
+        assert "/zzsig" in (d / "hotkeys" / "Snippets.ahk").read_text(encoding="utf-8")
+        vk.create_hotkey_module("Ask Mod Zz", 'TrayTip("x")')
+        m = vk.delete_automation("Ask Mod Zz", "hotkey_module")
+        assert any("registry line" in r for r in m["would_remove"]), m
+        assert (d / "hotkeys" / "AskModZz.ahk").exists()
+        done = vk.delete_automation("Ask Probe Zz", "launch_macro", confirm=True)
+        assert not mac.exists() and done["kept_copy"], done
+        # Turned off after a clean read had it on: held on (a rewrite cut at a
+        # line end looks the same) until the same bytes read again after the hold.
+        with _patched_attr(vk.privacy, "_SUSPECT_HOLD_S", 0.3):
+            ini.write_text("[MCP]\nConfirmDeletes=0\n", encoding="utf-8")
+            assert vk.confirm_deletes() is True, "the first weaker read is held"
+            time.sleep(0.4)
+            assert vk.confirm_deletes() is False, "the same bytes after the hold: off"
+        assert "kept_copy" in vk.delete_automation("Ask Mod Zz", "hotkey_module")
+
+
+def test_confirm_deletes_is_never_read_weaker_than_the_file():
+    """Review 2026-12-23: ConfirmDeletes is read like the privacy settings —
+    on when any value written says yes (a second [MCP] section, a repeated
+    key, the Win32 reading of a BOM'd file), a trailing ' ; comment' ignored,
+    UTF-16LE read; a file that can't be read, or reads damaged or cut short,
+    counts as on and is never cached."""
+    with _sandbox() as d:
+        ini = d / "logs" / "settings.ini"
+        cases = [
+            ("utf-16le", "[Privacy]\r\nMode=paths\r\n[MCP]\r\nConfirmDeletes=1\r\n"
+                         .encode("utf-16"), True),
+            ("bom, [MCP] first", b"\xef\xbb\xbf[MCP]\r\nConfirmDeletes=1\r\n", True),
+            ("repeated key, 0 then 1", b"[MCP]\nConfirmDeletes=0\nConfirmDeletes=1\n", True),
+            ("second [MCP] section", b"[MCP]\nMaxWaitSeconds=30\n[Privacy]\nMode=paths\n"
+                                     b"[MCP]\nConfirmDeletes=1\n", True),
+            ("inline comment", b"[MCP]\nConfirmDeletes=1 ; ask first\n", True),
+            ("quoted, spaced", b'[mcp]\n confirmdeletes = "Yes" \n', True),
+            ("cut in the key", b"[MCP]\nConfirmDel", True),
+            ("cut after =", b"[MCP]\nConfirmDeletes=", True),
+            ("cut in the header", b"[Privacy]\nMode=paths\n[MC", True),
+            ("off", b"[MCP]\nConfirmDeletes=0\n", False),
+            ("off, no final line end", b"[MCP]\nConfirmDeletes=0", False),
+            ("no key", b"[MCP]\nMaxWaitSeconds=30\n", False),
+        ]
+        for label, raw, want in cases:
+            # A fresh file each time (no earlier clean read to hold against).
+            vk._MCP_SETTINGS_CACHE.clear()
+            vk._CONFIRM_LAST_GOOD.clear()
+            vk._CONFIRM_HELD.clear()
+            ini.write_bytes(raw)
+            assert vk.confirm_deletes() is want, label
+        # A damaged or cut read is never cached: the same stamp read whole later.
+        vk._MCP_SETTINGS_CACHE.clear()
+        ini.write_bytes(b"[MCP]\nConfirmDel")
+        assert vk.confirm_deletes() is True and "confirm_deletes" not in vk._MCP_SETTINGS_CACHE
+        # A file that is there but can't be read: on, not cached.
+        ini.unlink()
+        ini.mkdir()
+        try:
+            assert vk.confirm_deletes() is True
+            assert "confirm_deletes" not in vk._MCP_SETTINGS_CACHE
+        finally:
+            ini.rmdir()
+        assert vk.confirm_deletes() is False, "no file: the default, off"
+
+
+_ALL_LIBS = tuple(p.name for p in (REAL_ROOT / "lib").glob("*.ahk"))
+
+
+def _block_store(kind: str, base: str) -> Path:
+    """A FILE where logs\\<kind>\\<Base>\\ (the versions folder) must go, so
+    the next bank fails (FileExistsError)."""
+    p = vk.REPO_ROOT / "logs" / kind / base
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text("not a folder", encoding="utf-8")
+    return p
+
+
+def test_every_change_banks_the_old_file_before_the_swap():
+    """Review 2026-12-23: the file a change replaces is kept as a saved
+    version BEFORE it is swapped in (_banker, after the load check), on every
+    write path; a bank that fails refuses the change with the file exactly as
+    it was. Before, the new code went live and then the save failed: an
+    error for a change that had happened, and the old code gone."""
+    with _sandbox(reload=lambda: True, libs=_ALL_LIBS) as d:
+        mac = d / "macros" / "BankMacZz.ahk"
+        mac.write_text('#Requires AutoHotkey v2.0\nTrayTip("one")\n', encoding="utf-8")
+        vk.create_hotkey_module("Bank Mod Zz", 'TrayTip("one")')
+        vk.create_hotkey_module("Bank In Zz", 'TrayTip("one")', isolate=False)
+        vk.edit_hotkey_module("Bank Mod Zz", 'TrayTip("one")', 'TrayTip("draft")', draft=True)
+        body = d / "hotkeys" / "bodies" / "BankModZz.body.ahk"
+        inproc = d / "hotkeys" / "BankInZz.ahk"
+        blocks = [_block_store("macro-backups", "BankMacZz"),
+                  _block_store("module-backups", "BankModZz"),
+                  _block_store("module-backups", "BankInZz")]
+        files = {p: p.read_bytes() for p in (mac, body, inproc, d / "hotkeys" / "BankModZz.ahk")}
+        calls = {
+            "update_macro": lambda: vk.update_macro("Bank Mac Zz",
+                                                    '#Requires AutoHotkey v2.0\nTrayTip("2")\n'),
+            "edit_macro": lambda: vk.edit_macro("Bank Mac Zz", '"one"', '"two"'),
+            "edit_hotkey_module": lambda: vk.edit_hotkey_module("Bank Mod Zz", '"one"', '"two"'),
+            "update_hotkey_module": lambda: vk.update_hotkey_module(
+                "Bank Mod Zz", body.read_text(encoding="utf-8-sig") + "; more\n"),
+            "enable_module": lambda: vk.enable_module("Bank Mod Zz"),
+            "create replace": lambda: vk.create_hotkey_module("Bank Mod Zz", 'TrayTip("two")'),
+            "edit in-process": lambda: vk.edit_hotkey_module("Bank In Zz", '"one"', '"two"'),
+            "create replace in-process": lambda: vk.create_hotkey_module(
+                "Bank In Zz", 'TrayTip("two")', isolate=False),
+        }
+        for label, call in calls.items():
+            msg = _refused(call, "couldn't be saved first", "nothing changed")
+            assert str(d) not in msg, (label, msg)
+            for p, raw in files.items():
+                assert p.read_bytes() == raw, (label, p.name)
+        assert (d / "hotkeys" / "bodies" / "BankModZz.draft.ahk").exists(), "enable kept the draft"
+        # With the store writable again, the old text is a version first.
+        for b in blocks:
+            b.unlink()
+        got = vk.update_macro("Bank Mac Zz", '#Requires AutoHotkey v2.0\nTrayTip("2")\n')
+        prev = vk.read_macro_source("Bank Mac Zz", version="previous")
+        assert prev["source"] == files[mac].decode("utf-8") and got["previous_source_sha256"], prev
+
+
+def test_a_delete_is_all_or_nothing():
+    """Review 2026-12-23: a delete that fails partway (a body held open by
+    an editor) put the module file in the kept copy with no restore.json and
+    left the registry listing it. Now every file is moved (data into a
+    staging folder, gone for good only at the end) and a failure before the
+    reload puts everything back and says nothing was deleted, naming no
+    path."""
+    with _sandbox(reload=lambda: True, libs=_ALL_LIBS) as d:
+        vk.create_hotkey_module("Lock Mod Zz", 'TrayTip("one")')
+        module = d / "hotkeys" / "LockModZz.ahk"
+        body = d / "hotkeys" / "bodies" / "LockModZz.body.ahk"
+        status = vk._body_status_file("LockModZz")
+        status.write_text("20261223101500|done", encoding="utf-8")
+        index = (d / "hotkeys" / "_index.ahk").read_bytes()
+        bmap = (d / "bridge-map.txt").read_bytes()
+        with open(body, "rb"):                      # no delete sharing: the move fails
+            msg = _refused(lambda: vk.delete_automation("Lock Mod Zz", "hotkey_module",
+                                                        confirm=True),
+                           "Nothing was deleted", "another program may have it open")
+        assert str(d) not in msg and "hotkeys" not in msg, msg
+        assert module.exists() and body.exists() and status.exists()
+        assert (d / "hotkeys" / "_index.ahk").read_bytes() == index
+        assert (d / "bridge-map.txt").read_bytes() == bmap
+        deleted = d / "logs" / "deleted"
+        assert not deleted.exists() or not any(deleted.iterdir()), list(deleted.iterdir())
+        # The FIRST move failing (the module file; a launch macro's only
+        # file): the same sentence, no path, and no empty kept-copy folder
+        # (it raised the raw PermissionError with both paths).
+        vk.create_launch_macro("Lock Mac Zz", ahk_body='TrayTip("one")\n')
+        mac = d / "macros" / "LockMacZz.ahk"
+        for locked, args in ((module, ("Lock Mod Zz", "hotkey_module")),
+                             (mac, ("Lock Mac Zz", "launch_macro"))):
+            with open(locked, "rb"):
+                msg = _refused(lambda: vk.delete_automation(*args, confirm=True),
+                               "Nothing was deleted", "another program may have it open")
+            assert str(d) not in msg and locked.name not in msg, msg
+            assert locked.exists() and (not deleted.exists() or not any(deleted.iterdir())), \
+                (args, list(deleted.iterdir()))
+        assert (d / "hotkeys" / "_index.ahk").read_bytes() == index and body.exists()
+        assert list(vk.VOICE_MACROS.glob("Lock Mac Zz.lnk")), "its Start Menu entry stays"
+        # A workflow: its sheet was staged before the stub's move failed — back too.
+        vk.create_workflow("Lock Flow Zz", [("wait", "100", "", "")])
+        sheet = d / "workflows" / "LockFlowZz.inputs.csv"
+        sheet.write_text("Name\nSmith\n", encoding="utf-8")
+        stub = d / "macros" / "LockFlowZz.ahk"
+        steps = d / "workflows" / "LockFlowZz.steps.txt"
+        lnks = sorted(p.name for p in vk.VOICE_MACROS.glob("*Lock Flow Zz*.lnk"))
+        with open(stub, "rb"):
+            _refused(lambda: vk.delete_automation("Lock Flow Zz", "workflow"), "Nothing was deleted")
+        assert steps.exists() and stub.exists() and sheet.read_text(encoding="utf-8") == "Name\nSmith\n"
+        assert sorted(p.name for p in vk.VOICE_MACROS.glob("*Lock Flow Zz*.lnk")) == lnks
+        assert not deleted.exists() or not any(deleted.iterdir()), list(deleted.iterdir())
+        # Unlocked, both go, and the staging folder never stays behind.
+        got = vk.delete_automation("Lock Flow Zz", "workflow")
+        assert not sheet.exists() and not stub.exists(), got
+        assert not (d / got["kept_copy"] / ".removing").exists(), got
+        assert not any(vk.VOICE_MACROS.glob("*Lock Flow Zz*.lnk"))
+        # Past the reload, a failed activity-log line (and at the end a failed
+        # restore.json) is said in the note, never raised with a path: it is done.
+
+        def no_log(_text):
+            raise PermissionError(13, "Access is denied", str(d / "logs" / "created.log"))
+        with _patched(log=no_log):
+            got = vk.delete_automation("Lock Mod Zz", "hotkey_module")
+        assert not module.exists() and not status.exists() and \
+            (d / got["kept_copy"] / "restore.json").is_file(), got
+        assert "created.log couldn't be written" in got["note"] and str(d) not in got["note"], got
+        real_open = open
+
+        def no_restore(p, *a, **kw):
+            if str(p).endswith("restore.json"):
+                raise PermissionError(13, "Access is denied", str(p))
+            return real_open(p, *a, **kw)
+        vk.open = no_restore
+        try:
+            got = vk.delete_automation("Lock Mac Zz", "launch_macro")
+        finally:
+            del vk.open
+        assert not mac.exists() and "restore.json couldn't be written" in got["note"], got
+        assert str(d) not in json.dumps(got) and got["kept_copy"].startswith("logs"), got
+
+
+def test_restore_goes_only_into_the_kind_of_file_it_came_from():
+    """Review 2026-12-23: a module's saved version records which file it came
+    from (<stamp>_<sha12>.body.ahk / .module.ahk); a restore into the other
+    kind (an in-process module file into a body, or back) is refused with
+    how to get there, and a create replace that switches kind doesn't promise
+    a restore. An old version without the record is told by its content. A
+    replace with isolate=False while a draft exists is refused (the draft
+    went with no copy)."""
+    with _sandbox(reload=lambda: True, libs=_ALL_LIBS) as d:
+        name = "Kind Probe Zz"
+        body = d / "hotkeys" / "bodies" / "KindProbeZz.body.ahk"
+        module = d / "hotkeys" / "KindProbeZz.ahk"
+        vk.create_hotkey_module(name, 'TrayTip("iso")')
+        # F5: a draft blocks an in-process replace.
+        vk.edit_hotkey_module(name, '"iso"', '"draftcode"', draft=True)
+        draft = d / "hotkeys" / "bodies" / "KindProbeZz.draft.ahk"
+        live = body.read_bytes()
+        _refused(lambda: vk.create_hotkey_module(name, 'TrayTip("inproc")', isolate=False),
+                 "enable_module(name, discard=True)", "Nothing was changed")
+        assert draft.exists() and body.read_bytes() == live
+        vk.enable_module(name, discard=True)
+        # isolated -> in-process: the body is kept as a 'body' version.
+        r = vk.create_hotkey_module(name, 'TrayTip("inproc")', isolate=False)
+        assert "restore='previous'" not in r["note"] and "isolate=True" in r["note"], r
+        assert r["previous_body_sha256"] == vk._text_sha256(live.decode("utf-8-sig")), r
+        names = [p.name for _s, _h, p in vk._version_files("module-backups", "KindProbeZz")]
+        assert names and names[0].endswith(".body.ahk"), names
+        inproc = module.read_bytes()
+        _refused(lambda: vk.update_hotkey_module(name, restore="previous"),
+                 "an isolated body", "isolate=True", "Nothing was changed")
+        assert module.read_bytes() == inproc and not body.exists()
+        rd = vk.read_hotkey_module(name, version="previous")
+        assert "recreate" in rd["note"] and "restore=" not in rd["note"], rd
+        # in-process -> isolated: the module file is kept as a 'module' version.
+        r = vk.create_hotkey_module(name, 'TrayTip("iso again")')
+        assert "isolate=False" in r["note"] and "restore='previous'" not in r["note"], r
+        again = body.read_bytes()
+        _refused(lambda: vk.update_hotkey_module(name, restore="previous"),
+                 "in-process module file", "isolate=False")
+        _refused(lambda: vk.update_hotkey_module(name, restore="previous", draft=True),
+                 "in-process module file")
+        assert body.read_bytes() == again and "TrayTip(\"inproc\")" not in again.decode("utf-8-sig")
+        # The same kind still restores: an edit of the body, undone.
+        vk.edit_hotkey_module(name, '"iso again"', '"iso 3"')
+        back = vk.update_hotkey_module(name, restore="previous")
+        assert body.read_bytes().decode("utf-8-sig") == again.decode("utf-8-sig"), back
+        assert "told from its content" not in back.get("note", ""), back
+        # A version from before the record: told by its content (the combo).
+        vdir = vk._versions_dir("module-backups", "KindProbeZz")
+        key = vk._module_bridge_key("KindProbeZz")
+        old_mod = f"^!+{key}:: {{\n    TrayTip(\"old\")\n}}\n"
+        old_body = body.read_text(encoding="utf-8-sig").replace('"iso again"', '"older"')
+        for n, txt in enumerate((old_mod, old_body), 1):
+            (vdir / f"20200101-00000{n}-000_{vk._text_sha256(txt)[:12]}.ahk") \
+                .write_text(txt, encoding="utf-8")
+        _refused(lambda: vk.update_hotkey_module(name, restore=vk._text_sha256(old_mod)[:12]),
+                 "in-process module file")
+        ok = vk.update_hotkey_module(name, restore=vk._text_sha256(old_body)[:12])
+        assert "told from its content" in ok["note"] and '"older"' in body.read_text(
+            encoding="utf-8-sig"), ok
+        # With no bridge-map key (a hand-wired in-process module) there is no
+        # combo to find: the body is told by its BodySingleInstance call, and
+        # an old in-process version is a module (it was read as a body, and
+        # its restore refused).
+        untagged = Path("20200101-000003-000_abcdef012345.ahk")
+        assert vk._version_kind(untagged, 'F13::TrayTip("old")\n', "") == ("module", True)
+        assert vk._version_kind(untagged, old_body, "") == ("body", True)
+        assert vk._version_kind(untagged, old_mod, key) == ("module", True)
+
+
+def _run_body_for_real(body: Path) -> subprocess.CompletedProcess:
+    """Run a sandbox body as a workflow's module step runs it (a REAL run,
+    VkModuleScoped: no notice window, BodySingleInstance writes its last-run
+    line), never a test or dry run."""
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("VOICEKIT_TEST", "VOICEKIT_RUN_SCRIPT", "VOICEKIT_RESULT_FILE")}
+    env["VOICEKIT_MODULE_SCRIPT"] = str(body)
+    return subprocess.run([vk.AHK_EXE, "/ErrorStdOut", str(body)], env=env,
+                          capture_output=True, text=True, timeout=30)
+
+
+def test_a_draft_only_modules_placeholder_fails_a_module_step():
+    """Review 2026-12-23: a module created as a draft gets a placeholder
+    body until enable_module. It ends with DRAFT_PLACEHOLDER_EXIT (not 0), so
+    a workflow's module step stops ('Module ... failed (exit code 4)')
+    instead of carrying on, and it leaves no last-run line (the real
+    AutoHotkey run here)."""
+    with _sandbox(reload=lambda: True, libs=_ALL_LIBS) as d:
+        vk.create_hotkey_module("Place Probe Zz", 'TrayTip("real")', draft=True)
+        body = d / "hotkeys" / "bodies" / "PlaceProbeZz.body.ahk"
+        r = _run_body_for_real(body)
+        assert r.returncode == vk.DRAFT_PLACEHOLDER_EXIT != 0, (r.returncode, r.stdout)
+        assert not vk._body_lastrun_file("PlaceProbeZz").exists(), "the placeholder left a last run"
+        mod = next(e for e in vk.list_automations()["hotkey_modules"]
+                   if e["name"] == "Place Probe Zz")
+        assert mod.get("not_run_since_edit") is True, mod
+
+
+def test_lastrun_stamp_ahk_writes_reads_as_run_in_python():
+    """Review 2026-12-23: the last-run line's body mtime is written by the
+    REAL AutoHotkey (BodySingleInstance: FileGetTime(A_ScriptFullPath, 'M'))
+    and compared by _lastrun_fields. A body run for real after an edit must
+    read as run, for a summer and a winter mtime alike (AutoHotkey and
+    Python can disagree by the daylight-saving hour; the tolerance absorbs
+    it), and an edit after the run must read as not run since."""
+    from datetime import datetime
+    with _sandbox(reload=lambda: True, libs=_ALL_LIBS) as d:
+        vk.create_hotkey_module("Stamp Probe Zz", "x := 1")
+        body = d / "hotkeys" / "bodies" / "StampProbeZz.body.ahk"
+        for when in (datetime(2026, 7, 1, 12, 0, 0), datetime(2026, 1, 15, 12, 0, 0)):
+            t = when.timestamp()
+            os.utime(body, (t, t))
+            r = _run_body_for_real(body)
+            assert r.returncode == 0, r.stdout + r.stderr
+            got = vk._lastrun_fields("StampProbeZz", with_run=True)
+            assert "not_run_since_edit" not in got, (when, got,
+                                                     vk._body_lastrun_file("StampProbeZz")
+                                                     .read_text(encoding="utf-8-sig"))
+            assert got["last_real_run"]["via"] == "workflow", got
+            os.utime(body, (t + 120, t + 120))
+            assert vk._lastrun_fields("StampProbeZz")["not_run_since_edit"] is True
 
 
 def test_validate_fails_fast_on_a_load_warning_and_parks_its_module():
@@ -2675,10 +4851,11 @@ def test_inprocess_module_checked_alone_may_call_what_the_master_defines():
             '#Include "%A_ScriptDir%\\hotkeys\\_index.ahk"\n', encoding="utf-8")
         assert "notify" in vk._master_provided()
         got = vk.create_hotkey_module("Inproc Notify Zz", 'Notify("hi")', isolate=False)
-        assert got["isolated"] is False, got
+        assert got["reload_status"] == "reloaded", got
+        assert not (d / vk._body_rel("InprocNotifyZz")).exists(), "in-process: no body file"
         got = vk.edit_hotkey_module("Inproc Notify Zz", 'Notify("hi")',
                                     'Notify("hi")\n    EnsureDir(A_Temp)')
-        assert got["edited"] is True
+        assert got["body_sha256"], got
         t0 = time.monotonic()
         e = _refused(lambda: vk.edit_hotkey_module("Inproc Notify Zz", 'Notify("hi")',
                                                    'Notify("hi")\n    NoSuchHelperZz(1)'),
@@ -2955,6 +5132,12 @@ def test_run_ahk_snippet_runs_and_reports():
     got = vk.run_ahk_snippet("this is not ahk(")
     assert got["exit_code"] not in (0, None), got
     assert got["errors"], "the load error text must come back"
+    # An unclosed bracket on the last line: AutoHotkey joins the server's own
+    # closing ExitApp(0) on, and the excerpt must not show it as the caller's.
+    got = vk.run_ahk_snippet('Out("a" "b"')
+    assert got["exit_code"] == 2 and "Specifically" in got["errors"], got
+    assert "ExitApp" not in got["errors"], got["errors"]
+    assert "errors" not in vk.run_ahk_snippet("Out(1)"), "no empty errors field"
 
     # A wedged snippet is killed at the timeout, and the partial log survives.
     got = vk.run_ahk_snippet('Out("started")\nSleep(60000)', timeout_s=2)
@@ -3207,14 +5390,16 @@ def test_run_ahk_snippet_include_module():
         assert got["output"].split("\n") == ["5", "hi from class", "helped", "set by snippet"], got
         assert not (bodies / "startup-ran.txt").exists(), "the body's startup code ran"
         im = got["included_module"]
-        assert im["file"] == str(body) and im["isolated"] is True, im
-        assert im["functions"] == ["IncAdd", "IncCfg", "IncBoom"], im
-        assert im["classes"] == ["IncThing"] and im["unset_globals"] == ["Cfg"], im
+        # Compact (2026-12-23): counts, no echo of the name, and no note when
+        # nothing is out of the ordinary (the rules are the modules guide's).
+        assert im["file"] == str(body) and "isolated" not in im and "name" not in im, im
+        assert im["functions"] == 3 and im["classes"] == 1, im
+        assert im["unset_globals"] == ["Cfg"], im
         assert im["includes_already_in_snippet"] == ["lib\\_Common.ahk"], im
         assert im["includes"] == ["hotkeys\\bodies\\IncHelperZz.ahk"], im
         # 1-2, 5-10, 22 (the dropped #Include is reported on its own, above)
         assert im["top_level_lines_dropped"] == 9, im
-        assert "UNSET" in im["note"] and "startup statements didn't run" in im["note"], im
+        assert "note" not in im, im
         assert "static_initializers" not in im and "script_vars_replaced" not in im, im
 
         # A runtime error inside the module: the REAL file and line.
@@ -3251,6 +5436,7 @@ def test_run_ahk_snippet_include_module():
         # config, hotkeys and functions) and the ToggleTimer example module (a
         # hotkey block and nothing else) reduce to copies that LOAD.
         for base, src, is_body in (("RefScrapeZz", "web-scrape-body.ahk", True),
+                                   ("RefTableZz", "web-table-body.ahk", True),
                                    ("RefTimerZz", "examples/ToggleTimer.ahk", False)):
             text = (REAL_ROOT / "templates" / src).read_text(encoding="utf-8-sig")
             (Path(d) / "hotkeys" / f"{base}.ahk").write_text(
@@ -3261,9 +5447,9 @@ def test_run_ahk_snippet_include_module():
             assert got["exit_code"] == 0 and got["output"] == "loaded", (src, got)
             im = got["included_module"]
             if is_body:
-                assert len(im["functions"]) >= 3, (src, im)
+                assert im["functions"] >= 3, (src, im)
             else:
-                assert im["functions"] == [] and "defines no functions" in im["note"], im
+                assert im["functions"] == 0 and "defines no functions" in im["note"], im
 
         _raises(lambda: vk.run_ahk_snippet("Out(1)", include_module="No Such Module Zz"),
                 "No hotkey module", exc=vk.VoiceKitError)
@@ -3339,13 +5525,14 @@ def test_run_ahk_snippet_include_module_script_vars():
         assert im["includes_rewritten"] == ["hotkeys\\bodies\\SvHelperZz.ahk"], im
         assert im["includes"] == ["hotkeys\\bodies\\SvHelperZz.ahk",
                                   "hotkeys\\bodies\\SvPlainZz.ahk"], im
-        assert im["script_vars_replaced"] == ["hotkeys\\bodies\\ScriptVarZz.body.ahk line 4",
-                                              "hotkeys\\bodies\\ScriptVarZz.body.ahk line 5",
-                                              "hotkeys\\bodies\\SvHelperZz.ahk line 2"], im
+        # The replaced lines are no longer listed (the output above proves
+        # them, and the modules guide states the rule); what couldn't be
+        # replaced still is, with its sentence.
+        assert "script_vars_replaced" not in im, im
         assert im["script_vars_not_replaced"] == [
             "hotkeys\\bodies\\ScriptVarZz.body.ahk line 10"], im
         assert im["static_initializers"] == ["SvCls line 15", "SvCls line 16"], im
-        assert "static initializers DO run" in im["note"] and "writes THERE" in im["note"], im
+        assert "temp copy" in im["note"], im
         # An error inside the rewritten helper names the REAL helper and line.
         boom = vk.run_ahk_snippet("SvHelperBoom()", include_module="ScriptVarZz")
         assert boom["exit_code"] == 3, boom
@@ -3433,10 +5620,12 @@ class _WireServer:
 
     def __init__(self, py: Path, mcp_dir: Path):
         import threading
+        # The server's own log goes to a temp file, never the install's logs\.
+        self.log = Path(tempfile.gettempdir()) / f"vk-wire-mcp-{os.getpid()}-{id(self)}.log"
         self.proc = subprocess.Popen(
             [str(py), str(mcp_dir / "server.py")],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            cwd=str(mcp_dir))
+            cwd=str(mcp_dir), env={**os.environ, "VOICEKIT_MCP_LOG": str(self.log)})
         self.replies: list = []
         self.stderr_lines: list = []
         self.lock = threading.Lock()
@@ -3500,6 +5689,11 @@ class _WireServer:
             self.proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
             self.proc.kill()
+        for p in (self.log, self.log.with_name(self.log.name + ".1")):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def test_cancel_ends_the_request_tree_on_the_wire():
@@ -3576,10 +5770,266 @@ def test_server_info_names_the_connected_client_on_the_wire():
             data = json.loads(res["content"][0]["text"])
         data = data.get("result", data) if "connected_client" not in data else data
         assert data["connected_client"] == {"name": "vk-conformance", "version": "0"}, data
-        assert "stable" in data["tool_name_prefixes"], data
-        assert isinstance(data["same_client_duplicates"], list), data
+        assert "stable" in data["tool_name_prefixes"], data      # an unknown client
+        # ...which may not have shown the session instructions either.
+        assert "read_reference('instructions')" in data["note"], data["note"]
+        assert data.get("same_client_duplicates", [None]), "only sent when there is one"
     finally:
         w.close()
+
+
+def _mcp_text(res) -> str:
+    """The text of a CallToolResult (in-memory client) or its wire dict."""
+    content = res.get("content") if isinstance(res, dict) else res.content
+    out = []
+    for c in content or []:
+        out.append(c.get("text", "") if isinstance(c, dict) else getattr(c, "text", ""))
+    return "".join(out)
+
+
+def test_wire_middleware_text_only_replies_and_plain_argument_errors():
+    """The VkWire middleware, proven in memory AND over real stdio: tools/list
+    has no outputSchema and no anyOf-null noise; a reply is its text content
+    only (no structuredContent copy); a call that fails argument validation
+    is answered in plain words naming parameters and allowed values, never
+    an argument's value, never a key the caller sent that the schema doesn't
+    have, and never a pydantic URL; and two coercions happen before
+    validation (null = omitted for an optional non-boolean parameter, a
+    Literal that differs only by case — a step's type included). A string
+    where a list is wanted and null for a true/false flag are refused, not
+    repaired."""
+    import asyncio
+    import sys
+    server = _server_or_none()
+    if server is None:
+        return
+    from fastmcp import Client
+
+    bad_calls = [
+        ("read_reference", {"topic": "Zebra Holdings"},
+         "read_reference was given an unknown parameter. It takes: name, find, brief."),
+        ("read_log", {"log": "Zebra Holdings"}, "read_log: log must be one of activity, errors, runs."),
+        ("run_process", {"exe": "x", "args": 123},
+         "run_process: args must be a list, one entry per argument, e.g. ['-c', 'print(1)']."),
+        ("delete_automation", {"type": "snippet"}, "delete_automation needs name."),
+        ("read_log", {"tail": 0}, "read_log: tail must be 1 or more."),
+        ("create_workflow", {"name": "Zz", "steps": [{"type": "waitwin", "window": "Zebra",
+                                                      "timeout": 5}]},
+         "step 1 has an unknown field - a 'waitwin' step uses window, seconds"),
+        ("dump_uia_tree", {"max_depth": "Zebra"}, "dump_uia_tree: max_depth must be a whole number."),
+        ("run_ahk_snippet", {"code": "x", "unmask": 5}, "run_ahk_snippet: unmask must be"),
+        # A string for a list is refused with the list form, never run as one argument.
+        ("run_process", {"exe": "x", "args": "--flag Zebra"},
+         "run_process: args must be a list, one entry per argument, e.g. ['-c', 'print(1)']."),
+        ("ensure_python_env", {"env": "e", "packages": "Zebra"}, "packages must be a list"),
+        # null for a safety flag is refused, never its default (a real run).
+        ("run_automation", {"name": "Zebra Holdings", "dry_run": None},
+         "run_automation: dry_run can't be null - give true or false"),
+        ("run_workflow_batch", {"name": "Zebra Holdings", "dry_run": None},
+         "run_workflow_batch: dry_run can't be null"),
+        # A caller's unknown key is never echoed (it may be a path or a name).
+        ("read_log", {"Zebra Holdings": 1}, "read_log was given an unknown parameter. It takes:"),
+        # A near miss names the schema's own nearest name, never the key
+        # sent; a far one names none.
+        ("run_workflow_batch", {"name": "Zebra Holdings", "preview_row": 3},
+         "run_workflow_batch was given an unknown parameter. Did you mean preview_rows? It takes:"),
+        ("run_process", {"exe": "Zebra", "timeout": 5}, "Did you mean timeout_s?"),
+        ("run_workflow_batch", {"name": "Zebra", "WAIT_SECS": 3}, "Did you mean wait_seconds?"),
+        ("create_workflow", {"name": "Zz", "steps": [{"type": "click", "window": "Zebra",
+                                                      "elemnt": "Zebra"}]},
+         "a 'click' step uses window, element, xy. Did you mean element? See"),
+        ("create_workflow", {"name": "Zz", "steps": [{"type": "clik", "window": "Zebra"}]},
+         "move, close, if, else, endif. Did you mean click?"),
+        ("create_workflow", {"name": "Zz", "steps": [{"type": "close", "window": "w",
+                                                      "Zebra": 1}]},
+         "step 1 has an unknown field - a 'close' step uses window"),
+        ("edit_macro", {"name": "x", "edits": [{"old_string": "a", "new_string": "b",
+                                                "Zebra": 1}]},
+         "edit_macro: edits entry 1 has an unknown field."),
+        # Odd shapes never crash the formatter.
+        ("create_workflow", {"name": "Zz", "steps": [{"type": ["click"], "Zebra": 1}]},
+         "step 1: type must be one of"),
+        ("create_workflow", {"name": "Zz", "steps": [{"type": {"Zebra": 1}}]},
+         "step 1: type must be one of"),
+        ("create_workflow", {"name": "Zz", "steps": ["Zebra", 5]}, "step 1: it must be an object."),
+        # An unknown step type's error lists every type, the last ones included.
+        ("create_workflow", {"name": "Zz", "steps": [{"type": "Zebra"}]},
+         "move, close, if, else, endif."),
+    ]
+
+    def check_error(name, text, want):
+        assert want in text, (name, text)
+        assert "Zebra" not in text and "pydantic" not in text and len(text) <= 300, (name, text)
+
+    async def in_memory():
+        async with Client(server.mcp) as c:
+            tools = await c.list_tools()
+            for t in tools:
+                assert t.outputSchema is None, t.name
+                for pname, p in (t.inputSchema.get("properties") or {}).items():
+                    # (a dict's VALUE schema keeps its null: run_process's env
+                    # removes a variable with null)
+                    assert {"type": "null"} not in p.get("anyOf", []), (t.name, pname)
+                    assert "default" not in p or p["default"] is not None, (t.name, pname)
+            rl = next(t for t in tools if t.name == "read_log").inputSchema["properties"]["filter"]
+            assert rl.get("type") == "string" and "default" not in rl, rl
+            # The parameters the writer changed, as listed (defaults, caps, wording).
+            by = {t.name: t for t in tools}
+
+            def prop(tool, p):
+                return by[tool].inputSchema["properties"][p]
+            assert "type" not in (by["delete_automation"].inputSchema.get("required") or []), \
+                "delete_automation's type is optional"
+            assert "default" not in prop("delete_automation", "type") and \
+                "one kind only" in prop("delete_automation", "type")["description"]
+            assert prop("read_workflow_sheet", "rows")["default"] == 50 and \
+                str(vk.SHEET_ROWS_CAP) in prop("read_workflow_sheet", "rows")["description"]
+            assert "default" not in prop("list_processes", "include_command_line") and \
+                prop("list_processes", "max_rows")["default"] == 50
+            assert "only VoiceKit's own are listed and the rest counted" in \
+                " ".join(by["list_processes"].description.split())
+            tail = prop("read_log", "tail")
+            assert tail["default"] == 20 and tail.get("minimum") == 1 and \
+                str(vk.LOG_TAIL_MAX) in tail["description"], tail
+            assert "folded" in by["read_log"].description
+            assert prop("dump_uia_tree", "max_lines")["default"] == 150 and \
+                "one space per level" in " ".join(by["dump_uia_tree"].description.split())
+            assert "Check the rows" in prop("run_workflow_batch", "dry_run")["description"]
+            assert "run_workflow_batch(rows=..., dry_run=True)" in \
+                prop("run_automation", "dry_run")["description"]
+            # A call with no type reaches the writer (which says nothing matched).
+            r = await c.call_tool_mcp("delete_automation", {"name": "Nothing Here Zz"})
+            assert r.isError and "Nothing named 'Nothing Here Zz'" in _mcp_text(r), _mcp_text(r)
+            for name, args, want in bad_calls:
+                r = await c.call_tool_mcp(name, args)
+                assert r.isError, (name, r)
+                check_error(name, _mcp_text(r), want)
+            r = await c.call_tool_mcp("read_log", {"log": "Errors", "tail": None, "filter": None})
+            assert not r.isError and r.structuredContent is None, r
+            data = json.loads(_mcp_text(r))
+            assert data["log"] == "errors", data
+            r = await c.call_tool_mcp("run_process", {"exe": sys.executable, "args": ["--version"],
+                                                      "timeout_s": 20, "stdin": None})
+            assert not r.isError and r.structuredContent is None, r
+            data = json.loads(_mcp_text(r))
+            assert data["exit_code"] == 0 and "Python" in (data["stdout"] + data.get("stderr", "")), data
+            # A step's type, condition and position are case-folded like a
+            # top-level Literal; other fields are left alone.
+            cw = (await server.mcp.get_tool("create_workflow")).parameters
+            got = server._coerce_args(cw, {"name": "Zz", "steps": [
+                {"type": "WaitFor", "condition": "WinExists", "window": "Zebra"},
+                {"type": "Move", "window": "Zebra", "position": "Max"}, "Zebra"]})
+            assert got["steps"] == [
+                {"type": "waitfor", "condition": "winexists", "window": "Zebra"},
+                {"type": "move", "window": "Zebra", "position": "max"}, "Zebra"], got
+            # The argument-error text goes through the privacy pipeline.
+            real = server._arg_error_text
+            tmp = tempfile.gettempdir()
+            server._arg_error_text = lambda *a, **k: f"probe {tmp}\\x.txt"
+            try:
+                r = await c.call_tool_mcp("read_log", {"tail": "Zebra"})
+            finally:
+                server._arg_error_text = real
+            assert r.isError and "%TEMP%" in _mcp_text(r) and tmp not in _mcp_text(r), _mcp_text(r)
+            # The formatter itself never raises, whatever pydantic hands it.
+            for errs in ([{"loc": [object(), {}], "type": None}], "x", [None, 5],
+                         [{"loc": ("steps", 0, ["x"], 1), "type": "extra_forbidden"}],
+                         [{"loc": ("steps", "a"), "type": "missing"}]):
+                text = server._arg_error_text("create_workflow", cw, errs, {"steps": "x"})
+                assert text.startswith("create_workflow") and len(text) <= 300, (errs, text)
+
+    with _sandbox():
+        asyncio.run(in_memory())
+    # The same over the real stdio wire (server.py as Claude starts it).
+    w = _WireServer.start()
+    if w is None:
+        return
+    try:
+        w.initialize()
+        w.send({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        listing = w.wait_for_id(2, 30)
+        assert listing and listing["result"]["tools"], w.diagnostics()
+        assert not any("outputSchema" in t for t in listing["result"]["tools"]), "no outputSchema"
+        assert all(t.get("annotations") for t in listing["result"]["tools"]), "every tool annotated"
+        rid = 3
+        for name, args, want in bad_calls[:3]:
+            w.send({"jsonrpc": "2.0", "id": rid, "method": "tools/call",
+                    "params": {"name": name, "arguments": args}})
+            reply = w.wait_for_id(rid, 30)
+            assert reply and reply["result"]["isError"], (name, reply, w.diagnostics())
+            check_error(name, _mcp_text(reply["result"]), want)
+            rid += 1
+        w.send({"jsonrpc": "2.0", "id": rid, "method": "tools/call",
+                "params": {"name": "get_bridge_map", "arguments": {}}})
+        reply = w.wait_for_id(rid, 30)
+        assert reply and not reply["result"].get("isError"), (reply, w.diagnostics())
+        assert "structuredContent" not in reply["result"], reply["result"]
+        assert isinstance(json.loads(_mcp_text(reply["result"])), dict), reply
+        rid += 1
+        w.send({"jsonrpc": "2.0", "id": rid, "method": "tools/call",
+                "params": {"name": "run_process", "arguments": {"exe": sys.executable,
+                                                                 "args": ["--version"], "cwd": None}}})
+        reply = w.wait_for_id(rid, 30)
+        assert reply and not reply["result"].get("isError"), (reply, w.diagnostics())
+        assert json.loads(_mcp_text(reply["result"]))["exit_code"] == 0, reply
+        bad = [ln for ln in w.stderr_lines if "Traceback" in ln]
+        assert not bad, w.diagnostics()
+        # fastmcp's own 'Invalid arguments' warning reached stderr (a client's
+        # MCP log) without the values: the bad calls above all carried Zebra.
+        assert any("Invalid arguments" in ln for ln in w.stderr_lines), w.diagnostics()
+        assert not [ln for ln in w.stderr_lines if "Zebra" in ln], w.diagnostics()
+    finally:
+        w.close()
+
+
+def test_failed_argument_validation_logs_no_values():
+    """fastmcp logs a call that fails argument validation with pydantic's
+    error list, which holds every rejected input value — here a password in
+    a batch row sent as a JSON string, and a profile path. That log goes to
+    stderr, which a client keeps on disk. server.py's filter leaves the tool
+    name only, for every record on that logger, whatever its shape."""
+    import asyncio
+    import logging
+    server = _server_or_none()
+    if server is None:
+        return
+    from fastmcp import Client
+    marker = "Pw-Marker-7f3a"
+    seen: list = []
+
+    class Grab(logging.Handler):
+        def emit(self, record):
+            seen.append(record.getMessage())
+
+    grab = Grab(level=logging.DEBUG)
+    lg = logging.getLogger("fastmcp.server.server")
+    lg.addHandler(grab)
+    try:
+        async def calls():
+            async with Client(server.mcp) as c:
+                r = await c.call_tool_mcp("run_workflow_batch", {
+                    "name": "Zz", "rows": json.dumps([{"Client": "Smith", "Password": marker}])})
+                assert r.isError and marker not in _mcp_text(r), _mcp_text(r)
+                r = await c.call_tool_mcp("dump_uia_tree", {
+                    "max_depth": str(Path.home() / "Documents" / marker)})
+                assert r.isError and marker not in _mcp_text(r), _mcp_text(r)
+        with _sandbox():
+            asyncio.run(calls())
+    finally:
+        lg.removeHandler(grab)
+    invalid = [m for m in seen if "Invalid arguments" in m]
+    assert len(invalid) >= 2, seen
+    assert "'run_workflow_batch'" in invalid[0] and "'dump_uia_tree'" in invalid[1], invalid
+    assert not [m for m in seen if marker in m or str(Path.home()) in m], seen
+    # A pre-formatted record (another fastmcp version) is cut the same way.
+    rec = logging.LogRecord("fastmcp.server.server", logging.WARNING, __file__, 1,
+                            f"Invalid arguments for tool 'read_log': [{{'input': '{marker}'}}]",
+                            None, None)
+    assert server._ARG_LOG_FILTER.filter(rec) is True
+    assert marker not in rec.getMessage() and "'read_log'" in rec.getMessage(), rec.getMessage()
+    other = logging.LogRecord("fastmcp.server.server", logging.INFO, __file__, 1,
+                              "Some other line %s", ("x",), None)
+    assert server._ARG_LOG_FILTER.filter(other) and other.getMessage() == "Some other line x"
 
 
 def _alive(pid: int) -> bool:
@@ -3636,7 +6086,8 @@ def test_max_wait_cap_and_setting():
         got = vk.run_process(sys.executable, ["-c", "print(1)"], timeout_s=500)
         assert got["exit_code"] == 0 and "capped to 50" in got.get("timeout_capped", ""), got
     # run_automation / run_workflow_batch: _launch_and_report clamps wait_seconds.
-    with _patched(max_wait_s=lambda: 5):
+    # (A sandbox: each launch writes a run record and an activity line.)
+    with _sandbox(), _patched(max_wait_s=lambda: 5):
         r = vk._launch_and_report([sys.executable, "-c", "pass"], "probe", "probe", 500)
         assert r["finished"] is True and "capped to 5" in r.get("wait_capped", ""), r
         # A wait that runs out leaves the run going (it is the user's
@@ -3668,7 +6119,7 @@ def test_run_process_foreground():
     got = vk.run_process(py, ["-c", "import sys; print('héllo ✓ 中', sys.argv[1:]); "
                                     "print('oops', file=sys.stderr); sys.exit(3)",
                               "a b", 'say "hi"', "x&y", ""])
-    assert got["exit_code"] == 3 and got["timed_out"] is False and got["killed"] == [], got
+    assert got["exit_code"] == 3 and got["timed_out"] is False and "killed" not in got, got
     assert got["stdout"] == "héllo ✓ 中 ['a b', 'say \"hi\"', 'x&y', '']\n", got["stdout"]
     assert got["stderr"] == "oops\n", got
     assert "code 3" in got["note"], got
@@ -3912,6 +6363,68 @@ def _poll(fn, seconds: float = 10.0):
         time.sleep(0.1)
 
 
+def test_a_job_with_no_exit_record_reads_exited_in_the_end():
+    """A job whose watcher couldn't write exit.json read 'exiting' for good,
+    each read waiting 2 s (review 2026-12-23). EXIT_RECORD_GIVE_UP_S after
+    its end was first seen it reads 'exited' with the process's own exit
+    code, and no report is made."""
+    import sys
+    real_write = vk._write_json
+
+    def no_exit_record(p, *a, **kw):
+        if Path(p).name == "exit.json":
+            raise PermissionError(13, "Access is denied", str(p))
+        return real_write(p, *a, **kw)
+    with _jobs_sandbox() as root, _patched(_write_json=no_exit_record,
+                                           EXIT_RECORD_GIVE_UP_S=3.0):
+        q = vk.run_process(sys.executable, ["-c", "raise SystemExit(5)"], background=True)
+        jid = q["job_id"]
+        assert _poll(lambda: vk._JOBS[jid]["tree"].proc.poll() is not None, 10)
+        t0 = time.monotonic()
+        first = vk.read_job(jid)
+        assert first["state"] == "exiting" and time.monotonic() - t0 < 2.5, first
+        st = _poll(lambda: (lambda s: s if s["state"] == "exited" else None)(vk.read_job(jid)), 8)
+        assert st and st["exit_code"] == 5 and "exit record wasn't written" in st["note"], st
+        assert not (root / jid / "exit.json").exists() and not (root / jid / "report.json").exists()
+        t0 = time.monotonic()
+        assert vk.read_job(jid)["state"] == "exited" and time.monotonic() - t0 < 1.0, \
+            "no wait once given up"
+
+
+def test_stop_keeps_a_script_it_cannot_tell_for_certain():
+    """stop_job ends an AutoHotkey descendant only when its script is KNOWN
+    and not protected (review 2026-12-23: an exe path with spaces and no
+    quotes read 'Files\\AutoHotkey\\...' as the script, and an 8.3 short name
+    wasn't recognised, so a Studio could be ended). An unquoted AutoHotkey
+    exe path is skipped; a short name is read by its long name; a script
+    token that ends in .exe, names no existing .ahk file, or isn't a full
+    path is unknown (left running)."""
+    import ctypes
+    with tempfile.TemporaryDirectory() as t:
+        t = Path(t)
+        studio, own = t / "WorkflowStudio.ahk", t / "OwnZz.ahk"
+        for f in (studio, own):
+            f.write_text("x", encoding="utf-8")
+        unq = r"C:\Program Files\AutoHotkey\v2\AutoHotkey64.exe"
+
+        def why(cmd, base=""):
+            return vk._stop_keep_reason({"pid": 1, "started": "", "cmd": cmd}, base, set())
+        assert why(f'{unq} "{studio}"') == vk._STOP_KEEP_VK
+        assert why(f'{unq} /ErrorStdOut "{own}"') == ""
+        assert why(f'"{unq}" "{own}"') == "" and why(f'"x.exe" "{own}"') == ""
+        buf = ctypes.create_unicode_buffer(1024)
+        ctypes.windll.kernel32.GetShortPathNameW(str(studio), buf, 1024)
+        if "~" in buf.value:                         # 8.3 names on this volume
+            assert why(f'"{unq}" "{buf.value}"') == vk._STOP_KEEP_VK, buf.value
+        for cmd in (f'"{unq}" "{t}\\WORKFL~9.AHK"',            # a short name that won't resolve
+                    f'"{unq}" "{t}\\Missing.ahk"',
+                    f'"{unq}" "{t}\\OwnZz.exe"',
+                    f'"{unq}" "OwnZz.ahk"',                    # relative: whose folder?
+                    f'C:\\Program Files\\Other Tool\\run.exe "{own}"',
+                    f'"{unq}"', ""):
+            assert why(cmd) == vk._STOP_KEEP_UNKNOWN, cmd
+
+
 def test_background_job_start_read_stop():
     """run_process(background=True): a job id at once, output to files,
     read_job (one, and the list), stop_job ending the WHOLE tree (cmd ->
@@ -3925,7 +6438,8 @@ def test_background_job_start_read_stop():
                            background=True)
         jid = r["job_id"]
         assert re.fullmatch(r"j\d{8}-\d{6}-[0-9a-f]{4}", jid) and r["lifetime_s"] == 3600, r
-        assert Path(r["folder"]).parent == root and Path(r["cwd"]) == Path(r["folder"]), r
+        assert Path(r["folder"]).parent == root and "cwd" not in r, \
+            "the cwd is said only when it isn't the job's own folder"
         st = _poll(lambda: (lambda s: s if "started" in s["stdout_tail"] else None)(
             vk.read_job(jid)))
         assert st and st["state"] == "running" and st["exit_code"] is None, st
@@ -3995,6 +6509,104 @@ def test_background_job_start_read_stop():
         assert "j20250101-000054-abcd" in ids and jid in ids, "the newest are kept"
         assert live["job_id"] in ids, "the job just started is never pruned"
         vk.stop_job(live["job_id"])
+
+
+def test_background_job_lifetime_survives_a_server_restart():
+    """A job's lifetime was enforced only by a watcher thread of the server
+    that started it, so after a restart a 1-hour job ran forever. read_job,
+    stop_job and a new job now end any job past its lifetime that no live
+    server watches — only THAT process (pid + creation time), never a job
+    with an exit record, one still in its lifetime, or a reused pid."""
+    import sys
+
+    def fake_job(root, jid, proc, lifetime, age, created=None):
+        d = root / jid
+        d.mkdir()
+        (d / "stdout.txt").write_bytes(b"")
+        (d / "stderr.txt").write_bytes(b"")
+        meta = {"id": jid, "pid": proc.pid,
+                "created": vk._process_created(proc.pid) if created is None else created,
+                "exe": sys.executable, "started": "x", "started_epoch": time.time() - age,
+                "lifetime_s": lifetime, "cwd": str(d), "tokens": []}
+        (d / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    sleeper = [sys.executable, "-c", "import time; time.sleep(60)"]
+    procs = [subprocess.Popen(sleeper, creationflags=vk._CREATE_NO_WINDOW) for _ in range(3)]
+    try:
+        with _jobs_sandbox() as root:
+            fake_job(root, "j20260101-000001-aaaa", procs[0], lifetime=1, age=100)
+            fake_job(root, "j20260101-000002-bbbb", procs[1], lifetime=3600, age=100)
+            fake_job(root, "j20260101-000003-cccc", procs[2], lifetime=1, age=100, created=12345)
+            st = vk.read_job("j20260101-000002-bbbb")
+            assert st["state"] == "running", st
+            assert not _gone_within([procs[0].pid]), "past its lifetime: ended"
+            st = vk.read_job("j20260101-000001-aaaa")
+            assert st["state"] == "killed" and "lifetime" in st["note"] \
+                and "restarted" in st["note"], st
+            assert _alive(procs[1].pid), "a job inside its lifetime is left alone"
+            assert _alive(procs[2].pid), "a pid whose creation time differs is not that job"
+            assert vk.read_job("j20260101-000003-cccc")["state"] == "exited"
+    finally:
+        for p in procs:
+            _reap(p.pid)
+
+
+def test_orphan_job_ends_only_its_own_tree_and_keeps_an_exit_record():
+    """The orphan-lifetime sweep could end a job that a LIVE server
+    still watches (a wall-clock step), used taskkill /T (which follows
+    parent-pid links a reused pid can fake), overwrote an exit record the
+    owner had just written, and waited up to 20 s per job inside read_job.
+    Now: a job whose server is alive is left to that server; the tree is
+    ended pid by pid, each checked by creation time on its own handle; an
+    existing exit record wins; the sweep stops after its budget."""
+    import sys
+    spawner = [sys.executable, "-c",
+               "import subprocess, sys, time\n"
+               "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+               "print(c.pid, flush=True)\n"
+               "time.sleep(60)\n"]
+    sleeper = [sys.executable, "-c", "import time; time.sleep(60)"]
+    owner = subprocess.Popen(sleeper, creationflags=vk._CREATE_NO_WINDOW)
+    watched = subprocess.Popen(sleeper, creationflags=vk._CREATE_NO_WINDOW)
+    job = subprocess.Popen(spawner, stdout=subprocess.PIPE, creationflags=vk._CREATE_NO_WINDOW)
+    child = int(job.stdout.readline().strip())
+
+    def fake_job(root, jid, proc, server=None):
+        d = root / jid
+        d.mkdir()
+        meta = {"id": jid, "pid": proc.pid, "created": vk._process_created(proc.pid),
+                "exe": sys.executable, "started": "x", "started_epoch": time.time() - 100,
+                "lifetime_s": 1, "cwd": str(d), "tokens": []}
+        if server is not None:
+            meta.update(server_pid=server.pid, server_created=vk._process_created(server.pid))
+        (d / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+        return d
+    try:
+        assert not vk._end_exact_process(watched.pid, created=12345), "another creation time"
+        assert _alive(watched.pid)
+        with _jobs_sandbox() as root:
+            fake_job(root, "j20260101-000001-aaaa", watched, server=owner)
+            fake_job(root, "j20260101-000002-bbbb", job)
+            ended = vk._enforce_orphan_lifetimes()
+            assert ended == ["j20260101-000002-bbbb"], ended
+            assert _alive(watched.pid), "a job its live server watches is that server's to end"
+            assert not _gone_within([job.pid, child]), "the job and what it started are ended"
+            rec = json.loads((root / "j20260101-000002-bbbb" / "exit.json").read_text("utf-8"))
+            assert {job.pid, child} <= {k["pid"] for k in rec["killed"]}, rec
+            assert "restarted" in rec["reason"] and "taskkill" not in rec["reason"], rec
+            # The owner gone: now it is an orphan too.
+            owner.kill()
+            owner.wait(timeout=10)
+            assert vk._enforce_orphan_lifetimes() == ["j20260101-000001-aaaa"]
+            assert not _gone_within([watched.pid])
+            # An exit record that is already there is never overwritten.
+            p = root / "j20260101-000001-aaaa" / "exit.json"
+            mine = p.read_bytes()
+            assert vk._write_json_once(p, {"state": "other"}) is False and p.read_bytes() == mine
+            fresh = root / "j20260101-000001-aaaa" / "fresh.json"
+            assert vk._write_json_once(fresh, {"a": 1}) and json.loads(fresh.read_text()) == {"a": 1}
+            assert not list((root / "j20260101-000001-aaaa").glob("*.tmp")), "no temp left"
+    finally:
+        _reap(owner.pid, watched.pid, job.pid, child)
 
 
 def test_python_children_print_unbuffered():
@@ -4147,6 +6759,23 @@ def test_ensure_python_env_refuses_bad_names_and_specs():
     assert base.is_file(), base
     if sys.prefix != sys.base_prefix:                  # running in a venv (mcp\.venv)
         assert _path_key_t(base.parent) != _path_key_t(Path(sys.prefix) / "Scripts"), base
+
+
+def test_ensure_python_env_refuses_a_name_it_would_change():
+    """ensure_python_env('../x') used
+    to clean the name to '..x' and build a venv there. A name that isn't
+    already plain (letters, digits, '_', '-', '.'; no leading dot; no '..')
+    is refused in plain words and nothing is created. _pyenv_name itself —
+    the mirror of VkPythonExe — still cleans the same way."""
+    with _sandbox() as d:
+        for bad in ("../x", "..x", ".hidden", "a..b", "my env", "pdf/x", "é"):
+            _raises(lambda b=bad: vk.ensure_python_env(b, []), "can't be an env name",
+                    "Nothing was created", exc=vk.VoiceKitError)
+        assert not (d / "tools").exists()
+        for good in ("pdf", "a.b-c_1", "UPPER.v2", "_"):
+            assert vk._pyenv_new_name(good) == good
+        _raises(lambda: vk._pyenv_new_name(""), "short name", exc=vk.VoiceKitError)
+        assert vk._pyenv_name("../x") == "..x"       # the mirror is unchanged
 
 
 def _path_key_t(p) -> str:
@@ -4338,8 +6967,23 @@ def test_list_processes_tags_voicekit():
     assert "ProcessExist('python.exe')" in got["note"] and got["this_server_pid"] == os.getpid()
     assert all("command_line" not in p
                for p in vk.list_processes("python", include_command_line=False)["processes"])
-    one = vk.list_processes(max_rows=1)
-    assert one["shown"] == 1 and "truncated" in one, one
+    one = vk.list_processes("e", max_rows=1)
+    assert one["shown"] == 1 and "more not shown" in one["note"], one
+    # The default is short: VoiceKit's own rows only (others counted), and
+    # command lines only on those rows unless include_command_line asks.
+    short = vk.list_processes()
+    assert short["processes"] and all(p.get("voicekit") for p in short["processes"]), short
+    assert short["others_not_listed"] > 0 and "pass name=" in short["note"], short
+    assert all("command_line" in p for p in short["processes"]), short["processes"][:2]
+    # The scan's own PowerShell is never a row.
+    assert not [p for p in vk.list_processes("powershell", max_rows=2000)["processes"]
+                if "Get-CimInstance Win32_Process" in str(p.get("command_line", ""))
+                and p.get("voicekit")], "list_processes listed its own scan"
+    named = vk.list_processes("e", max_rows=2000)
+    assert any("command_line" not in p for p in named["processes"] if not p.get("voicekit"))
+    assert all("command_line" in p for p in named["processes"] if p.get("voicekit"))
+    assert all("command_line" in p for p in
+               vk.list_processes("e", include_command_line=True, max_rows=30)["processes"])
     # A live run_process / snippet tree is tagged while it runs.
     import threading
     box: dict = {}
@@ -4820,6 +7464,8 @@ def test_reference_bodies_are_readable_and_load():
     would be worse than none."""
     cat = vk.read_reference()
     assert any(r["name"] == "web-scrape" for r in cat["references"]), cat
+    tbl = next(r for r in cat["references"] if r["name"] == "web-table")
+    assert tbl["kind"] == "example" and "paginated table" in tbl["description"], tbl
     try:
         vk.read_reference("no-such-reference-zz")
         assert False, "an unknown reference must raise"
@@ -4851,7 +7497,8 @@ def test_library_references_are_generated_from_the_source():
     exactly as written — &why out-params included — and the catalogue lists
     both. A function added to the library is in the reference with no edit."""
     cat = {r["name"]: r for r in vk.read_reference()["references"]}
-    for name, lib in (("uia", "UIA.ahk"), ("browser", "Browser.ahk")):
+    for name, lib in (("uia", "UIA.ahk"), ("browser", "Browser.ahk"), ("excel", "Excel.ahk"),
+                      ("common", "_Common.ahk")):
         assert cat.get(name, {}).get("kind") == "library", cat
         got = vk.read_reference(name)
         assert got["kind"] == "library" and got["name"] == name, got
@@ -4865,15 +7512,32 @@ def test_library_references_are_generated_from_the_source():
                 if m.group(3) == "=>":
                     m = re.match(r"^([A-Za-z_]\w*)\((.*?)\)\s*=>", line)
                 defs.append(f"{m.group(1)}({m.group(2)})")
-        assert len(defs) > 5 and got["functions"] == len(defs), (name, got["functions"], len(defs))
+        # _private helpers are the file's own plumbing and are left out
+        # (2026-12: UIA.ahk's reference had grown 28 of them); 'common' is
+        # limited to the helpers meant for automations.
+        only = vk._library_entry(name)[3]
+        listed = [d for d in defs if not d.startswith("_")
+                  and (only is None or d.split("(")[0] in only)]
+        if only is not None:
+            assert {d.split("(")[0] for d in listed} == set(only), \
+                ("an allow-listed helper isn't defined", set(only) - {d.split("(")[0] for d in listed})
+        assert len(listed) > 5 and got["functions"] == len(listed), \
+            (name, got["functions"], len(listed))
         lines = got["code"].splitlines()
-        for sig in defs:
+        for sig in listed:
             assert any(ln.startswith(sig) for ln in lines), f"{name}: missing signature {sig}"
+        assert not any(re.match(r"^_\w*\(", ln) for ln in lines), f"{name}: a _private is listed"
+        sigs = [ln for ln in lines if re.match(r"^[A-Za-z]\w*\(", ln)]
+        assert len(sigs) == len(listed), f"{name}: lists a function outside its list"
         # The taken-names index parses definitions its own way; both must
         # see the same functions, or one of them is dropping some.
         idx, _ = vk._ahk_file_defs(vk.REPO_ROOT / "lib" / lib)
         taken = {v[0] for v in idx.values() if v[1] == "function"}
         assert taken == {s.split("(")[0] for s in defs}, (name, taken ^ {s.split("(")[0] for s in defs})
+    common = vk.read_reference("common")
+    assert "VkLongPath(" in common["code"] and "WatchdogDecide(" not in common["code"], common
+    assert "== " not in common["code"] and "VoiceKit's own" in common["note"], common["note"]
+    assert "Not pre-included" in vk.read_reference("excel")["note"]
     uia = vk.read_reference("UIA")["code"]                     # names are case-insensitive
     assert "UiaFindAll(hwnd, name, timeoutMs := 3000, maxItems := 0, &why?)" in uia
     assert "UiaFindAllCond(hwnd, cond, timeoutMs := 3000, maxItems := 0, &why?)" in uia
@@ -4952,6 +7616,252 @@ def test_library_reference_parses_every_definition_style():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+GUIDE_TOPICS = ("workflow-steps", "testing", "batch", "modules", "privacy", "processes")
+
+# What each guide must still say: the rules the tool descriptions and the
+# session instructions point at (whitespace-insensitive).
+GUIDE_MUSTS = {
+    "workflow-steps": ("{{Name}}", "is an INPUT", "{{selected_file}}", "{{selected_files}}",
+                       "arrive correctly quoted", "{{date:FORMAT}}", "{{clipboard}}",
+                       "{{downloads}}", "{{file_name}}", "single-pass", "secret_inputs",
+                       "word \"PIN\"", "NO suggestion (a suggestion is refused)","after \"Insurance\"#2",
+                       "after \"Deductions\" > \"Insurance\"", "'##' is a literal '#'",
+                       "Command exited with code N", "ExitApp(1)", "isolate=False",
+                       "exit 3", "ms_max", "create=True", "' (2)'", "{{time}} / {{datetime}}",
+                       "a capture command", "Prefer it over `xy`", "waits up to 10 s",
+                       "default 120, at most 3600", "default 30", "default 60",
+                       "every `if` needs its `endif`", "(YYYY-MM-DD)", "(HH:mm, 24-hour)",
+                       "in the ACTIVE window", "More than 1 MB", "ANSI code page",
+                       "that value follows the file through a rename or move",
+                       "uses {{selected_file}} and not {{selected_files}}"),
+    "testing": ("test=True", "dry_run=True", "uncaught_error", "dialogs", "VkResult(value)",
+                "VkTestMode()", "VkDryRun()", "WinActivate", "PostMessage", "actions",
+                "possibly_left_running", "fixture under %TEMP%", "never a client document",
+                "a copy whose inputs are set steps", "dialog-mode #Warn", "load_errors",
+                "isolate=False module", "KILLED", "quiet, not a sandbox", "args",
+                "left_running lists programs", "answers its default button",
+                "any of its waitfile steps watches Downloads, a folder written with a {{value}}",
+                "popup on the user's screen", "VkFixtureDir(\"label\")", "VkDryRun(\"Summary rows",
+                "{fn: 'VkDryRun', what: ...}", "VkStatus(\"Page 3 of 7\")", "alerts.txt",
+                "VkFinish(text) is the last line", "leaves a record", "\"final\": true",
+                "is left running and listed in left_running", "background=True returns job_id",
+                # Review 2026-12-23 (F3): what the AHK helpers do now.
+                "returns the box's DEFAULT button", "a finally around it never runs",
+                "call it last, outside any try", "a root not named VoiceKit-fixtures returns \"\""),
+    "batch": ("Invoices.xlsx", "skip_if_filled", "require", "cell_range", "col:A",
+              "asks_on_screen", "loop_running", "pass_rows", "next_cell_range", "resume_with",
+              "#N/A", "15-digit", "never written", "read_workflow_sheet", "(hidden)",
+              "hidden_columns", "dry_run=True", "Windows-1252", "openpyxl",
+              "REPEATS UNTIL THE USER STOPS IT", "Ctrl+Alt+Shift+X",
+              "dry_run=True checks the rows the same way and launches nothing"),
+    "modules": ("isolate=False module runs inside VoiceKit.ahk","Theme.ahk",
+                "A hand-written macro includes what its source says", "ExplorerSelectedFiles()",
+                "A_Args.Length ? A_Args : ExplorerSelectedFiles()", "VkResult(value)",
+                "VkTestMode()", "include_module", "unset_globals", "BodyStatus",
+                "BodyStopRequested", "ExitApp(1)", "expected_sha256", "voice_pairing",
+                "restore=\"previous\"", "version='list'", "part='outline'",
+                "WHOLE file's, so expected_sha256 works", "logs\\deleted\\, 30 days",
+                "included_module gives counts", "edit_hotkey_module", "update_hotkey_module",
+                "'^!+<key>::'", "VkPythonExe", "IsObject()", "&why", "web-scrape",
+                "Never delete and recreate", "read_reference('web-table')",
+                "read_reference('common')", "('excel')", "brief=True",
+                "#Include \"%A_ScriptDir%\\..\\lib\\_Common.ahk\"", "from line 10",
+                "name=value", "not intercepted", "without its BOM", "CRLF turned into LF",
+                "VkLongPath(p)", "8.3 short path", "include_browser_ui=True",
+                "show='lengths'", "masking covers only paths in it",
+                "It hides content, not structure", "HeaderItem and ScrollBar",
+                # 2026-12-23: drafts (C1), lint warnings (E12), macros in
+                # include_module (E10), a caught error through Out (E14).
+                "draft=True", "enable_module(name)", "version='draft'", "has_draft",
+                "`warnings`", "kind: macro", "Out(e)",
+                "exits with code 4, so a workflow's module step using it stops",
+                "a finally around it never runs: call it last, outside any try",
+                "then 'called from snippet line N'"),
+    "privacy": ("%USERPROFILE%", "%TEMP%", "EnvGet(\"USERPROFILE\")", "<file#3a9f>.pdf",
+                "exactly as shown", "INSIDE a quoted string", "Never write a token into "
+                "saved code","check_path", "unknown_tokens", "deepest_existing",
+                "reveal(token)", "unmask=[...]", "unmask_unused", "privacy-audit.log",
+                "AllowBlanketUnmask=1", "MaskRoots", "strict", "<ssn#..>",
+                "No tool can change these", "INCIDENTAL leakage", "never touched",
+                "as an ARGUMENT of a tool that acts on it now", "stored as the REAL path",
+                "C:\\Clients\\{{Client}}", "show='values' included",
+                "it hides content, not structure"),
+    "processes": ("run_process(exe, args)", "no shell", "background=True", "read_job",
+                  "stop_job", "list_processes", "ProcessExist(\"python.exe\")",
+                  "MaxWaitSeconds", "job object", "possibly_left_running", "100 KB",
+                  "exe='cmd.exe'", "taskkill /T", "timeout_capped", "never put in a job",
+                  "ensure_python_env", "ended only on a cancel",
+                  "an argument with a line break is refused",
+                  "doesn't go to sleep on its own", "100 run records"),
+}
+
+
+def test_guide_references_are_served():
+    """read_reference serves the guides (mcp\\guides.py) as kind 'guide': each
+    one is in the catalogue and reads back whole, each still states the rules
+    the tool descriptions and the session instructions point at, every
+    read_reference('<topic>') named in server.py, guides.py or the
+    instructions is a real topic, and `find` narrows a library reference and
+    a guide (and a find that matches nothing is a short answer, not an
+    error)."""
+    cat = vk.read_reference()
+    by = {r["name"]: r for r in cat["references"]}
+    assert "find=" in cat["note"], cat["note"]
+    for r in cat["references"]:
+        assert r["kind"] in ("guide", "example", "library", "session") and r["chars"] > 0, r
+    assert "brief=True" in cat["note"], cat["note"]
+    import guides
+    assert set(guides.GUIDES) == set(GUIDE_TOPICS) == set(GUIDE_MUSTS), sorted(guides.GUIDES)
+    for topic in GUIDE_TOPICS:
+        assert by.get(topic, {}).get("kind") == "guide" and by[topic]["description"], by.get(topic)
+        got = vk.read_reference(topic.upper())             # names are case-insensitive
+        assert got["kind"] == "guide" and got["name"] == topic, got
+        assert got["code"].strip() and got["chars"] == len(got["code"]) == by[topic]["chars"]
+        assert "\n== " in got["code"], f"{topic}: no '== ' sections for find to narrow"
+        flat = " ".join(got["code"].split())
+        missing = [m for m in GUIDE_MUSTS[topic] if " ".join(m.split()) not in flat]
+        assert not missing, f"guide '{topic}' no longer says: {missing}"
+        # Each guide ends with a short pointer at what is relevant next.
+        last = got["code"].rsplit("\n== ", 1)[1]
+        assert last.startswith("See also ==") and len(last) < 400, f"{topic}: {last[:80]!r}"
+    # Review 2026-12-23 (F3): the library references' rules say it too.
+    com = " ".join(vk.read_reference("common")["code"].split())
+    assert "answers the box's DEFAULT button" in com and "a finally around it never runs" \
+        in com and "call it last, outside any try" in com, com[:600]
+    xl = " ".join(vk.read_reference("excel")["code"].split())
+    assert "reads as Excel's own text" in xl and "VkFinish skips finally blocks" in xl, xl[:900]
+    # The privacy guide and the instructions agree: a token is passed back as
+    # a tool's argument, never saved (a step's path field would store the
+    # real name, which read_workflow returns in clear).
+    priv = vk.read_reference("privacy")["code"]
+    section = priv.split("== Passing paths back ==\n")[1].split("\n== ")[0]
+    where = section.split("\n\n")[0]            # the paragraph listing where to pass one
+    assert "ARGUMENT" in where and "run target" not in where and "capture" not in where, where
+    assert "never in saved code or steps" in " ".join(vk.server_instructions().split())
+    # A guide or privacy.py changed on disk makes the server report itself
+    # stale, like a change to the writer or server.py: all four are imported
+    # once and kept.
+    assert {p.name for p in vk._CODE_FILES} == {"voicekit_writer.py", "server.py",
+                                                "privacy.py", "guides.py"}, vk._CODE_FILES
+    assert all(p.is_file() for p in vk._CODE_FILES), vk._CODE_FILES
+    # The workflow guide's field table names every step type, condition and
+    # position the writer accepts.
+    steps = vk.read_reference("workflow-steps")["code"]
+    table = steps.split("== Fields per step type ==")[1].split("\n== ")[0]
+    for t in vk.STEP_TYPES:
+        assert re.search(rf"(?m)^  (?:\w+ / )*{t}\b", table), f"step type '{t}' is not in the table"
+    for c in vk.WAIT_CONDS + vk.MOVE_POSITIONS:
+        assert c in steps, f"'{c}' is not in the workflow guide"
+    # Every pointer at a topic names one that exists.
+    names = set(vk._reference_names())
+    mention = re.compile(r"read_reference\(\s*(?:name\s*=\s*)?['\"]([^'\"]+)['\"]")
+    sources = {"server.py": (REAL_ROOT / "mcp" / "server.py").read_text(encoding="utf-8"),
+               "guides.py": (REAL_ROOT / "mcp" / "guides.py").read_text(encoding="utf-8"),
+               "the instructions": vk.server_instructions()}
+    for where, text in sources.items():
+        bad = sorted({m for m in mention.findall(text) if m.lower() not in names})
+        assert not bad, f"{where} points at read_reference topics that don't exist: {bad}"
+    assert all(f"read_reference('{t}')" in sources["guides.py"] + sources["the instructions"]
+               or t in sources["the instructions"] for t in GUIDE_TOPICS)
+    # The unknown-name error lists every name, guides included.
+    try:
+        vk.read_reference("no-such-reference-zz")
+        assert False, "an unknown reference must raise"
+    except vk.VoiceKitError as e:
+        assert all(n in str(e) for n in names), e
+    # find narrows a library reference: one function by its exact name (any
+    # case), or every function that mentions a word.
+    whole = vk.read_reference("uia")
+    # Headings carry no date, and a find sits under its own.
+    heads = re.findall(r"(?m)^== (.*) ==$", whole["code"])
+    assert heads and not [h for h in heads if re.search(r"\(\d{4}-\d{2}-\d{2}\)", h)], heads
+    ff = vk.read_reference("uia", find="UiaFindFirst")["code"]
+    assert ff.startswith("== finding elements"), ff[:120]
+    one = vk.read_reference("uia", find="uiaclickel")
+    assert one["functions"] == 1 and one["of"] == whole["functions"], one.get("note")
+    assert "UiaClickEl(el, " in one["code"] and one["chars"] < whole["chars"] / 5, one["chars"]
+    # A find leaves out the fixed text (description, file,
+    # the rules preamble) and points at one find that returns the rules alone.
+    pre = whole["code"].split("\n== ")[0].rstrip()
+    assert "Rules that hold" not in one["code"] and not ({"description", "file", "find"} & set(one))
+    assert "find='rules that hold'" in one["note"], one["note"]
+    rules = vk.read_reference("uia", find="rules that hold")
+    assert rules["code"].strip() == pre.strip() and rules["functions"] == 0, rules
+    assert "UiaClickCenter" in one.get("also", []), one.get("also")
+    some = vk.read_reference("uia", find="Click")
+    assert 1 < some["functions"] < whole["functions"], some["functions"]
+    assert "UiaClickCenter(" in some["code"] and "UiaClickEl(" in some["code"]
+    assert some["chars"] < whole["chars"] / 2, (some["chars"], whole["chars"])
+    sigs = [ln for ln in some["code"].splitlines() if re.match(r"^[A-Za-z_]\w*\(", ln)]
+    assert len(sigs) == some["functions"], (len(sigs), some["functions"])
+    # ...and a guide, to the sections holding the text.
+    g = vk.read_reference("testing", find="vkdryrun")
+    gw = vk.read_reference("testing")
+    assert 1 <= g["sections"] < g["of"] and "VkDryRun()" in g["code"], g.get("sections")
+    assert g["chars"] < gw["chars"] and g["code"].startswith(gw["code"].split("\n== ")[0].rstrip())
+    # A find that matches nothing is a short answer naming what is there.
+    miss = vk.read_reference("uia", find="UiaClikEl")
+    assert miss["functions"] == 0 and "code" not in miss and "UiaClickEl" in miss["note"], miss
+    assert len(json.dumps(miss)) < 2000, len(json.dumps(miss))
+    gmiss = vk.read_reference("batch", find="zz-nothing-here-zz")
+    assert gmiss["sections"] == 0 and "Passwords" in gmiss["note"], gmiss
+    assert len(gmiss["code"]) < 600, len(gmiss["code"])
+    # An example is always whole; find is ignored with a note.
+    ex = vk.read_reference("web-scrape", find="anything")
+    assert ex["kind"] == "example" and ex["code"] == vk.read_reference("web-scrape")["code"]
+    assert "ignored" in ex["note"], ex["note"]
+    ex = vk.read_reference("web-table", brief=True)
+    assert ex["code"] == vk.read_reference("web-table")["code"] and "brief is ignored" \
+        in ex["note"], ex["note"]
+
+    # brief (2026-12 feedback: uia is ~70 KB): a library is one line per
+    # function - its signature and '->' sentence - under its headings; a
+    # guide is its headings. With find, the match is still on the comments.
+    b = vk.read_reference("uia", brief=True)
+    assert b["brief"] is True and b["functions"] == whole["functions"], b.get("functions")
+    assert b["chars"] < whole["chars"] / 3, (b["chars"], whole["chars"])
+    blines = [ln for ln in b["code"].splitlines() if ln.strip()]
+    assert all(ln.startswith("== ") or re.match(r"^[A-Za-z]\w*\(", ln) for ln in blines), \
+        [ln for ln in blines if not (ln.startswith("== ") or re.match(r"^[A-Za-z]\w*\(", ln))][:5]
+    assert len([ln for ln in blines if not ln.startswith("== ")]) == whole["functions"]
+    assert any(ln.startswith("UiaRect(el)  -> ") and "{x, y, w, h}" in ln for ln in blines), \
+        "the Returns sentence rides on the signature's line"
+    assert "UIA_PROP_NAME() => 30005" in blines, "a constant keeps its value"
+    bf = vk.read_reference("uia", find="uiaclickel", brief=True)
+    assert bf["functions"] == 1 and bf["code"].count("\n") <= 3 and \
+        bf["code"].splitlines()[-1].startswith("UiaClickEl(el, "), bf["code"]
+    bfc = vk.read_reference("uia", find="Click", brief=True)
+    assert bfc["functions"] == some["functions"] and bfc["chars"] < some["chars"] / 2, bfc["chars"]
+    gb = vk.read_reference("testing", brief=True)
+    assert gb["brief"] is True and gb["code"].splitlines() == re.findall(
+        r"(?m)^== .*? ==$", gw["code"]), gb["code"]
+    # Review 2026-12-23 (F7): brief with find gives each matching heading
+    # plus its first line holding the text, and nothing matched is said in
+    # the note with no code field at all (it was a bare '\n').
+    gbf = vk.read_reference("testing", find="vkdryrun", brief=True)
+    gl = gbf["code"].splitlines()
+    assert gbf["sections"] == g["sections"] == len([ln for ln in gl if ln.startswith("== ")]), gl
+    assert all(ln.startswith("== ") or (ln.startswith("  ") and "vkdryrun" in ln.casefold()
+                                        and len(ln) <= 162) for ln in gl), gl
+    assert sum(1 for ln in gl if ln.startswith("  ")) >= 1 and "drop brief" in gbf["note"], gbf
+    for topic in GUIDE_TOPICS:
+        nb = vk.read_reference(topic, find="zzqq-nothing", brief=True)
+        assert nb["sections"] == 0 and "code" not in nb and "chars" not in nb and \
+            nb["note"].startswith("Nothing matched") and "opening" not in nb["note"], nb
+
+    # read_reference('instructions'): exactly what this server sends at
+    # connect, for a client whose bridge drops them; find narrows it to the
+    # paragraphs that mention a word.
+    ins = vk.read_reference("Instructions")
+    assert ins["kind"] == "session" and ins["code"] == vk.server_instructions(), ins
+    assert ins["version"] == vk.VERSION and by["instructions"]["kind"] == "session", ins
+    insf = vk.read_reference("instructions", find="unmask")
+    assert insf["paragraphs"] == 1 < insf["of"] and "unmask" in insf["code"], insf
+    insm = vk.read_reference("instructions", find="zz-nothing-zz")
+    assert insm["paragraphs"] == 0 and "code" not in insm and "No paragraph" in insm["note"]
+    assert "ignored" in vk.read_reference("instructions", brief=True)["note"]
+
+
 def _public_lib_defs(lib: str) -> list:
     """(name, comment_lines) for every public function lib\\<lib> defines —
     not _private, not a UIA_*() constant — parsed independently of the
@@ -4978,8 +7888,13 @@ def test_library_functions_state_what_they_return():
     block (directly above it) now carries a line starting 'Returns ', so a
     new function can't ship without one, and the generated reference shows
     that sentence as a '->' line right under the signature."""
-    for name, lib in (("uia", "UIA.ahk"), ("browser", "Browser.ahk")):
+    for name, lib in (("uia", "UIA.ahk"), ("browser", "Browser.ahk"), ("excel", "Excel.ahk"),
+                      ("common", "_Common.ahk")):
         defs = _public_lib_defs(lib)
+        only = vk._library_entry(name)[3]
+        if only is not None:                  # 'common': the author helpers only
+            defs = [(n, b) for n, b in defs if n in only]
+            assert {n for n, _ in defs} == set(only), set(only) - {n for n, _ in defs}
         assert len(defs) > 5, (lib, defs)
         missing = [n for n, block in defs
                    if not any(re.match(r"^;\s*Returns\s", b) for b in block)]
@@ -5023,6 +7938,32 @@ def test_get_bridge_map_strips_padded_fields():
         assert vk.resolve_bridge("Mute Mic")["key"] == "B"
 
 
+def test_reads_name_files_as_they_are_spelled_on_disk():
+    """clean_phrase title-cases
+    a name ('Ask AI' -> 'AskAi'), and Windows finds the file whatever the
+    case, so the reads used to report 'AskAi' / macros\\AskAi.ahk while the
+    file and list_automations said AskAI. Every read now names the file as
+    the folder spells it, the way the listing does."""
+    with _sandbox() as d:
+        (d / "macros" / "ZebraCSV.ahk").write_text(
+            "#Requires AutoHotkey v2.0\n; hand-written\nTrayTip(1)\n", encoding="utf-8")
+        (d / "hotkeys" / "SmithIO.ahk").write_text("; module\n", encoding="utf-8")
+        (d / "workflows" / "JamesPDF.steps.txt").write_text("; p\nwait|100||\n", encoding="utf-8")
+        (d / "prompts" / "ZebraFAQ.prompt.txt").write_text("Answer it.\n", encoding="utf-8")
+        listed = {e["name"] for cat in vk.list_automations().values() if isinstance(cat, list)
+                  for e in cat if isinstance(e, dict) and "name" in e}
+
+        m = vk.read_macro_source("Zebra CSV")
+        assert m["name"] == "Zebra CSV" and Path(m["file"]).name == "ZebraCSV.ahk", m
+        assert "Zebra CSV" in listed, listed
+        h = vk.read_hotkey_module("Smith IO")
+        assert h["name"] == "Smith IO" and Path(h["file"]).name == "SmithIO.ahk", h
+        w = vk.read_workflow("James PDF")
+        assert w["name"] == "James PDF" and "base" not in w, w
+        p = vk.read_ai_prompt("Zebra FAQ")
+        assert p == {"name": "Zebra FAQ", "prompt": "Answer it."}, p
+
+
 def test_macro_source_read_update_edit_and_kinds():
     """2026-08-05 feedback (the Split Pages debugging run), items 1 + 3: the
     MCP could not read a macro's .ahk source (a human pasted 250 lines into
@@ -5055,18 +7996,23 @@ def test_macro_source_read_update_edit_and_kinds():
 
         # The taxonomy tells the truth now: explicit kind, header surfaced.
         listing = vk.list_automations()
-        raw_e = next(e for e in listing["launch_macros"] if e["base"] == "RawProbeZz")
+        raw_e = next(e for e in listing["launch_macros"] if _lbase(e) == "RawProbeZz")
         assert raw_e["kind"] == "raw_script", raw_e
         assert "hand-written interactive tool" in raw_e.get("description", ""), raw_e
         assert "====" not in raw_e.get("description", ""), "banner borders must be dropped"
-        opens_e = next(e for e in listing["launch_macros"] if e["base"] == "OpensProbeZz")
+        # Compact: no file path, no base equal to the name without spaces, no
+        # voice_phrase that is just "open <name>" (the listing's note says so).
+        assert not {"file", "base", "voice_phrase"} & set(raw_e), raw_e
+        assert "open <name>" in listing["note"], listing["note"]
+        opens_e = next(e for e in listing["launch_macros"] if _lbase(e) == "OpensProbeZz")
         assert opens_e["kind"] == "opens", opens_e
         assert opens_e["opens"] == "https://example.com/x", opens_e
 
         # Read: full source plus what the thing IS.
         got = vk.read_macro_source("Raw Probe Zz")
         assert got["kind"] == "raw_script" and 'TrayTip("one")' in got["source"], got
-        assert "hand-written interactive tool" in got.get("description", ""), got
+        # The header is in the source; no separate description, no fixed note.
+        assert "description" not in got and "note" not in got, got
         got = vk.read_macro_source("Stub Probe Zz")
         assert got["kind"] == "workflow_stub", got
         assert "steps file is canonical" in got["note"], got
@@ -5076,7 +8022,7 @@ def test_macro_source_read_update_edit_and_kinds():
             vk.read_macro_source("Raw Probe Zz", previous=True)
             assert False, "no backup may exist before the first update"
         except vk.VoiceKitError as e:
-            assert "hasn't been updated" in str(e), e
+            assert "No saved version" in str(e) and "updated" in str(e), e
 
         # Update: banked, hashed, undoable; live source replaced. (Two
         # TrayTip lines so the ambiguous-splice guard below has a real
@@ -5085,12 +8031,11 @@ def test_macro_source_read_update_edit_and_kinds():
         got = vk.update_macro("Raw Probe Zz",
                               '#Requires AutoHotkey v2.0\nTrayTip("two")\n'
                               'TrayTip("keep me")\n')
-        assert got["updated"] is True, got
         assert "previous_source" not in got, "the old source must not be echoed"
         # The one content hash (_text_sha256: CRLF -> LF) — the same value
         # read_macro_source reported as source_sha256 for that text.
         assert got["previous_source_sha256"] == vk._text_sha256(prev), got
-        assert got["previous_source_length"] == len(prev), got
+        assert set(got) == {"source_sha256", "previous_source_sha256"}, got
         assert 'TrayTip("two")' in vk.read_macro_source("Raw Probe Zz")["source"]
         back = vk.read_macro_source("Raw Probe Zz", previous=True)
         assert back["source"] == prev, "the backup must hold the exact overwritten text"
@@ -5121,8 +8066,8 @@ def test_macro_source_read_update_edit_and_kinds():
 
         # Splice: applied, validated, rolled back, undone by swapping.
         got = vk.edit_macro("Raw Probe Zz", 'TrayTip("two")', 'TrayTip("three")')
-        assert got["edited"] is True, got
         after = vk.read_macro_source("Raw Probe Zz")["source"]
+        assert got == {"source_sha256": vk._text_sha256(after)}, got
         assert 'TrayTip("three")' in after and 'TrayTip("keep me")' in after
         assert 'TrayTip("two")' not in after
         try:
@@ -5141,11 +8086,13 @@ def test_macro_source_read_update_edit_and_kinds():
             except vk.VoiceKitError as e:
                 assert why in str(e), (why, str(e))
 
-        # Delete parity: the undo snapshot goes with the macro.
-        assert Path(got_backup := vk._macro_backup_file("RawProbeZz")).exists()
-        vk.delete_automation("Raw Probe Zz", "launch_macro")
-        assert not Path(got_backup).exists(), \
+        # Delete parity: the saved versions go with the macro (into the
+        # delete's kept copy; lib\_Common.ahk DeleteMacroArtifacts deletes them).
+        assert (got_backup := vk._versions_dir("macro-backups", "RawProbeZz")).is_dir()
+        gone = vk.delete_automation("Raw Probe Zz", "launch_macro")
+        assert not got_backup.exists(), \
             "delete must remove the update_macro backup with the macro"
+        assert "logs\\macro-backups\\RawProbeZz" in gone["removed"], gone
 
 
 def test_read_log_tails_and_filters():
@@ -5164,9 +8111,10 @@ def test_read_log_tails_and_filters():
         (logs / "created.log").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
         got = vk.read_log()
-        assert got["log"] == "activity" and len(got["lines"]) == 50, got
+        assert got["log"] == "activity" and len(got["lines"]) == 20, got
         assert got["total_lines"] == 62, got
         assert "note" in got, "a truncated read must say so"
+        assert "file" not in got and "description" not in got, "no fixed text per call"
 
         got = vk.read_log("activity", tail=10, filter="SPLIT-PAGES")
         assert got["matched_lines"] == 2, got
@@ -5179,12 +8127,30 @@ def test_read_log_tails_and_filters():
 
         got = vk.read_log("activity", tail=99999)
         assert len(got["lines"]) == 62, "tail clamps to 500, not below the file size"
+        assert "capped at 500" in got["note"], got
 
         try:
             vk.read_log("no-such-log")
             assert False, "an unknown log name must raise"
         except vk.VoiceKitError as e:
             assert "created.log" in str(e), "the error must list what exists"
+        for bad in (0, -5):
+            _refused(lambda: vk.read_log("activity", tail=bad), "tail must be 1 or more")
+
+        # Identical lines in a row (apart from the time) fold into one with a
+        # count; total_lines still counts the file's real lines.
+        rep = ([f"2026-09-0{i} 0{i}:00:00 | watchdog | master was gone" for i in range(1, 6)]
+               + ["2026-09-06 01:00:00 | macro | Smith Invoice | boom"]
+               + ["2026-09-07 01:00:00 | watchdog | master was gone"] * 2)
+        (logs / "errors.log").write_text("\n".join(rep) + "\n", encoding="utf-8")
+        got = vk.read_log("errors")
+        assert got["total_lines"] == 8 and got["lines"] == [
+            "2026-09-05 05:00:00 | watchdog | master was gone  (x5 since 2026-09-01 01:00:00)",
+            "2026-09-06 01:00:00 | macro | Smith Invoice | boom",
+            "2026-09-07 01:00:00 | watchdog | master was gone  (x2 since 2026-09-07 01:00:00)"], got
+        got = vk.read_log("errors", tail=1, filter="watchdog")
+        assert got["matched_lines"] == 7 and got["lines"] == [
+            "2026-09-07 01:00:00 | watchdog | master was gone  (x7 since 2026-09-01 01:00:00)"], got
 
 
 def test_near_miss_errors_name_what_the_name_is():
@@ -5245,6 +8211,1111 @@ def test_near_miss_errors_name_what_the_name_is():
             assert False
         except vk.VoiceKitError as e:
             assert "does exist" not in str(e), e
+
+
+def test_not_found_errors_suggest_close_names_of_that_kind():
+    """'Wrte Email' while 'Write
+    Email' exists used to cost a whole list_automations call. A not-found
+    error now names up to three close names of the kind the tool looks for,
+    quotes the name as the caller gave it, and never acts on the guess."""
+    with _sandbox() as d:
+        (d / "workflows" / "WriteEmail.steps.txt").write_text("wait|100||\n", encoding="utf-8")
+        (d / "macros" / "QuickCheck.ahk").write_text(
+            "#Requires AutoHotkey v2.0\nMsgBox(1)\n", encoding="utf-8")
+        (d / "hotkeys" / "ToggleTimer.ahk").write_text("; module\n", encoding="utf-8")
+        msg = _raises(lambda: vk.read_workflow("Wrte Email"), "Did you mean 'Write Email'?",
+                      "'Wrte Email'", exc=vk.VoiceKitError)
+        assert "Quick" not in msg, msg              # only names of that kind
+        _raises(lambda: vk.read_workflow_sheet("Wrte Email"), "'Write Email'",
+                exc=vk.VoiceKitError)
+        _raises(lambda: vk.read_macro_source("Qick Check"), "Did you mean 'Quick Check'?",
+                exc=vk.VoiceKitError)
+        _raises(lambda: vk.update_macro("Qick Check", "MsgBox(2)\n"), "'Quick Check'",
+                exc=vk.VoiceKitError)
+        _raises(lambda: vk.read_hotkey_module("Toggle Tmer"), "'Toggle Timer'",
+                exc=vk.VoiceKitError)
+        # run_automation looks across kinds — and runs nothing on a guess.
+        _raises(lambda: vk.run_automation("Qick Check"), "No automation named 'Qick Check'",
+                "'Quick Check'", exc=vk.VoiceKitError)
+        # Far from everything: no suggestion at all.
+        msg = _raises(lambda: vk.read_workflow("Zebra Holdings Report"), "No workflow named",
+                      exc=vk.VoiceKitError)
+        assert "Did you mean" not in msg, msg
+        # A same-named entity of another kind keeps the cross-kind hint.
+        _raises(lambda: vk.read_workflow("Quick Check"), "does exist", "read_macro_source",
+                exc=vk.VoiceKitError)
+
+
+def test_open_prefixed_names_resolve_and_creates_drop_the_prefix():
+    """list_automations shows voice
+    phrases ('open Email'), and every read/run/edit/delete tool failed on
+    them. One resolver (_lookup_name) tries the name as given first — so a
+    real 'Open Pad' still wins — then, for a tool that only reads or runs,
+    without 'open ' (and, for a workflow, 'open loop X'). A tool that
+    changes something never drops it: it refuses, naming what to pass. A
+    create given lowercase 'open X' makes X (when nothing is named X) and
+    says so; a capital 'Open Pad' is kept as written."""
+    wf_libs = ("_Common.ahk", "Workflow.ahk", "Acc.ahk", "UIA.ahk", "Clip.ahk", "ExplorerSel.ahk")
+    with _sandbox(libs=wf_libs) as d, _patched(make_shortcut=lambda *a, **k: None):
+        made = vk.create_launch_macro("open Calc Probe Zz", opens="calc.exe")
+        assert "Saved as 'Calc Probe Zz'" in made["name_note"], made
+        assert "'open ' is what you say" in made["name_note"], made
+        assert (d / "macros" / "CalcProbeZz.ahk").exists()
+        assert not (d / "macros" / "OpenCalcProbeZz.ahk").exists()
+        kept = vk.create_launch_macro("Open Pad Probe Zz", opens="notepad.exe")
+        assert "name_note" not in kept, kept
+        assert (d / "macros" / "OpenPadProbeZz.ahk").exists()
+
+        # Reads: the phrase form, and the as-given name first.
+        assert vk.read_macro_source("open Calc Probe Zz")["source"].strip()
+        assert "OpenPadProbeZz" in vk.read_macro_source("Open Pad Probe Zz")["file"]
+        assert "OpenPadProbeZz" in vk.read_macro_source("open Pad Probe Zz")["file"], \
+            "an automation literally named that way resolves before the stripped name"
+        assert vk._run_lookup_name("open Calc Probe Zz") == "Calc Probe Zz"
+        assert vk._run_lookup_name("Open Pad Probe Zz") == "Open Pad Probe Zz"
+        assert vk._run_lookup_name("open Pad Probe Zz") == "open Pad Probe Zz"
+        _raises(lambda: vk.read_macro_source("open Nothing Zzq"), "'open Nothing Zzq'",
+                exc=vk.VoiceKitError)
+
+        # Workflows: 'open X' and 'open loop X'; a create with the loop phrase
+        # is refused in plain words; a name the file naming changes is noted.
+        (d / "workflows" / "SendInvoiceZz.steps.txt").write_text("wait|100||\n",
+                                                                  encoding="utf-8")
+        for nm in ("open Send Invoice Zz", "open loop Send Invoice Zz", "loop Send Invoice Zz"):
+            assert vk.read_workflow(nm)["steps"][0]["type"] == "wait", nm
+        _raises(lambda: vk.create_workflow("open loop Billing Zz", [("wait", "100", "", "")]),
+                "name the workflow 'Billing Zz'", exc=vk.VoiceKitError)
+        assert not (d / "workflows" / "LoopBillingZz.steps.txt").exists()
+        wf = vk.create_workflow("Notepad Hello 2", [("wait", "100", "", "")])
+        assert "Saved as 'Notepad Hello2', not 'Notepad Hello 2'" in wf["name_note"], wf
+        assert 'Say "open Notepad Hello2"' in wf["name_note"], wf
+        plain = vk.create_workflow("Zebra Holdings Zz", [("wait", "100", "", "")])
+        assert "name_note" not in plain, plain
+
+        # A hotkey module by its phrase form; a bare key after 'open ' is
+        # never pressed.
+        (d / "hotkeys" / "ToggleTimer.ahk").write_text("; module\n", encoding="utf-8")
+        assert vk.read_hotkey_module("open Toggle Timer")["body"].strip() == "; module"
+        (d / "bridge-map.txt").write_text(_MODULE_MAP, encoding="utf-8")
+        _raises(lambda: vk.press_hotkey("open A"), "No hotkey module matches 'open A'",
+                exc=vk.VoiceKitError)
+
+        # Delete: the phrase form is refused with the name to pass; that
+        # name removes the one it names, nothing else.
+        _raises(lambda: vk.delete_automation("open Calc Probe Zz", "launch_macro"),
+                "Nothing named 'open Calc Probe Zz' to delete",
+                "'Calc Probe Zz' exists (a launch macro)", "Call again with 'Calc Probe Zz'",
+                exc=vk.VoiceKitError)
+        assert (d / "macros" / "CalcProbeZz.ahk").exists()
+        gone = vk.delete_automation("Calc Probe Zz", "launch_macro")
+        assert not (d / "macros" / "CalcProbeZz.ahk").exists(), gone
+        assert (d / "macros" / "OpenPadProbeZz.ahk").exists()
+
+
+def test_delete_without_a_type_takes_the_one_kind_that_matches():
+    """delete_automation's type may be
+    left out when the name matches exactly one kind. Several matches are
+    refused with the kinds listed and nothing deleted; no match names close
+    names; what is protected stays protected."""
+    with _sandbox() as d:
+        (d / "workflows" / "GreetProbeZz.steps.txt").write_text("wait|100||\n",
+                                                                 encoding="utf-8")
+        (d / "macros" / "DualZz.ahk").write_text("#Requires AutoHotkey v2.0\nMsgBox(1)\n",
+                                                 encoding="utf-8")
+        (d / "hotkeys" / "Snippets.ahk").write_text(
+            "#Requires AutoHotkey v2.0\n:*:DualZz::hello\n", encoding="utf-8")
+        msg = _raises(lambda: vk.delete_automation("Dual Zz"), "more than one automation",
+                      "launch_macro", "snippet", "Nothing was deleted", exc=vk.VoiceKitError)
+        assert (d / "macros" / "DualZz.ahk").exists(), msg
+        assert "DualZz::hello" in (d / "hotkeys" / "Snippets.ahk").read_text(encoding="utf-8")
+        _raises(lambda: vk.delete_automation("Greet Prob Zz", ""), "Nothing named",
+                "Did you mean 'Greet Probe Zz'?", exc=vk.VoiceKitError)
+        assert (d / "workflows" / "GreetProbeZz.steps.txt").exists()
+        _raises(lambda: vk.delete_automation("open Greet Probe Zz", None),
+                "'Greet Probe Zz' exists (a workflow)", "Call again with 'Greet Probe Zz'",
+                exc=vk.VoiceKitError)
+        assert (d / "workflows" / "GreetProbeZz.steps.txt").exists()
+        r = vk.delete_automation("Greet Probe Zz", None)
+        assert r["type"] == "workflow", r
+        assert not (d / "workflows" / "GreetProbeZz.steps.txt").exists(), r
+        # A tool still can't be deleted, typed or not.
+        (d / "macros" / "AskAI.ahk").write_text("#Requires AutoHotkey v2.0\n", encoding="utf-8")
+        _raises(lambda: vk.delete_automation("Ask AI"), "part of VoiceKit itself",
+                exc=vk.VoiceKitError)
+        assert (d / "macros" / "AskAI.ahk").exists()
+
+
+_ZQ_TYPE = {"launch_macro": "launch_macro", "workflow": "workflow", "ai_action": "ai_action",
+            "hotkey_module": "hotkey_module", "hotkey_gone": "hotkey_module"}
+
+
+def _zq_make(d: Path, kind: str, label: str, key: str) -> None:
+    """One automation of `kind` named `label` in a _sandbox. 'hotkey_gone'
+    is a module whose file is gone while its _index.ahk and bridge-map.txt
+    lines remain."""
+    base = label.replace(" ", "")
+    if kind == "launch_macro":
+        vk.create_launch_macro(label, opens="notepad.exe")
+    elif kind == "workflow":
+        vk.create_workflow(label, [("wait", "100", "", "")])
+    elif kind == "ai_action":
+        vk.create_ai_action(label, "Fix the grammar.")
+    else:
+        if kind == "hotkey_module":
+            (d / "hotkeys" / f"{base}.ahk").write_text(f"; module {base}\n", encoding="utf-8")
+        with open(d / "hotkeys" / "_index.ahk", "a", encoding="utf-8") as f:
+            f.write(f'#Include "%A_ScriptDir%\\hotkeys\\{base}.ahk"\n')
+        with open(d / "bridge-map.txt", "a", encoding="utf-8") as f:
+            f.write(f"Ctrl+Alt+Shift+{key}|{label}|hotkeys\\{base}.ahk|2026-10-12\n")
+
+
+def _zq_snapshot(d: Path) -> dict:
+    """Every file of the automations a delete or overwrite can touch:
+    macros, workflows, prompts, hotkeys (the index included), the bridge
+    map and the Start Menu folder. logs\\ (backups, created.log) is not."""
+    snap = {}
+    for p in d.rglob("*"):
+        rel = p.relative_to(d).as_posix()
+        if p.is_file() and rel.split("/")[0] in ("macros", "workflows", "prompts", "hotkeys",
+                                                 "startmenu", "bridge-map.txt"):
+            snap[rel] = p.read_bytes()
+    return snap
+
+
+def _zq_restore(d: Path, snap: dict) -> None:
+    now = _zq_snapshot(d)
+    for rel in now:
+        if rel not in snap:
+            (d / rel).unlink()
+    for rel, data in snap.items():
+        if now.get(rel) != data:
+            (d / rel).parent.mkdir(parents=True, exist_ok=True)
+            (d / rel).write_bytes(data)
+
+
+def _zq_changes_only(before: dict, after: dict, owner: str) -> list:
+    """What changed that is NOT automation `owner`'s own: files whose stem
+    isn't the owner's, and registry lines that don't name hotkeys\\<owner>.ahk."""
+    bad = []
+    rel_line = f"hotkeys\\{owner}.ahk".lower()
+    for rel in set(before) | set(after):
+        if before.get(rel) == after.get(rel):
+            continue
+        name = rel.split("/")[-1]
+        if name in ("_index.ahk", "bridge-map.txt"):
+            lines = lambda b: set((b or b"").decode("utf-8-sig", "replace").splitlines())
+            bad += [f"{rel}: {ln}" for ln in lines(before.get(rel)) ^ lines(after.get(rel))
+                    if ln.strip() and rel_line not in ln.lower()]
+            continue
+        if rel.startswith("startmenu/"):
+            stem = re.sub(r"(?i)^loop ", "", name[:-len(".lnk")]).replace(" ", "")
+        else:
+            stem = name.split(".")[0]
+        if stem.lower() != owner.lower():
+            bad.append(rel)
+    return bad
+
+
+def _zq_tools():
+    """Patches for the name-lookup tests: shortcuts are plain files (so the
+    Start Menu entries are in the snapshot), load checks pass (the tests are
+    about WHICH file changes), and no process scan runs."""
+    return _patched(make_shortcut=lambda link, *a, **k: Path(link).write_text("lnk"),
+                    validate_ahk=lambda *a, **k: (True, ""),
+                    _body_processes=lambda: [])
+
+
+def test_open_fallback_never_lands_on_another_automation():
+    """2026-11-27: a tool that changes something resolves only the name as
+    given, and a tool that reads or runs drops 'open ' only when the name as
+    given is NOTHING AT ALL. Each case below is a name where dropping 'open '
+    would land on a different automation; what the tools answered before the
+    fallback existed (b35af41) is noted with it. Nothing may change in the
+    refused cases; the typeless delete and the gone module remove only
+    OpenZq's own files and lines."""
+    wf_libs = ("_Common.ahk", "Workflow.ahk", "Acc.ahk", "UIA.ahk", "Clip.ahk", "ExplorerSel.ahk")
+
+    def case(setup, call, *needles):
+        with _sandbox(libs=wf_libs) as d, _zq_tools():
+            shutil.copytree(REAL_ROOT / "templates", d / "templates")
+            setup(d)
+            before = _zq_snapshot(d)
+            msg = _raises(call, *needles, exc=vk.VoiceKitError)
+            assert _zq_snapshot(d) == before, (msg, "something changed")
+            return msg
+
+    # b35af41: "'OpenZq' isn't a workflow — delete it with type='launch_macro'."
+    # Workflow Zq and its stub must survive.
+    case(lambda d: (_zq_make(d, "launch_macro", "Open Zq", "K"),
+                    _zq_make(d, "workflow", "Zq", "L")),
+         lambda: vk.delete_automation("Open Zq", "workflow"),
+         "'OpenZq' isn't a workflow", "type='launch_macro'")
+    # b35af41: "'OpenZq' is a workflow, not a launch macro — delete it with
+    # type='workflow'." Launch macro Zq must survive.
+    case(lambda d: (_zq_make(d, "workflow", "Open Zq", "K"),
+                    _zq_make(d, "launch_macro", "Zq", "L")),
+         lambda: vk.delete_automation("Open Zq", "launch_macro"),
+         "'OpenZq' is a workflow, not a launch macro", "type='workflow'")
+    # A typeless delete of 'open Zq' takes the one automation by that name
+    # (workflow OpenZq, as b35af41 did); launch macro Zq is never a candidate.
+    with _sandbox(libs=wf_libs) as d, _zq_tools():
+        shutil.copytree(REAL_ROOT / "templates", d / "templates")
+        _zq_make(d, "workflow", "Open Zq", "K")
+        _zq_make(d, "launch_macro", "Zq", "L")
+        before = _zq_snapshot(d)
+        r = vk.delete_automation("open Zq", None)
+        assert r["type"] == "workflow", r
+        assert not _zq_changes_only(before, _zq_snapshot(d), "OpenZq"), r
+        assert not (d / "workflows" / "OpenZq.steps.txt").exists(), r
+        assert (d / "macros" / "Zq.ahk").exists() and (d / "startmenu" / "Zq.lnk").exists()
+    # b35af41: "No macro named 'OpenZq' to update ... 'OpenZq' does exist,
+    # as a hotkey module". Macro Zq must not be overwritten.
+    case(lambda d: ((d / "hotkeys" / "OpenZq.ahk").write_text("; module\n", encoding="utf-8"),
+                    _zq_make(d, "launch_macro", "Zq", "L")),
+         lambda: vk.update_macro("Open Zq", "#Requires AutoHotkey v2.0\nMsgBox(1)\n"),
+         "No macro named 'Open Zq'", "does exist, as a hotkey module")
+    # b35af41: "No hotkey module 'Open Zq'" (_require_name only). Module Zq
+    # must not be rewritten.
+    case(lambda d: (_zq_make(d, "launch_macro", "Open Zq", "K"),
+                    _zq_make(d, "hotkey_module", "Zq", "L")),
+         lambda: vk.update_hotkey_module("Open Zq", "; replaced\n"),
+         "No hotkey module 'Open Zq'", "launch macro")
+    # b35af41 deleted the plain launch macro OpenZq as an 'AI action'. Now
+    # refused, naming the kind.
+    case(lambda d: _zq_make(d, "launch_macro", "Open Zq", "K"),
+         lambda: vk.delete_automation("Open Zq", "ai_action"),
+         "'OpenZq' is a launch macro, not an AI action", "type='launch_macro'")
+
+    # A module whose file is gone: only its own registry lines go; module Zq
+    # and its key line L (a Voice Access pairing code can't recreate) stay.
+    with _sandbox() as d:
+        _zq_make(d, "hotkey_gone", "Open Zq", "K")
+        _zq_make(d, "hotkey_module", "Zq", "L")
+        r = vk.delete_automation("Open Zq", "hotkey_module")
+        assert (d / "hotkeys" / "Zq.ahk").exists(), r
+        bmap = (d / "bridge-map.txt").read_text(encoding="utf-8-sig")
+        assert bmap.strip() == "Ctrl+Alt+Shift+L|Zq|hotkeys\\Zq.ahk|2026-10-12", bmap
+        idx = (d / "hotkeys" / "_index.ahk").read_text(encoding="utf-8-sig")
+        assert "OpenZq" not in idx and "hotkeys\\Zq.ahk" in idx, idx
+        assert any("registry line" in x for x in r["removed"]), r
+
+    # The other resolvers ask the same question (_exists_as_anything): a
+    # press, a run, a workflow read / sheet / batch never fall past 'Open Zq'
+    # when it is another kind — and do fall back when it is nothing.
+    class _WouldPress(Exception):
+        pass
+
+    def would_press():
+        raise _WouldPress()
+
+    with _sandbox(libs=wf_libs) as d, _zq_tools(), \
+            _patched(_await_master_after_restart=would_press):
+        _zq_make(d, "launch_macro", "Open Zq", "K")
+        _zq_make(d, "hotkey_module", "Zq", "L")
+        _zq_make(d, "workflow", "Zq", "M")
+        _raises(lambda: vk.press_hotkey("Open Zq"), "No hotkey module matches 'Open Zq'",
+                "launch macro", exc=vk.VoiceKitError)
+        _raises(lambda: vk.press_hotkey("open Zq"), "launch macro", exc=vk.VoiceKitError)
+    with _sandbox(libs=wf_libs) as d, _zq_tools(), \
+            _patched(_await_master_after_restart=would_press):
+        _zq_make(d, "hotkey_module", "Zq", "L")
+        _raises(lambda: vk.press_hotkey("open Zq"), exc=_WouldPress)    # nothing else: Zq
+    with _sandbox(libs=wf_libs) as d, _zq_tools():
+        _zq_make(d, "hotkey_gone", "Open Zq", "K")
+        _zq_make(d, "launch_macro", "Zq", "L")
+        _zq_make(d, "workflow", "Zq Flow", "M")
+        assert vk._run_lookup_name("Open Zq") == "Open Zq"
+        assert vk._run_lookup_name("open Zq") == "open Zq"
+        _raises(lambda: vk.read_macro_source("open Zq"), "No macro named 'open Zq'",
+                "file is gone", exc=vk.VoiceKitError)
+        (d / "macros" / "OpenZqFlow.ahk").write_text("#Requires AutoHotkey v2.0\n",
+                                                    encoding="utf-8")
+        assert vk._workflow_base("open Zq Flow") == "OpenZqFlow"
+        assert vk._workflow_base("open loop Zq Flow") == "ZqFlow"
+        _raises(lambda: vk.read_workflow_sheet("open Zq Flow"), "No workflow named 'open Zq Flow'",
+                "hand-written script", exc=vk.VoiceKitError)
+        _raises(lambda: vk.run_workflow_batch("open Zq Flow", rows=[{}]),
+                "No workflow named 'open Zq Flow'", exc=vk.VoiceKitError)
+
+
+def test_name_lookup_matrix_changes_only_the_named_automation():
+    """2026-11-27: for every two kinds K1, K2 (a module also with its file
+    gone but its registry lines left), 'Open Zq' as K1 and 'Zq' as K2, every
+    destructive or overwriting tool called with 'Open Zq', 'open Zq' and
+    'Zq' changes nothing but the automation whose own name was given — run
+    once, then again straight after (a retry), and again after 'Open Zq' was
+    deleted (a stale name): 'Open Zq' / 'open Zq' never reach Zq. Names
+    holding characters name cleaning removes ('Zq!', 'Open-Zq'), which no
+    file is spelled as, change nothing at all through the changing tools:
+    their cleaned twins are other automations. Compared over every file of
+    the sandbox, line by line for the index and the bridge map."""
+    wf_libs = ("_Common.ahk", "Workflow.ahk", "Acc.ahk", "UIA.ahk", "Clip.ahk", "ExplorerSel.ahk")
+    kinds = list(_ZQ_TYPE)
+    failures = []
+    punct = ("Zq!", "Open-Zq")
+    owners = {"open zq": "OpenZq", "zq": "Zq", "zq!": "Zq!", "open-zq": "Open-Zq"}
+    for k1 in kinds:
+        for k2 in kinds:
+            with _sandbox(libs=wf_libs) as d, _zq_tools():
+                shutil.copytree(REAL_ROOT / "templates", d / "templates")
+                _zq_make(d, k1, "Open Zq", "K")
+                _zq_make(d, k2, "Zq", "L")
+                start = _zq_snapshot(d)
+                vk.delete_automation("Open Zq", _ZQ_TYPE[k1])
+                assert not _zq_changes_only(start, _zq_snapshot(d), "OpenZq"), (k1, k2)
+                gone = _zq_snapshot(d)              # 'Open Zq' deleted, Zq left
+                _zq_restore(d, start)
+                for nm, state in (("Open Zq", start), ("open Zq", start), ("Zq", start),
+                                  ("Open Zq", gone), ("open Zq", gone), ("Zq!", start),
+                                  ("Open-Zq", start), ("Open-Zq", gone)):
+                    owner = owners[nm.lower()]
+
+                    def src(read, fallback):
+                        try:
+                            return read(nm) + "\n; edited\n"
+                        except vk.VoiceKitError:
+                            return fallback
+
+                    calls = [
+                        (f"delete type={_ZQ_TYPE[k1]}", lambda: vk.delete_automation(nm, _ZQ_TYPE[k1])),
+                        (f"delete type={_ZQ_TYPE[k2]}", lambda: vk.delete_automation(nm, _ZQ_TYPE[k2])),
+                        ("delete typeless", lambda: vk.delete_automation(nm)),
+                        ("update_macro", lambda: vk.update_macro(nm, src(
+                            lambda n: vk.read_macro_source(n)["source"],
+                            "#Requires AutoHotkey v2.0\nMsgBox(2)\n"))),
+                        ("edit_macro", lambda: vk.edit_macro(
+                            nm, "#Requires AutoHotkey v2.0", "#Requires AutoHotkey v2.0 ")),
+                        ("update_hotkey_module", lambda: vk.update_hotkey_module(nm, src(
+                            lambda n: vk.read_hotkey_module(n)["body"], "; replaced\n"))),
+                        ("edit_hotkey_module", lambda: vk.edit_hotkey_module(
+                            nm, "; module", "; mod")),
+                        ("update_ai_prompt", lambda: vk.update_ai_prompt(nm, "Fix the spelling.")),
+                        ("stop_module", lambda: vk.stop_module(nm, 0)),
+                        ("create_workflow", lambda: vk.create_workflow(
+                            nm, [("wait", "200", "", "")])),
+                        ("create_launch_macro", lambda: vk.create_launch_macro(
+                            nm, opens="notepad.exe")),
+                        ("create_ai_action", lambda: vk.create_ai_action(nm, "Fix it.")),
+                        ("create_hotkey_module", lambda: vk.create_hotkey_module(
+                            nm, ahk_body="MsgBox(5)")),
+                    ]
+                    for label, call in calls:
+                        if nm in punct and label.startswith("create_"):
+                            continue    # a create saves the cleaned name: its own test
+                        _zq_restore(d, state)
+                        for attempt in ("", " (again)"):
+                            before = _zq_snapshot(d)
+                            try:
+                                call()
+                                outcome = "ok"
+                            except vk.VoiceKitError as e:
+                                outcome = f"refused: {str(e)[:90]}"
+                            bad = _zq_changes_only(before, _zq_snapshot(d), owner)
+                            if bad:
+                                failures.append(
+                                    f"{k1}/{k2}{'' if state is start else ' Open Zq gone'} "
+                                    f"{label}({nm!r}){attempt} [{outcome}] changed {bad}")
+                _zq_restore(d, start)
+    assert not failures, "\n".join(failures[:40])
+
+
+def test_open_phrase_still_finds_the_one_automation_it_names():
+    """The friendly case the fallback is for: only 'Zq' exists, and the
+    phrase list_automations shows ('open Zq') reads it and resolves for a
+    run — of every kind, the reply naming Zq. A tool that changes something
+    refuses the phrase form, naming 'Zq' and its kind, and changes nothing;
+    'Zq' itself then works."""
+    wf_libs = ("_Common.ahk", "Workflow.ahk", "Acc.ahk", "UIA.ahk", "Clip.ahk", "ExplorerSel.ahk")
+
+    def refused(call, kind):
+        before = _zq_snapshot(d)
+        _raises(call, "Nothing named 'open Zq' to", f"'Zq' exists ({kind})",
+                "'open ' is only what you say before its name", exc=vk.VoiceKitError)
+        assert _zq_snapshot(d) == before, kind
+
+    with _sandbox(libs=wf_libs) as d, _zq_tools():
+        shutil.copytree(REAL_ROOT / "templates", d / "templates")
+        _zq_make(d, "launch_macro", "Zq", "L")
+        r = vk.read_macro_source("open Zq")
+        assert r["file"].endswith("Zq.ahk") and r["name"] == "Zq", r
+        assert vk._run_lookup_name("open Zq") == "Zq"
+        refused(lambda: vk.edit_macro("open Zq", "#Requires AutoHotkey v2.0",
+                                      "#Requires AutoHotkey v2.0 "), "a launch macro")
+        refused(lambda: vk.update_macro("open Zq", "#Requires AutoHotkey v2.0\n"),
+                "a launch macro")
+        refused(lambda: vk.delete_automation("open Zq"), "a launch macro")
+        vk.edit_macro("Zq", "#Requires AutoHotkey v2.0", "#Requires AutoHotkey v2.0 ")
+        assert vk.delete_automation("Zq")["type"] == "launch_macro"
+        assert not (d / "macros" / "Zq.ahk").exists()
+
+        _zq_make(d, "workflow", "Zq", "L")
+        assert vk.read_workflow("open Zq")["name"] == "Zq"
+        assert vk.read_workflow("open loop Zq")["steps"][0]["type"] == "wait"
+        assert vk._run_lookup_name("open Zq") == "Zq"
+        refused(lambda: vk.delete_automation("open Zq", "workflow"), "a workflow")
+        assert vk.delete_automation("Zq", "workflow")["type"] == "workflow"
+        assert not (d / "workflows" / "Zq.steps.txt").exists()
+
+        _zq_make(d, "ai_action", "Zq", "L")
+        assert vk.read_ai_prompt("open Zq") == {"name": "Zq", "prompt": "Fix the grammar."}
+        refused(lambda: vk.update_ai_prompt("open Zq", "Fix the spelling."), "an AI action")
+        vk.update_ai_prompt("Zq", "Fix the spelling.")
+        assert vk.delete_automation("Zq")["type"] == "ai_action"
+        assert not (d / "prompts" / "Zq.prompt.txt").exists()
+
+        _zq_make(d, "hotkey_module", "Zq", "L")
+        r = vk.read_hotkey_module("open Zq")
+        assert r["body"].strip() == "; module Zq" and r["name"] == "Zq", r
+        refused(lambda: vk.edit_hotkey_module("open Zq", "; module", "; mod"), "a hotkey module")
+        refused(lambda: vk.stop_module("open Zq", 0), "a hotkey module")
+        refused(lambda: vk.delete_automation("open Zq", "hotkey_module"), "a hotkey module")
+        vk.edit_hotkey_module("Zq", "; module", "; mod")
+        assert vk.delete_automation("Zq", "hotkey_module")["type"] == "hotkey_module"
+        assert not (d / "hotkeys" / "Zq.ahk").exists()
+
+        _zq_make(d, "hotkey_gone", "Zq", "L")
+        refused(lambda: vk.delete_automation("open Zq"), "a hotkey module")
+        assert vk.delete_automation("Zq")["type"] == "hotkey_module"
+        assert "Zq" not in (d / "bridge-map.txt").read_text(encoding="utf-8-sig")
+
+
+def test_a_retried_or_stale_open_name_never_reaches_the_other_automation():
+    """'Open Zq' and 'Zq' of the same kind: deleting 'Open Zq' twice (a
+    client retry after a timeout, a re-run plan, a stale listing) removes
+    OpenZq once and then refuses, naming 'Zq' — Zq, its Start Menu entry and
+    its bridge-map line survive. Every changing tool given 'Open Zq' after
+    that refuses too, with any letter case."""
+    wf_libs = ("_Common.ahk", "Workflow.ahk", "Acc.ahk", "UIA.ahk", "Clip.ahk", "ExplorerSel.ahk")
+    words = {"launch_macro": "a launch macro", "workflow": "a workflow",
+             "ai_action": "an AI action", "hotkey_module": "a hotkey module"}
+    for kind in ("launch_macro", "workflow", "ai_action", "hotkey_module"):
+        with _sandbox(libs=wf_libs) as d, _zq_tools():
+            shutil.copytree(REAL_ROOT / "templates", d / "templates")
+            _zq_make(d, kind, "Open Zq", "K")
+            _zq_make(d, kind, "Zq", "L")
+            start = _zq_snapshot(d)
+            r = vk.delete_automation("Open Zq", kind)
+            assert not _zq_changes_only(start, _zq_snapshot(d), "OpenZq"), (kind, r)
+            for nm in ("Open Zq", "open Zq", "OPEN ZQ", "open  Zq"):
+                for t in (kind, None):
+                    before = _zq_snapshot(d)
+                    _raises(lambda: vk.delete_automation(nm, t), "to delete",
+                            f"'Zq' exists ({words[kind]})", "Call again with 'Zq'",
+                            exc=vk.VoiceKitError)
+                    assert _zq_snapshot(d) == before, (kind, nm, t)
+            calls = [
+                lambda: vk.update_macro("Open Zq", "#Requires AutoHotkey v2.0\nMsgBox(3)\n"),
+                lambda: vk.edit_macro("Open Zq", "#Requires AutoHotkey v2.0",
+                                      "#Requires AutoHotkey v2.0 "),
+                lambda: vk.update_hotkey_module("Open Zq", "; replaced\n"),
+                lambda: vk.edit_hotkey_module("Open Zq", "; module", "; mod"),
+                lambda: vk.update_ai_prompt("Open Zq", "Fix the spelling."),
+                lambda: vk.stop_module("Open Zq", 0),
+            ]
+            for call in calls:
+                before = _zq_snapshot(d)
+                _raises(call, "Nothing named 'Open Zq' to", f"'Zq' exists ({words[kind]})",
+                        exc=vk.VoiceKitError)
+                assert _zq_snapshot(d) == before, kind
+            snap = _zq_snapshot(d)
+            assert any(k.startswith(("macros/Zq.", "workflows/Zq.", "prompts/Zq.",
+                                     "hotkeys/Zq.")) for k in snap), (kind, sorted(snap))
+            if kind != "hotkey_module":
+                assert "startmenu/Zq.lnk" in snap, (kind, sorted(snap))
+            else:
+                assert "|Zq|hotkeys\\Zq.ahk|" in snap["bridge-map.txt"].decode("utf-8-sig")
+    # A typed delete whose stripped name is ANOTHER type states what it is
+    # and gives no call to make: the caller was deleting a workflow.
+    with _sandbox(libs=wf_libs) as d, _zq_tools():
+        shutil.copytree(REAL_ROOT / "templates", d / "templates")
+        _zq_make(d, "launch_macro", "Zq", "L")
+        before = _zq_snapshot(d)
+        msg = _raises(lambda: vk.delete_automation("open Zq", "workflow"),
+                      "'Zq' exists (a launch macro), not a workflow", exc=vk.VoiceKitError)
+        assert "Call again" not in msg and "type=" not in msg, msg
+        # stop_module on a name that is no hotkey module.
+        _raises(lambda: vk.stop_module("Zq", 0), "'Zq' isn't a hotkey module",
+                exc=vk.VoiceKitError)
+        msg = _raises(lambda: vk.update_hotkey_module("open Zq", "; x\n"),
+                      "'Zq' exists (a launch macro), which this tool doesn't update",
+                      exc=vk.VoiceKitError)
+        assert "Call again" not in msg, msg
+        assert _zq_snapshot(d) == before
+
+
+def test_a_name_with_punctuation_acts_on_its_own_file_not_its_cleaned_twin():
+    """Two files whose names differ only by what name cleaning removes
+    (macros\\Web-Scrape.ahk and macros\\WebScrape.ahk; Zq!.ahk and Zq.ahk):
+    the file whose stem is the name as given wins for every tool, and
+    deleting it leaves the twin's Start Menu entry. When only the cleaned
+    twin exists, a read still resolves to it (as b35af41 did), but a tool
+    that changes something refuses, naming the twin: a retried delete of
+    'Zq!' must never remove Zq."""
+    raw = "#Requires AutoHotkey v2.0\nMsgBox(9)\n"
+    with _sandbox() as d, _zq_tools(), _patched(_launch_and_report=lambda cmd, *a, **k:
+                                                  {"launched_file": cmd[-1]}):
+        def setup():
+            for f in list((d / "macros").iterdir()) + list((d / "startmenu").iterdir()):
+                f.unlink()
+            for stem in ("Zq!", "Zq", "Web-Scrape", "WebScrape"):
+                (d / "macros" / f"{stem}.ahk").write_text(raw, encoding="utf-8")
+            (d / "startmenu" / "Zq.lnk").write_text("lnk")
+            (d / "startmenu" / "Web Scrape.lnk").write_text("lnk")
+
+        for lit, twin in (("Zq!", "Zq"), ("Web-Scrape", "WebScrape")):
+            setup()
+            assert vk.read_macro_source(lit)["file"].endswith(f"{lit}.ahk")
+            assert vk.run_automation(lit)["launched_file"].endswith(f"{lit}.ahk")
+            twin_bytes = (d / "macros" / f"{twin}.ahk").read_bytes()
+            vk.update_macro(lit, raw + "; changed\n")
+            vk.edit_macro(lit, "MsgBox(9)", "MsgBox(8)")
+            assert (d / "macros" / f"{twin}.ahk").read_bytes() == twin_bytes, lit
+            for t in ("launch_macro", None):
+                setup()
+                r = vk.delete_automation(lit, t)
+                assert r["removed"][0] == f"macros\\{lit}.ahk", (lit, t, r)
+                assert not any(twin + "." in x or x.endswith(".lnk") for x in r["removed"]), r
+                assert (d / "macros" / f"{twin}.ahk").exists(), (lit, t)
+                assert len(list((d / "startmenu").iterdir())) == 2, (lit, t)
+        # Only the cleaned twin: a read still finds it, a change refuses.
+        setup()
+        (d / "macros" / "Web-Scrape.ahk").unlink()
+        assert vk.read_macro_source("Web-Scrape")["file"].endswith("WebScrape.ahk")
+        before = _zq_snapshot(d)
+        _raises(lambda: vk.delete_automation("Web-Scrape", "launch_macro"),
+                "Nothing named 'Web-Scrape' to delete. 'Web Scrape' exists (a launch macro). "
+                "Call again with 'Web Scrape'. Nothing was changed.", exc=vk.VoiceKitError)
+        assert _zq_snapshot(d) == before
+
+
+def _twin_literal(d: Path, kind: str, stem: str) -> None:
+    """An automation of `kind` whose file stem holds characters name
+    cleaning removes ('Zq!'), written by hand as such files are; a module
+    with its registry lines on key K."""
+    if kind == "launch_macro":
+        (d / "macros" / f"{stem}.ahk").write_text("#Requires AutoHotkey v2.0\nMsgBox(1)\n",
+                                                  encoding="utf-8")
+    elif kind == "workflow":
+        (d / "workflows" / f"{stem}.steps.txt").write_text("wait|100||\n", encoding="utf-8")
+    else:
+        _zq_make(d, "hotkey_module", stem, "K")
+
+
+def test_a_retried_change_of_a_punctuated_name_never_reaches_its_cleaned_twin():
+    """'Zq!' next to 'Zq' (and 'Web-Scrape' / 'Web Scrape', 'Open-Zq' /
+    'Open Zq'), for a launch macro, a workflow and a hotkey module with its
+    bridge-map line: deleting the punctuated one removes only it; the same
+    delete again (typed or not) refuses, naming the twin, and so does every
+    other changing tool. The twin, its Start Menu entry and its key line
+    survive — a Voice Access pairing can't be recreated by code."""
+    wf_libs = ("_Common.ahk", "Workflow.ahk", "Acc.ahk", "UIA.ahk", "Clip.ahk", "ExplorerSel.ahk")
+    words = {"launch_macro": "a launch macro", "workflow": "a workflow",
+             "hotkey_module": "a hotkey module"}
+    for lit, twin in (("Zq!", "Zq"), ("Web-Scrape", "Web Scrape"), ("Open-Zq", "Open Zq")):
+        for kind in ("launch_macro", "workflow", "hotkey_module"):
+            for first in (kind, None):
+                with _sandbox(libs=wf_libs) as d, _zq_tools():
+                    shutil.copytree(REAL_ROOT / "templates", d / "templates")
+                    _zq_make(d, kind, twin, "L")
+                    _twin_literal(d, kind, lit)
+                    start = _zq_snapshot(d)
+                    r = vk.delete_automation(lit, first)
+                    assert r["type"] == kind, (lit, kind, r)
+                    bad = _zq_changes_only(start, _zq_snapshot(d), lit)
+                    assert not bad, (lit, kind, first, bad)
+                    after = _zq_snapshot(d)
+                    for t in (kind, None):
+                        _raises(lambda: vk.delete_automation(lit, t),
+                                f"Nothing named '{lit}' to delete. '{twin}' exists "
+                                f"({words[kind]}). Call again with '{twin}'. Nothing was changed.",
+                                exc=vk.VoiceKitError)
+                    others = [t for t in ("launch_macro", "workflow", "hotkey_module")
+                              if t != kind]
+                    for t in others:
+                        msg = _raises(lambda: vk.delete_automation(lit, t),
+                                      f"'{twin}' exists ({words[kind]}), not",
+                                      exc=vk.VoiceKitError)
+                        assert "Call again" not in msg, msg
+                    fits = {"update_macro": "launch_macro", "edit_macro": "launch_macro",
+                            "update_hotkey_module": "hotkey_module",
+                            "edit_hotkey_module": "hotkey_module",
+                            "stop_module": "hotkey_module",
+                            "enable_module": "hotkey_module"}
+                    calls = {
+                        "update_macro": lambda: vk.update_macro(
+                            lit, "#Requires AutoHotkey v2.0\nMsgBox(3)\n"),
+                        "edit_macro": lambda: vk.edit_macro(lit, "#Requires AutoHotkey v2.0",
+                                                            "#Requires AutoHotkey v2.0 "),
+                        "update_hotkey_module": lambda: vk.update_hotkey_module(lit, "; x\n"),
+                        "edit_hotkey_module": lambda: vk.edit_hotkey_module(lit, "; module",
+                                                                            "; mod"),
+                        "stop_module": lambda: vk.stop_module(lit, 0),
+                        "enable_module": lambda: vk.enable_module(lit),
+                    }
+                    for label, call in calls.items():
+                        msg = _raises(call, f"Nothing named '{lit}' to",
+                                      f"'{twin}' exists ({words[kind]})", "Nothing was changed",
+                                      exc=vk.VoiceKitError)
+                        # A launch macro's stub twin of a workflow is a macro too.
+                        if fits[label] == kind:
+                            assert f"Call again with '{twin}'" in msg, (label, msg)
+                        elif not (kind == "workflow" and fits[label] == "launch_macro"):
+                            assert "Call again" not in msg, (label, msg)
+                    assert _zq_snapshot(d) == after, (lit, kind, first)
+                    snap = _zq_snapshot(d)
+                    base = twin.replace(" ", "")
+                    if kind == "hotkey_module":
+                        assert f"hotkeys/{base}.ahk" in snap, (lit, kind)
+                        assert f"Ctrl+Alt+Shift+L|{twin}|hotkeys\\{base}.ahk|" in \
+                            snap["bridge-map.txt"].decode("utf-8-sig")
+                    else:
+                        assert f"startmenu/{twin}.lnk" in snap, (lit, kind, sorted(snap))
+                        assert f"macros/{base}.ahk" in snap, (lit, kind)
+
+
+def test_every_listed_name_is_accepted_back_by_the_changing_tools():
+    """Every 'name' list_automations shows — several words, mixed case,
+    digits, an ampersand, an apostrophe, a hand-named file — is taken back
+    by the tools that change that kind, and by a typed and a typeless
+    delete: only characters name cleaning REMOVES make a name another
+    automation's, never whitespace or letter case."""
+    wf_libs = ("_Common.ahk", "Workflow.ahk", "Acc.ahk", "UIA.ahk", "Clip.ahk", "ExplorerSel.ahk")
+
+    def build(d):
+        shutil.copytree(REAL_ROOT / "templates", d / "templates")
+        vk.create_launch_macro("Zebra Holdings", opens="notepad.exe")
+        vk.create_workflow("Report 2 Go", [("wait", "100", "", "")])
+        vk.create_ai_action("Smith Notes", "Fix the grammar.")
+        for label, key in (("Smith Timer", "K"), ("ACMEClock", "M")):
+            _zq_make(d, "hotkey_module", label, key)
+            (d / "hotkeys" / f"{label.replace(' ', '')}.ahk").write_text(
+                f"; module\n^!+{key}::MsgBox(1)\n", encoding="utf-8")
+        for stem in ("Smith&James", "James's", "ACMEFiles", "Zebra2go"):
+            (d / "macros" / f"{stem}.ahk").write_text(
+                "#Requires AutoHotkey v2.0\nMsgBox(1)\n", encoding="utf-8")
+
+    with _sandbox(libs=wf_libs) as d, _zq_tools():
+        build(d)
+        listing = vk.list_automations()
+        names = {"launch_macro": [e["name"] for e in listing["launch_macros"]],
+                 "workflow": [e["name"] for e in listing["workflows"]],
+                 "ai_action": [e["name"] for e in listing["ai_actions"]],
+                 "hotkey_module": [e["name"] for e in listing["hotkey_modules"]]}
+        assert len(names["launch_macro"]) == 5 and names["workflow"] == ["Report2 Go"], names
+        for nm in names["launch_macro"]:
+            src = vk.read_macro_source(nm)["source"]
+            vk.update_macro(nm, src + "; changed\n")
+            vk.edit_macro(nm, "; changed", "; edited")
+        for nm in names["ai_action"]:
+            vk.update_ai_prompt(nm, "Fix the spelling.")
+        for nm in names["hotkey_module"]:
+            vk.edit_hotkey_module(nm, "; module", "; mod")
+            vk.update_hotkey_module(nm, vk.read_hotkey_module(nm)["body"] + "; changed\n")
+            _raises(lambda: vk.stop_module(nm, 0), "has no body process running",
+                    exc=vk.VoiceKitError)
+    for typed in (True, False):
+        with _sandbox(libs=wf_libs) as d, _zq_tools():
+            build(d)
+            listing = vk.list_automations()
+            for key, kind in (("launch_macros", "launch_macro"), ("workflows", "workflow"),
+                              ("ai_actions", "ai_action"), ("hotkey_modules", "hotkey_module")):
+                for e in listing[key]:
+                    r = vk.delete_automation(e["name"], kind if typed else None)
+                    assert r["type"] == kind, (e, r)
+            after = vk.list_automations()
+            assert not any(after[k] for k in ("launch_macros", "workflows", "ai_actions",
+                                              "hotkey_modules")), after
+
+
+def test_a_file_name_with_spaces_or_punctuation_is_the_one_named():
+    """A hand-named file keeps its spaces ('Zq 2.ahk', 'Zq & Co.ahk') and is
+    listed so: that listed name reaches IT, never the twin the name cleans
+    to (Zq2.ahk, ZqCo.ahk) — for update, edit and delete. When several files
+    differ from the name only in spacing and none is spelled as given, a
+    change is refused naming both. press_hotkey on a punctuated module's
+    name presses that module's own key, not its cleaned twin's, and a
+    create given the name of an existing punctuated automation refuses,
+    naming it (never its twin as the thing to replace)."""
+    raw = "#Requires AutoHotkey v2.0\nMsgBox(9)\n"
+    for lit, twin in (("Zq 2", "Zq2"), ("Zq & Co", "ZqCo"), ("Zq  Double", "ZqDouble")):
+        for with_twin in (True, False):
+            with _sandbox() as d, _zq_tools():
+                (d / "macros" / f"{lit}.ahk").write_text(raw, encoding="utf-8")
+                if with_twin:
+                    (d / "macros" / f"{twin}.ahk").write_text(raw, encoding="utf-8")
+                    twin_bytes = (d / "macros" / f"{twin}.ahk").read_bytes()
+                listed = [e["name"] for e in vk.list_automations()["launch_macros"]]
+                assert lit in listed, listed
+                assert vk.read_macro_source(lit)["file"].endswith(f"{lit}.ahk")
+                vk.update_macro(lit, raw + "; changed\n")
+                vk.edit_macro(lit, "; changed", "; edited")
+                assert (d / "macros" / f"{lit}.ahk").read_text("utf-8-sig").endswith(
+                    "; edited\n")
+                r = vk.delete_automation(lit, "launch_macro")
+                assert r["removed"][0] == f"macros\\{lit}.ahk", r
+                if with_twin:
+                    assert (d / "macros" / f"{twin}.ahk").read_bytes() == twin_bytes, lit
+    # Two files that differ only in spacing, neither spelled as given.
+    with _sandbox() as d, _zq_tools():
+        for stem in ("Zq 2", "Zq2"):
+            (d / "macros" / f"{stem}.ahk").write_text(raw, encoding="utf-8")
+        before = _zq_snapshot(d)
+        for call in (lambda: vk.update_macro("Z q2", raw + "; x\n"),
+                     lambda: vk.edit_macro("Z q2", "MsgBox(9)", "MsgBox(8)"),
+                     lambda: vk.delete_automation("Z q2", "launch_macro"),
+                     lambda: vk.delete_automation("Z q2")):
+            _raises(call, "'Zq 2' and 'Zq2' differ from it only in spacing",
+                    "Nothing was changed", exc=vk.VoiceKitError)
+        assert _zq_snapshot(d) == before
+    # press_hotkey: the module spelled as given, not its cleaned twin.
+    pressed = []
+    with _sandbox() as d, _zq_tools(), _patched(
+            _await_master_after_restart=lambda *a, **k: True,
+            voicekit_running=lambda *a, **k: True,
+            _run_inline_ahk=lambda code, *a, **k: pressed.append(code)):
+        _zq_make(d, "hotkey_module", "Zq", "L")
+        _zq_make(d, "hotkey_module", "Zq!", "K")
+        r = vk.press_hotkey("Zq!")
+        assert r["module"] == "hotkeys\\Zq!.ahk" and r["pressed"] == "Ctrl+Alt+Shift+K", r
+        assert '"^!+k"' in pressed[-1], pressed
+        assert vk.press_hotkey("Zq")["module"] == "hotkeys\\Zq.ahk"
+        # A create given 'Zq!' never offers Zq as the thing to replace.
+        before = _zq_snapshot(d)
+        msg = _raises(lambda: vk.create_hotkey_module("Zq!", ahk_body="MsgBox(3)"),
+                      "'Zq!' already exists (a hotkey module)",
+                      "update_hotkey_module('Zq!'", "Nothing was created",
+                      exc=vk.VoiceKitError)
+        assert "pass 'Zq'" not in msg and "replace it, or" not in msg, msg
+        assert _zq_snapshot(d) == before
+    # The same for a workflow: create_workflow('Zq!') never replaces Zq.
+    wf_libs = ("_Common.ahk", "Workflow.ahk", "Acc.ahk", "UIA.ahk", "Clip.ahk", "ExplorerSel.ahk")
+    with _sandbox(libs=wf_libs) as d, _zq_tools():
+        shutil.copytree(REAL_ROOT / "templates", d / "templates")
+        _zq_make(d, "workflow", "Zq", "L")
+        shutil.copyfile(d / "workflows" / "Zq.steps.txt", d / "workflows" / "Zq!.steps.txt")
+        before = _zq_snapshot(d)
+        msg = _raises(lambda: vk.create_workflow("Zq!", [("wait", "200", "", "")]),
+                      "'Zq!' already exists (a workflow)", "read_workflow('Zq!')",
+                      "Nothing was created", exc=vk.VoiceKitError)
+        assert "pass 'Zq'" not in msg and "replace it" not in msg, msg
+        assert _zq_snapshot(d) == before
+
+
+def test_stop_module_stops_a_running_body_whose_module_is_gone():
+    """A body still running after its module was deleted is stopped by its
+    own name — no refusal pointing at another module, and the reply names
+    the process's own base. read_module_status answers for it too, and a
+    body left in hotkeys\\bodies\\ keeps 'Open Zq' from falling to Zq: a
+    delete removes that leftover, never module Zq."""
+    import sys
+    from datetime import datetime
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        rows = lambda: [{"base": "OpenZq", "pid": child.pid,
+                         "started": datetime.now().strftime("%Y-%m-%dT%H:%M:%S")}]
+        with _sandbox() as d, _zq_tools(), _patched(_body_processes=rows,
+                                                    _process_dialogs=lambda pids: []):
+            _zq_make(d, "hotkey_module", "Zq", "L")
+            before = _zq_snapshot(d)
+            st = vk.read_module_status("Open Zq")
+            assert st["base"] == "OpenZq" and st["running"], st
+            r = vk.stop_module("Open Zq", 0)
+            assert r["base"] == "OpenZq" and child.pid in [int(p) for p in r["pids"]], r
+            assert _zq_snapshot(d) == before
+        assert child.wait(timeout=10) is not None
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=10)
+    with _sandbox() as d, _zq_tools():
+        _zq_make(d, "hotkey_module", "Zq", "L")
+        body = d / "hotkeys" / "bodies" / "OpenZq.body.ahk"
+        body.parent.mkdir(parents=True, exist_ok=True)
+        body.write_text("#Requires AutoHotkey v2.0\nMsgBox(1)\n", encoding="utf-8")
+        assert vk.read_module_status("Open Zq")["base"].lower() == "openzq"
+        _raises(lambda: vk.stop_module("Open Zq", 0), "has no body process running",
+                exc=vk.VoiceKitError)
+        start = _zq_snapshot(d)
+        r = vk.delete_automation("Open Zq", "hotkey_module")
+        assert r["removed"] == ["hotkeys\\bodies\\OpenZq.body.ahk"], r
+        assert not _zq_changes_only(start, _zq_snapshot(d), "OpenZq"), r
+        assert (d / "hotkeys" / "Zq.ahk").exists()
+
+
+def test_a_changing_tools_refusal_advises_only_what_the_caller_meant():
+    """A refusal says 'Call again with X' only when X is the kind the tool
+    (or the typed delete) works on. A module whose Voice Access phrase is
+    the name given is named by its own name; a Start Menu entry left with no
+    automation behind it is named as a leftover; 'open loop ' is a
+    workflow's loop phrase only when X is a workflow. A create given 'open
+    X' names X's kind and offers a replace only where that create replaces
+    that kind."""
+    wf_libs = ("_Common.ahk", "Workflow.ahk", "Acc.ahk", "UIA.ahk", "Clip.ahk", "ExplorerSel.ahk")
+    with _sandbox(libs=wf_libs) as d, _zq_tools():
+        shutil.copytree(REAL_ROOT / "templates", d / "templates")
+        _zq_make(d, "launch_macro", "Zq", "L")
+        (d / "hotkeys" / "Snippets.ahk").write_text("#Requires AutoHotkey v2.0\n:*:OpenZq::hi\n",
+                                                    encoding="utf-8")
+        vk.delete_automation("Open Zq", "snippet")
+        msg = _raises(lambda: vk.delete_automation("Open Zq", "snippet"),
+                      "'Zq' exists (a launch macro), not a snippet", exc=vk.VoiceKitError)
+        assert "Call again" not in msg, msg
+        msg = _raises(lambda: vk.delete_automation("open loop Zq", "launch_macro"),
+                      "'Zq' exists (a launch macro)", exc=vk.VoiceKitError)
+        assert "Call again" not in msg and "'open loop '" not in msg, msg
+        # A Start Menu entry with no macro behind it.
+        (d / "startmenu" / "Open Zq.lnk").write_text("lnk")
+        before = _zq_snapshot(d)
+        for t in ("launch_macro", None):
+            msg = _raises(lambda: vk.delete_automation("Open Zq", t),
+                          "Only a Start Menu entry ('Open Zq.lnk') is left of 'Open Zq'",
+                          exc=vk.VoiceKitError)
+            assert "Call again" not in msg, msg
+        assert _zq_snapshot(d) == before
+    # Module Foo's phrase is 'open Zq'; Zq is a launch macro, then a module.
+    for zq_kind in ("launch_macro", "hotkey_module"):
+        with _sandbox(libs=wf_libs) as d, _zq_tools():
+            shutil.copytree(REAL_ROOT / "templates", d / "templates")
+            _zq_make(d, "hotkey_module", "Foo", "K")
+            bm = d / "bridge-map.txt"
+            bm.write_text(bm.read_text(encoding="utf-8").replace("|Foo|", "|open Zq|"),
+                          encoding="utf-8")
+            _zq_make(d, zq_kind, "Zq", "L")
+            before = _zq_snapshot(d)
+            for verb, call in (
+                    ("delete", lambda: vk.delete_automation("open Zq", "hotkey_module")),
+                    ("update", lambda: vk.update_hotkey_module("open Zq", "; x\n")),
+                    ("edit", lambda: vk.edit_hotkey_module("open Zq", "; module", "; mod")),
+                    ("stop", lambda: vk.stop_module("open Zq", 0))):
+                msg = _raises(call, "'open Zq' is the Voice Access phrase of hotkey module "
+                              f"'Foo' — call again with 'Foo' to {verb} it",
+                              exc=vk.VoiceKitError)
+                assert "Call again with 'Zq'" not in msg, msg
+            assert _zq_snapshot(d) == before
+    # Module Foo's phrase is 'Zq', the own name of a launch macro: a typed
+    # module delete names Foo and states the macro as a fact.
+    with _sandbox(libs=wf_libs) as d, _zq_tools():
+        _zq_make(d, "hotkey_module", "Foo", "K")
+        bm = d / "bridge-map.txt"
+        bm.write_text(bm.read_text(encoding="utf-8").replace("|Foo|", "|Zq|"), encoding="utf-8")
+        _zq_make(d, "launch_macro", "Zq", "L")
+        before = _zq_snapshot(d)
+        msg = _raises(lambda: vk.delete_automation("Zq", "hotkey_module"),
+                      "'Zq' exists (a launch macro), not a hotkey module",
+                      "'Zq' is the Voice Access phrase of hotkey module 'Foo' — call again "
+                      "with 'Foo' to delete it", exc=vk.VoiceKitError)
+        assert "Call again with 'Zq'" not in msg, msg
+        assert _zq_snapshot(d) == before
+    # VoiceKit's own tools: never 'call again' to delete one, nor to change
+    # one that can't be changed; Sort Files can be edited.
+    with _sandbox(libs=wf_libs) as d, _zq_tools():
+        for tool in ("VoiceKitHome", "SortFiles"):
+            (d / "macros" / f"{tool}.ahk").write_text(
+                (REAL_ROOT / "macros" / f"{tool}.ahk").read_text(encoding="utf-8-sig"),
+                encoding="utf-8")
+        before = _zq_snapshot(d)
+        for call, said in (
+                (lambda: vk.delete_automation("open Voice Kit Home"), "can't be deleted"),
+                (lambda: vk.delete_automation("open Sort Files", "launch_macro"),
+                 "can't be deleted"),
+                (lambda: vk.delete_automation("Sort-Files"), "can't be deleted"),
+                (lambda: vk.update_macro("open Voice Kit Home", "; x\n"), "can't be updated"),
+                (lambda: vk.edit_macro("Voice-Kit-Home", "a", "b"), "can't be edited")):
+            msg = _raises(call, "(one of VoiceKit's own tools), which " + said,
+                          exc=vk.VoiceKitError)
+            assert "Call again" not in msg, msg
+        _raises(lambda: vk.update_macro("open Sort Files", "; x\n"),
+                "Call again with 'Sort Files'", exc=vk.VoiceKitError)
+        assert _zq_snapshot(d) == before
+    # create_* given 'open Zq' when Zq is another kind, or a tool.
+    with _sandbox(libs=wf_libs) as d, _zq_tools():
+        shutil.copytree(REAL_ROOT / "templates", d / "templates")
+        _zq_make(d, "hotkey_module", "Zq", "L")
+        msg = _raises(lambda: vk.create_workflow("open Zq", [("wait", "100", "", "")]),
+                      "'Zq' already exists (a hotkey module) — choose another name",
+                      exc=vk.VoiceKitError)
+        assert "replace" not in msg.split("Nothing was created")[0], msg
+        msg = _raises(lambda: vk.create_launch_macro("open Zq", opens="notepad.exe"),
+                      "'Zq' already exists (a hotkey module) — choose another name",
+                      exc=vk.VoiceKitError)
+        assert "read_macro_source" not in msg, msg
+        vk.delete_automation("Zq", "hotkey_module")
+        _zq_make(d, "workflow", "Zq", "L")
+        _raises(lambda: vk.create_workflow("open Zq", [("wait", "100", "", "")]),
+                "'Zq' already exists (a workflow) — pass 'Zq' to replace it",
+                exc=vk.VoiceKitError)
+        (d / "macros" / "SortFiles.ahk").write_text(
+            (REAL_ROOT / "macros" / "SortFiles.ahk").read_text(encoding="utf-8-sig"),
+            encoding="utf-8")
+        msg = _raises(lambda: vk.create_workflow("open Sort Files", [("wait", "100", "", "")]),
+                      "'Sort Files' already exists (one of VoiceKit's own tools) — choose "
+                      "another name", exc=vk.VoiceKitError)
+        # A punctuated create that would be saved as an existing workflow.
+        before = _zq_snapshot(d)
+        _raises(lambda: vk.create_workflow("Zq!", [("wait", "200", "", "")]),
+                "'Zq' already exists (a workflow) — pass 'Zq' to replace it",
+                "'Zq!' would be saved as 'Zq'", exc=vk.VoiceKitError)
+        assert _zq_snapshot(d) == before
+
+
+def test_a_read_or_run_that_drops_open_says_so():
+    """A read or run that took the name without 'open ' says what it read
+    the name as, in one name_note; an exact name gets none. A name's own
+    automation wins over another module's Voice Access phrase for a press, a
+    module test run and the module reads alike. 'open loop X' with both a
+    'Loop X' macro and workflow X refuses naming both; 'loop X' runs the
+    macro."""
+    wf_libs = ("_Common.ahk", "Workflow.ahk", "Acc.ahk", "UIA.ahk", "Clip.ahk", "ExplorerSel.ahk")
+    launched = []
+
+    def fake_launch(cmd, launched_as, file, *a, **k):
+        launched.append(Path(file).name)
+        return {"launched": launched_as, "file": file, "finished": False}
+
+    pressed = []
+    with _sandbox(libs=wf_libs) as d, _zq_tools(), _patched(
+            _launch_and_report=fake_launch, _attach_outcome=lambda r, *a, **k: r,
+            _loop_running=lambda: False, _refuse_if_loop_running=lambda: None,
+            _await_master_after_restart=lambda *a, **k: True,
+            voicekit_running=lambda *a, **k: True,
+            _run_inline_ahk=lambda code, *a, **k: pressed.append(code)):
+        shutil.copytree(REAL_ROOT / "templates", d / "templates")
+        _zq_make(d, "workflow", "Zq", "L")
+        _zq_make(d, "launch_macro", "Zebra", "M")
+        r = vk.run_automation("open Zebra")
+        assert r["name_note"].startswith("'open Zebra' was taken as 'Zebra'"), r
+        assert "name_note" not in vk.run_automation("Zebra")
+        r = vk.read_workflow_sheet("open loop Zq")
+        assert "'open loop Zq' was taken as 'Zq'" in r["name_note"], r
+        assert "'open loop '" in r["name_note"], r
+        assert "name_note" not in vk.read_workflow_sheet("Zq")
+        (d / "workflows" / "Ask.steps.txt").write_text("ask|Who||\nwait|100||\n",
+                                                       encoding="utf-8")
+        r = vk.run_workflow_batch("open Ask", rows=[{"Who": "Smith"}], dry_run=True)
+        assert r["name_note"].startswith("'open Ask' was taken as 'Ask'"), r
+        assert "name_note" not in vk.run_workflow_batch("Ask", rows=[{"Who": "Smith"}],
+                                                        dry_run=True)
+        # 'open loop Zq' with a 'Loop Zq' macro beside workflow Zq.
+        (d / "macros" / "LoopZq.ahk").write_text("#Requires AutoHotkey v2.0\nMsgBox(1)\n",
+                                                 encoding="utf-8")
+        launched.clear()
+        _raises(lambda: vk.run_automation("open loop Zq"), "could mean two automations",
+                "the launch macro 'Loop Zq'", "the loop of workflow 'Zq'", "Nothing was run",
+                exc=vk.VoiceKitError)
+        assert not launched
+        vk.run_automation("loop Zq")
+        assert launched == ["LoopZq.ahk"], launched
+        # A press: the module named so wins over Foo's phrase; the phrase
+        # alone still presses Foo; the fallback says so.
+        _zq_make(d, "hotkey_module", "Foo", "K")
+        _zq_make(d, "hotkey_module", "Bar", "B")
+        bm = d / "bridge-map.txt"
+        bm.write_text(bm.read_text(encoding="utf-8").replace("|Foo|", "|Bar|"), encoding="utf-8")
+        assert vk.press_hotkey("Bar")["module"] == "hotkeys\\Bar.ahk"
+        assert vk.read_hotkey_module("Bar")["name"] == "Bar"
+        bm.write_text(bm.read_text(encoding="utf-8").replace("|Bar|hotkeys\\Foo",
+                                                              "|open Zq|hotkeys\\Foo"),
+                      encoding="utf-8")
+        _zq_make(d, "hotkey_module", "Zq Two", "P")
+        hit = vk.press_hotkey("open Zq")
+        assert hit["module"] == "hotkeys\\Foo.ahk" and "name_note" not in hit, hit
+        assert vk.read_hotkey_module("open Zq")["name"] == "Foo"
+        hit = vk.press_hotkey("open Zq Two")
+        assert hit["module"] == "hotkeys\\ZqTwo.ahk", hit
+        assert hit["name_note"].startswith("'open Zq Two' was taken as 'Zq Two'"), hit
+
+
+def test_a_create_given_open_x_makes_x_only_when_nothing_is_named_x():
+    """create_* given lowercase 'open X': nothing named 'open X' or 'X' —
+    X is created and name_note says so; X already exists (any kind) — refused
+    and nothing changes (a stripped name never replaces). create_hotkey_module
+    never drops 'open ' (a module's phrase has no 'open ' in front)."""
+    wf_libs = ("_Common.ahk", "Workflow.ahk", "Acc.ahk", "UIA.ahk", "Clip.ahk", "ExplorerSel.ahk")
+    creates = {
+        "launch_macro": lambda n: vk.create_launch_macro(n, opens="notepad.exe"),
+        "workflow": lambda n: vk.create_workflow(n, [("wait", "300", "", "")]),
+        "ai_action": lambda n: vk.create_ai_action(n, "Fix the grammar."),
+    }
+    for kind, create in creates.items():
+        with _sandbox(libs=wf_libs) as d, _zq_tools():
+            shutil.copytree(REAL_ROOT / "templates", d / "templates")
+            r = create("open Zq")
+            assert "Saved as 'Zq'" in r["name_note"], (kind, r)
+            assert not list(d.rglob("OpenZq*")), kind
+            for other in ("launch_macro", "workflow", "ai_action", "hotkey_module"):
+                with _sandbox(libs=wf_libs) as d2, _zq_tools():
+                    shutil.copytree(REAL_ROOT / "templates", d2 / "templates")
+                    _zq_make(d2, other, "Zq", "L")
+                    before = _zq_snapshot(d2)
+                    _raises(lambda: create("open Zq"), "'Zq' already exists",
+                            "Nothing was created", exc=vk.VoiceKitError)
+                    assert _zq_snapshot(d2) == before, (kind, other)
+    with _sandbox(libs=wf_libs) as d, _zq_tools():
+        (d / "hotkeys" / "Snippets.ahk").write_text("#Requires AutoHotkey v2.0\n:*:Zq::hi\n",
+                                                    encoding="utf-8")
+        _raises(lambda: vk.create_workflow("open Zq", [("wait", "300", "", "")]),
+                "'Zq' already exists", exc=vk.VoiceKitError)
+    with _sandbox() as d, _zq_tools():
+        _zq_make(d, "hotkey_module", "Zq", "L")
+        zq = (d / "hotkeys" / "Zq.ahk").read_bytes()
+        r = vk.create_hotkey_module("open Zq", ahk_body="MsgBox(5)")
+        assert "replaced" not in r or not r["replaced"], r
+        assert (d / "hotkeys" / "OpenZq.ahk").exists(), r
+        assert (d / "hotkeys" / "Zq.ahk").read_bytes() == zq
+        bmap = (d / "bridge-map.txt").read_text(encoding="utf-8-sig")
+        assert "Ctrl+Alt+Shift+L|Zq|hotkeys\\Zq.ahk|" in bmap, bmap
+        assert not any(ln.startswith("Ctrl+Alt+Shift+L|") and "OpenZq" in ln
+                       for ln in bmap.splitlines()), bmap
+
+
+def test_a_modules_voice_phrase_makes_a_typeless_delete_ambiguous():
+    """A hotkey module whose Voice Access phrase is the name given counts as
+    a candidate of a typeless delete, so 'open Zq' (module Foo's phrase)
+    next to a launch macro Zq is refused listing both, and a phrase alone is
+    refused pointing at the module's own name. A snippet whose abbreviation
+    is the name given is something too: a read never falls past it."""
+    with _sandbox() as d, _zq_tools():
+        (d / "hotkeys" / "Foo.ahk").write_text("; module Foo\n", encoding="utf-8")
+        (d / "hotkeys" / "_index.ahk").write_text(
+            '#Include "%A_ScriptDir%\\hotkeys\\Foo.ahk"\n', encoding="utf-8")
+        (d / "bridge-map.txt").write_text(
+            "Ctrl+Alt+Shift+K|open Zq|hotkeys\\Foo.ahk|2026-10-12\n", encoding="utf-8")
+        before = _zq_snapshot(d)
+        _raises(lambda: vk.delete_automation("open Zq"), "isn't the name of an automation",
+                "delete_automation('Foo', type='hotkey_module')", exc=vk.VoiceKitError)
+        _zq_make(d, "launch_macro", "Zq", "L")
+        before = _zq_snapshot(d)
+        _raises(lambda: vk.delete_automation("open Zq"), "more than one automation",
+                "whose Voice Access phrase is 'open Zq'", "delete_automation('Zq', "
+                "type='launch_macro')", "Nothing was deleted", exc=vk.VoiceKitError)
+        assert _zq_snapshot(d) == before
+        # A snippet named OpenZq: 'Open Zq' is something, so reads don't fall to Zq.
+        (d / "hotkeys" / "Snippets.ahk").write_text(
+            "#Requires AutoHotkey v2.0\n:*:OpenZq::hello\n", encoding="utf-8")
+        assert vk._exists_as_anything("Open Zq")
+        _raises(lambda: vk.read_macro_source("Open Zq"), "No macro named 'Open Zq'",
+                exc=vk.VoiceKitError)
+        assert vk._run_lookup_name("Open Zq") == "Open Zq"
+
+
+def test_snippet_spaces_are_noted_and_an_empty_expansion_is_refused():
+    """The GUI
+    (NewAutomation.ahk NewSnippet) joins an abbreviation's spaces away, so
+    create_snippet keeps joining — and now says so in name_note. An empty
+    expansion is refused in plain words (SnippetValidate's rule) before any
+    load check, leaving Snippets.ahk untouched."""
+    with _sandbox() as d:
+        snip = d / "hotkeys" / "Snippets.ahk"
+        snip.write_text("#Requires AutoHotkey v2.0\n", encoding="utf-8")
+        r = vk.create_snippet("/sig two", "Best,\nSmith")
+        assert r["abbrev"] == "/sigtwo", r
+        assert "Saved as '/sigtwo', not '/sig two'" in r["name_note"], r
+        assert "name_note" not in vk.create_snippet("/zz", "James")
+        before = snip.read_bytes()
+        for empty in ("", "  \n\t", None):
+            _raises(lambda e=empty: vk.create_snippet("/e", e), "The expansion is empty",
+                    exc=vk.VoiceKitError)
+        assert snip.read_bytes() == before
 
 
 def _ahk_procs_mentioning(text: str) -> list:
@@ -5416,6 +9487,119 @@ def test_validate_reads_error_text_as_utf8():
         assert not ok and "日本語" in err, err
 
 
+def test_missing_autohotkey_is_named_and_writes_roll_back():
+    """No interpreter at AHK_EXE is not a broken script: validate_ahk raises
+    VoiceKitError with one plain AutoHotkey sentence (it used to return the
+    WinError text, which create_snippet then showed as 'that snippet would
+    break Snippets.ahk'), every write that hit it is undone, and health() /
+    server_info name the problem. A root without lib\\_Common.ahk is named
+    too, and anything server.py puts in STARTUP_PROBLEMS reaches the note."""
+    with _sandbox() as d, _patched(AHK_EXE=str(d / "no-ahk" / "AutoHotkey64.exe"),
+                                   make_shortcut=lambda *a, **k: None):
+        p = d / "ok.ahk"
+        p.write_text("#Requires AutoHotkey v2.0\nx := 1\n", encoding="utf-8")
+        msg = _raises(lambda: vk.validate_ahk(str(p)), "AutoHotkey v2 wasn't found", "VOICEKIT_AHK",
+                      "autohotkey.com", exc=vk.VoiceKitError)
+        assert "WinError" not in msg and "break" not in msg, msg
+        snip = vk._snippets_file()
+        before = snip.read_bytes() if snip.exists() else None
+        _raises(lambda: vk.create_snippet("zzq", "hello there"), "AutoHotkey v2 wasn't found",
+                exc=vk.VoiceKitError)
+        assert (snip.read_bytes() if snip.exists() else None) == before, "snippet rolled back"
+        _raises(lambda: vk.create_launch_macro("No Ahk Zz", opens="notepad.exe"),
+                "AutoHotkey v2 wasn't found", exc=vk.VoiceKitError)
+        assert not vk._macro_file("NoAhkZz").exists(), "macro rolled back"
+        h = vk.health()
+        assert any("AutoHotkey v2 wasn't found" in s for s in h["problems"]), h
+        assert "nothing can be created or run" in h["note"], h
+        with _patched(_python_processes=lambda: [], _client_config_files=lambda: []):
+            info = vk.server_info()
+            server = _server_or_none()
+            wire = server._guard(vk.server_info) if server else None
+        assert info["ahk_found"] is False, info
+        # Said once: the install problem rides in the full health block
+        # server_info's reply carries, not in server_info's own fields too.
+        assert "AutoHotkey v2 wasn't found" not in json.dumps(info), info
+        if wire:
+            assert any("AutoHotkey v2 wasn't found" in p for p in wire["voicekit"]["problems"]), wire
+    with _sandbox(libs=()):
+        h = vk.health()
+        assert any("isn't a VoiceKit folder" in s for s in h.get("problems", [])), h
+    # A missing path under the profile is masked, and a token
+    # runs on to the next '.word' — so each sentence ends with its path and
+    # still reads whole after masking (here: a fake profile).
+    with _privacy_sandbox(libs=()) as s, _patched(
+            AHK_EXE=str(s.prof / "AppData" / "Local" / "Programs" / "AutoHotkey Zz" /
+                        "AutoHotkey64.exe")):
+        got = [_pv(p) for p in vk.install_problems()]
+        assert len(got) == 2, got
+        assert got[0].startswith("AutoHotkey v2 wasn't found — install it from autohotkey.com "
+                                 "or set VOICEKIT_AHK; nothing can be created or run until then. "
+                                 "Looked for: %USERPROFILE%\\AppData\\Local\\Programs\\<dir#"), got
+        assert got[1] == ("This server's folder isn't a VoiceKit folder (it has no "
+                          "lib\\_Common.ahk) — set VOICEKIT_ROOT to the VoiceKit folder, or run "
+                          "Setup-MCP.bat from the VoiceKit you use. The folder: "
+                          "%USERPROFILE%\\AppData\\Local\\Programs\\VoiceKit"), got
+    with _sandbox():
+        assert "problems" not in vk.health(), "a sound install has no problems"
+        vk.STARTUP_PROBLEMS.append("Probe startup problem Zz.")
+        try:
+            h = vk.health()
+            assert "Probe startup problem Zz." in h["note"], h
+        finally:
+            vk.STARTUP_PROBLEMS.remove("Probe startup problem Zz.")
+
+
+def test_powershell_helper_is_bounded_and_creates_roll_back():
+    """_run_powershell (Start Menu shortcuts) had no timeout, inherited the
+    server's stdin (the MCP pipe) and turned a failure into a bare
+    CalledProcessError. Now: stdin is empty, a hang is stopped with a plain
+    sentence, a failure says what failed with PowerShell's stderr tail — and
+    a create whose shortcut fails is undone (no half-made automation that a
+    retry calls 'already exists'), while a replace puts the old one back."""
+    _raises(lambda: vk._run_powershell("[Console]::Error.WriteLine('boom here'); exit 3",
+                                       what="Making a probe"),
+            "Making a probe failed", "exit code 3", "boom here", exc=vk.VoiceKitError)
+    _raises(lambda: vk._run_powershell("Start-Sleep -Seconds 20", what="A slow probe",
+                                       timeout_s=3),
+            "A slow probe didn't finish within 3 s", exc=vk.VoiceKitError)
+    assert vk._run_powershell("exit 2", check=False).returncode == 2
+    r = vk._run_powershell("[Console]::In.ReadToEnd().Length", timeout_s=20)
+    assert r.stdout.strip() == "0", "stdin is empty, never the server's own"
+
+    def broken(*a, **k):
+        raise vk.VoiceKitError("Creating the Start Menu shortcut 'x.lnk' failed (PowerShell "
+                               "exit code 1): access denied")
+
+    def loop_breaks(link, *a, **k):         # makes the plain entry, fails on the loop one
+        if Path(link).name.startswith("loop "):
+            broken()
+        Path(link).write_bytes(b"lnk")
+    wf_libs = ("_Common.ahk", "Workflow.ahk", "Acc.ahk", "UIA.ahk", "Clip.ahk", "ExplorerSel.ahk")
+    with _sandbox(libs=wf_libs) as d:
+        sm = d / "startmenu"
+        # The error says what was undone, so nobody takes it for saved.
+        with _patched(make_shortcut=broken):
+            _raises(lambda: vk.create_launch_macro("Lnk Fail Zz", opens="notepad.exe"),
+                    "Start Menu shortcut", "Nothing was kept", exc=vk.VoiceKitError)
+            assert not vk._macro_file("LnkFailZz").exists()
+        with _patched(make_shortcut=loop_breaks):
+            _raises(lambda: vk.create_workflow("Lnk Flow Zz", [("wait", "100", "", "")]),
+                    "Start Menu shortcut", "Nothing was kept", exc=vk.VoiceKitError)
+        assert not vk._steps_file("LnkFlowZz").exists() and not vk._macro_file("LnkFlowZz").exists()
+        assert not (sm / "Lnk Flow Zz.lnk").exists(), "the shortcut this call made is removed"
+        with _patched(make_shortcut=lambda link, *a, **k: Path(link).write_bytes(b"lnk")):
+            vk.create_workflow("Lnk Flow Zz", [("wait", "100", "", "")])
+        old = vk._steps_file("LnkFlowZz").read_bytes()
+        with _patched(make_shortcut=broken):
+            _raises(lambda: vk.create_workflow("Lnk Flow Zz", [("wait", "200", "", "")]),
+                    "Start Menu shortcut", "The previous version was put back",
+                    exc=vk.VoiceKitError)
+        assert vk._steps_file("LnkFlowZz").read_bytes() == old, "a replace puts the old one back"
+        assert (sm / "Lnk Flow Zz.lnk").exists() and (sm / "loop Lnk Flow Zz.lnk").exists(), \
+            "shortcuts it didn't make are kept"
+
+
 def test_health_reports_only_current_state():
     """health() rides on every response, so stale state there is noise that
     reads as current: last_error only when this master generation hit it (with
@@ -5451,6 +9635,135 @@ def test_health_reports_only_current_state():
             assert "last reload was refused" in vk.health().get("note", "")
         finally:
             vk.voicekit_running, vk._LAST_RELOAD_ERROR, vk._LAST_RELOAD_ERROR_AT = orig
+
+
+def test_health_caches_the_fallback_process_scan():
+    """When the status file can't answer (no master has run yet, a master
+    died, a stale heartbeat after sleep) health() fell back to a PowerShell
+    CIM scan on EVERY reply (~1.2 s each). health() now reuses that answer
+    for _HEALTH_SCAN_TTL_S; voicekit_running (reload decisions) stays live."""
+    scans = []
+
+    def scan(*a, **k):
+        scans.append(1)
+        return False
+    vk._HEALTH_SCAN_CACHE.clear()
+    with _sandbox(), _patched(_master_alive=lambda: None, _ahk_script_running=scan):
+        for _ in range(5):
+            assert vk.health()["master_running"] is False
+        assert len(scans) == 1, f"five health() calls scanned {len(scans)} times"
+        vk.voicekit_running()
+        vk.voicekit_running()
+        assert len(scans) == 3, "voicekit_running never uses the cache"
+        with _patched(_HEALTH_SCAN_TTL_S=0.0):
+            vk.health()
+        assert len(scans) == 4, "an expired answer is scanned again"
+    with _sandbox(), _patched(_master_alive=lambda: None, _ahk_script_running=scan):
+        vk.health()
+        assert len(scans) == 5, "another install root never reuses this one's answer"
+    vk._HEALTH_SCAN_CACHE.clear()
+
+
+def test_a_failed_process_scan_is_never_read_as_not_running():
+    """A process scan that timed out (or PowerShell failed) returned
+    [], read as "nothing running": run_automation would launch Workflow
+    Studio over an open session (#SingleInstance Force: unsaved recorded
+    steps lost), a reload was skipped and a second loop could cut a running
+    one short. A failed scan is now a _FailedScan, and every caller that
+    decides on it takes the safe answer."""
+    def timed_out(*a, **k):
+        raise subprocess.TimeoutExpired("powershell", 1)
+    with _patched_attr(vk.subprocess, "run", timed_out):
+        rows = vk._cim_processes()
+    assert rows == [] and vk._scan_failed(rows), "failed, and still an empty list for display"
+    assert not vk._scan_failed([]), "nothing matched is not a failure"
+    failed = lambda where="", timeout_s=None: vk._FailedScan()      # noqa: E731
+    vk._HEALTH_SCAN_CACHE.clear()
+    with _sandbox(reload=None) as d, _patched(_cim_processes=failed, _master_alive=lambda: None):
+        assert vk._scan_failed(vk._ahk_processes()) and vk._scan_failed(vk._body_processes())
+        assert vk._ahk_script_running("VoiceKit.ahk") is None
+        assert vk.voicekit_running() is None, "unknown, not 'not running'"
+        h = vk.health()
+        assert h["master_running"] is None and "Couldn't tell whether VoiceKit is running" in \
+            h["note"] and "isn't running" not in h["note"], h
+        assert not vk._HEALTH_SCAN_CACHE, "a failed scan is never cached"
+        # Reload: unknown reloads (the launcher load-checks first) instead of
+        # leaving a running master on the old code.
+        launched = []
+        with _patched(_wait_for_last_launcher=lambda: None,
+                      master_preflight=lambda reasons=None: (True, [], ""),
+                      _launch_master=lambda target: launched.append(target)):
+            assert vk.reload_voicekit() == "reloaded" and launched, launched
+        # The Studio guard refuses rather than launch over a session.
+        (d / "macros" / "WorkflowStudio.ahk").write_text("#Requires AutoHotkey v2.0\n",
+                                                         encoding="utf-8")
+
+        def no_launch(*a, **k):
+            raise AssertionError("must not launch the Studio on an unknown answer")
+        with _patched(_launch_and_report=no_launch):
+            _raises(lambda: vk.run_automation("Workflow Studio"),
+                    "Couldn't check whether Workflow Studio is already open", exc=vk.VoiceKitError)
+        assert vk._loop_running() is None
+        _raises(vk._refuse_if_loop_running, "Couldn't check whether a loop is already running",
+                exc=vk.VoiceKitError)
+        _raises(vk.list_running, "Couldn't list the running modules", exc=vk.VoiceKitError)
+    vk._HEALTH_SCAN_CACHE.clear()
+
+
+def test_text_reader_never_raises_on_a_bad_byte():
+    """_decode_any (writer and privacy) decoded strictly after a BOM: one bad
+    byte in a BOM'd lib\\_Common.ahk made server_instructions() raise (the
+    server then started with no instructions), and a UTF-16 status file read
+    mid-rewrite (odd length) dropped the health block."""
+    for dec in (vk._decode_any, pv._decode_any):
+        assert dec(b"\xef\xbb\xbfab\xffcd") == "ab�cd"
+        assert dec(b"\xff\xfe" + "ok".encode("utf-16-le") + b"x").startswith("ok")
+        assert dec(b"plain \xe9") == "plain \xe9", "no BOM, not UTF-8: ANSI as before"
+    with _sandbox() as d:
+        common = d / "lib" / "_Common.ahk"
+        raw = common.read_bytes()
+        if not raw.startswith(b"\xef\xbb\xbf"):
+            raw = b"\xef\xbb\xbf" + raw
+        common.write_bytes(raw + b"\n; stray byte \xff here\n")
+        text = vk.server_instructions()
+        assert text and "AutoHotkey v2" in text, text[:200]
+        st = d / "logs" / "master-status.ini"
+        st.write_bytes(b"\xff\xfe" + "[Master]\r\npid=1\r\n".encode("utf-16-le") + b"\x00\xd8")
+        assert vk.read_master_status().get("pid") == "1"
+        assert "master_running" in vk.health()
+
+
+def test_write_back_paths_refuse_bytes_that_are_not_text():
+    """With the lenient decoder, a read-modify-write saved U+FFFD
+    over a byte it couldn't decode — the quarantine rewrote a BOM'd
+    _index.ahk holding 'caf\\xe9' as 'caf\\xef\\xbf\\xbd' for good. Paths that
+    write the text back (the quarantine and its undo, line removals from
+    the bridge map / Snippets / index, macro and module splices) now read
+    strictly and refuse, naming the file, with its bytes untouched; reads
+    that only show text stay lenient."""
+    bad = b"\xef\xbb\xbf; caf\xe9 notes\n"
+    with _sandbox() as d:
+        idx = d / "hotkeys" / "_index.ahk"
+        idx.write_bytes(bad + b'#Include "%A_ScriptDir%\\hotkeys\\ProbeZz.ahk"\n'
+                              b'; #Include "%A_ScriptDir%\\hotkeys\\GoneZz.ahk"\n')
+        before = idx.read_bytes()
+        for fn in (lambda: vk._comment_out_include("hotkeys\\ProbeZz.ahk", "parked"),
+                   lambda: vk._uncomment_include("hotkeys\\GoneZz.ahk"),
+                   lambda: vk._remove_matching_lines(idx, lambda ln: "ProbeZz" in ln)):
+            _raises(fn, "_index.ahk", "aren't valid text", "wasn't changed", exc=vk.VoiceKitError)
+            assert idx.read_bytes() == before, "the file keeps its bytes"
+        assert "caf�" in vk._read_text_any(idx), "a read that only shows text stays lenient"
+        macro = d / "macros" / "ByteProbeZz.ahk"
+        macro.write_bytes(b"\xef\xbb\xbf#Requires AutoHotkey v2.0\n; caf\xe9\nx := 1\n")
+        mb = macro.read_bytes()
+        _raises(lambda: vk.edit_macro("Byte Probe Zz", "x := 1", "x := 2"), "ByteProbeZz.ahk",
+                "aren't valid text", exc=vk.VoiceKitError)
+        assert macro.read_bytes() == mb
+        # No BOM and not UTF-8 is ANSI, as before: read, never refused.
+        ansi = d / "bridge-map.txt"
+        ansi.write_bytes(b"; caf\xe9\nCtrl+Alt+Shift+K|probe|hotkeys\\ProbeZz.ahk|2026-01-01\n")
+        assert vk._remove_matching_lines(ansi, lambda ln: "ProbeZz" in ln) == 1
+        assert "caf\xe9" in vk._read_text_strict(ansi)
 
 
 def test_process_matching_is_scoped_to_this_tree():
@@ -5650,7 +9963,7 @@ def test_live_files_seed_on_first_use_and_defaults_start():
         assert vk.index_modules()["active"] == ["hotkeys\\Snippets.ahk",
                                                 "hotkeys\\RecordMySteps.hotkey.ahk"], vk.index_modules()
         assert vk._snippets_file().exists()
-        names = [e["base"] for e in vk.list_automations()["hotkey_modules"]]
+        names = [_lbase(e) for e in vk.list_automations()["hotkey_modules"]]
         assert not any(n.lower().endswith(".default") for n in names), names
         ok, err = vk.validate_ahk(str(d / "VoiceKit.ahk"))
         assert ok, f"a tree of shipped defaults must start:\n{err}"
@@ -5718,8 +10031,138 @@ def test_every_tool_is_in_the_readme():
     sec = readme[readme.index("## Security"):]
     for t in ("run_ahk_snippet", "stop_module", "update_macro", "edit_macro",
               "edit_hotkey_module", "update_hotkey_module", "run_automation", "press_hotkey",
-              "run_process", "stop_job"):
+              "run_process", "stop_job", "enable_module"):
         assert f"`{t}`" in sec, f"the security section must name immediate-effect tool {t}"
+
+
+def test_tool_list_stays_small():
+    """tools/list is what every session pays for before its first call (97 K
+    characters before the descriptions moved into read_reference guides).
+    Pinned: the total of description + input schema over all tools, a cap
+    per tool, no outputSchema, and annotations on every tool."""
+    import asyncio
+    server = _server_or_none()
+    if server is None:
+        return
+    from fastmcp import Client
+    # About 10% above the sizes measured 2026-11-27 (30,966 description +
+    # schema; 36,013 as listed, annotations included; create_workflow 4,871).
+    TOTAL_CAP = 34_100
+    WIRE_CAP = 39_600
+    TOOL_CAP = {"create_workflow": 5_350}
+    DEFAULT_CAP = 2_800
+
+    async def listing():
+        async with Client(server.mcp) as c:
+            return await c.list_tools()
+
+    tools = asyncio.run(listing())
+    sizes = {t.name: len(t.description or "") + len(json.dumps(t.inputSchema)) for t in tools}
+    total = sum(sizes.values())
+    assert total < TOTAL_CAP, f"tools/list grew to {total} characters (cap {TOTAL_CAP})"
+    wire = sum(len(json.dumps(t.model_dump(exclude_none=True, by_alias=True))) for t in tools)
+    assert wire < WIRE_CAP, f"tools/list as sent grew to {wire} characters (cap {WIRE_CAP})"
+    assert not [t.name for t in tools if t.meta], "no tool carries fastmcp's empty _meta"
+    # The text repeated across tools is said once and named in a few words.
+    blob = json.dumps([t.model_dump(exclude_none=True, by_alias=True) for t in tools])
+    assert blob.count("Capped at") <= 8 and "a larger value is clamped" not in blob
+    assert blob.count("refused unless the user allowed it") == 0
+    over = {n: s for n, s in sizes.items() if s > TOOL_CAP.get(n, DEFAULT_CAP)}
+    assert not over, f"over their cap: {over}"
+    assert not [t.name for t in tools if t.outputSchema], "no tool advertises an outputSchema"
+    assert all(t.annotations is not None for t in tools), "every tool carries annotations"
+    reveal = next(t for t in tools if t.name == "reveal")
+    assert not reveal.annotations.readOnlyHint, "reveal keeps the host's permission prompt"
+
+
+def test_tool_descriptions_keep_first_call_safety_facts():
+    """The short descriptions still carry what a caller must know BEFORE its
+    first call, without reading a guide: what a dry run really does, how a
+    test run answers dialogs, that a loop runs until the user stops it, where
+    an included module writes, how to read a batch's outcome, which step
+    timeouts are capped, what the UIA fingerprint is for, that a real run's
+    failure leaves a popup, and where VoiceKit's health is."""
+    import asyncio
+    server = _server_or_none()
+    if server is None:
+        return
+    from fastmcp import Client
+
+    async def listing():
+        async with Client(server.mcp) as c:
+            return await c.list_tools()
+
+    tools = {t.name: json.dumps(t.model_dump(exclude_none=True, by_alias=True)) for t in
+             asyncio.run(listing())}
+    want = {
+        "run_automation": ("PostMessage/SendMessage", "own COM/DllCall", "VkDryRun()",
+                           "answers its default button", "file pickers are cancelled",
+                           "repeats until the user stops it", "Ctrl+Alt+Shift+X",
+                           "popup on the user's screen", "the macro's own folder",
+                           "exit_code is not success"),
+        "run_ahk_snippet": ("its globals start unset", "A_ScriptDir",
+                            "read_reference('modules')"),
+        "run_workflow_batch": ("never exit_code", "finished: false", "asks_on_screen"),
+        "create_workflow": ("module and waitfile at most 3600",),
+        "dump_uia_tree": ("fingerprint", "not the walk"),
+        "server_info": ("health", "quarantined", "hotkeys or snippets stopped working"),
+        "list_automations": ("health",),
+    }
+    for tool, phrases in want.items():
+        for p in phrases:
+            assert p in tools[tool], f"{tool}'s description must say {p!r}"
+
+
+def test_create_replies_carry_what_the_next_step_needs():
+    """A create reply
+    carries the phrase once, the hash for a first edit and what a run will
+    ask for — no Start Menu or stub paths, no step count echoed back, no
+    fixed 'live now' note. create_workflow says its inputs (a {{Custmer}}
+    typo shows up there at once) and, when there are any, its passwords;
+    a new hotkey module's voice_pairing is the steps the user must do."""
+    with _sandbox(libs=tuple(p.name for p in (REAL_ROOT / "lib").glob("*.ahk"))) as d, \
+            _patched(make_shortcut=lambda *a, **k: None):
+        shutil.copytree(REAL_ROOT / "templates", d / "templates")
+        got = vk.create_workflow("Typo Probe Zz", [
+            ("ask", "Customer", "", ""), ("ask", "Portal password", "", ""),
+            ("text", "Dear {{Custmer}}", "", "")])
+        assert got == {"voice_phrase": "open Typo Probe Zz",
+                       "inputs": ["Customer", "Portal password", "Custmer"],
+                       "secret_inputs": ["Portal password"]}, got
+        plain = vk.create_workflow("Plain Probe Zz", [("wait", "100", "", "")])
+        assert plain == {"voice_phrase": "open Plain Probe Zz", "inputs": []}, plain
+
+        mac = vk.create_launch_macro("Smith Notes Zz", opens="notepad.exe")
+        assert mac == {"voice_phrase": "open Smith Notes Zz",
+                       "source_sha256": vk.read_macro_source("Smith Notes Zz")["source_sha256"]}, mac
+        ai = vk.create_ai_action("Zebra Fix Zz", "Fix the grammar.")
+        assert set(ai) == {"voice_phrase", "source_sha256", "note"} and \
+            "OpenRouter" in ai["note"], ai
+        # update_ai_prompt: the replaced prompt is the undo, and nothing else.
+        assert vk.update_ai_prompt("Zebra Fix Zz", "Fix the spelling.") == \
+            {"previous_prompt": "Fix the grammar."}
+        long_prompt = "Rewrite it. " * 400
+        vk.update_ai_prompt("Zebra Fix Zz", long_prompt)
+        big = vk.update_ai_prompt("Zebra Fix Zz", "Short again.")
+        assert "previous_prompt" not in big and \
+            big["previous_prompt_length"] == len(long_prompt.strip()), big
+
+        mod = vk.create_hotkey_module("James Key Zz", 'TrayTip("x")')
+        steps = mod["voice_pairing"]
+        assert steps[0].startswith('Say "show voice shortcuts"') and \
+            steps[1] == "When I say: James Key Zz" and \
+            steps[2] == f"Action: press keys Ctrl + Alt + Shift + {mod['bridge_key'][-1]}", steps
+        assert sum(len(s) for s in steps) < 300, steps
+        blob = json.dumps([got, plain, mac, ai, mod])
+        assert str(d).replace("\\", "\\\\") not in blob and ".lnk" not in blob, blob
+        snip = vk.create_snippet("/zzsig", "Best, Smith")
+        assert snip == {"abbrev": "/zzsig", "reload_status": "not_running",
+                        "note": snip.get("note")} and "isn't running" in snip["note"], snip
+        (d / "startmenu" / "Plain Probe Zz.lnk").write_bytes(b"x")   # make_shortcut is stubbed
+        gone = vk.delete_automation("Plain Probe Zz", "workflow")
+        assert "workflows\\PlainProbeZz.steps.txt" in gone["removed"] and \
+            "macros\\PlainProbeZz.ahk" in gone["removed"] and \
+            "Start Menu: Plain Probe Zz.lnk" in gone["removed"], gone
 
 
 def test_create_workflow_rollback_restores_the_previous_workflow():
@@ -5736,8 +10179,7 @@ def test_create_workflow_rollback_restores_the_previous_workflow():
     with _sandbox() as d, _patched(make_shortcut=lambda *a, **k: None,
                                    validate_ahk=lambda *a, **k: (True, "")):
         first = vk.create_workflow("Roll Probe Zz", [("wait", "100", "", "")])
-        assert first["replaced"] is False and "reloaded" not in first, first
-        assert "nothing needs reloading" in first["note"], first
+        assert "replaced" not in first and "reload_status" not in first, first
         steps, stub = d / "workflows" / "RollProbeZz.steps.txt", d / "macros" / "RollProbeZz.ahk"
         # Hand-touched bytes (CRLF, no BOM): the restore must be byte-exact.
         steps.write_bytes(b"; mine\r\nwait|250||\r\n")
@@ -5825,7 +10267,8 @@ def test_create_workflow_owns_every_step_guard():
             ("capture", "Inv", "echo hi", ""), ("capture", "Inv2", "echo {{Inv}}", "1.5"),
             ("fill", "w", "Amount#2", "{{Inv2}}"), ("fill", "w", "Memo", ""),
             ("fill", "w", 'after "Deductions" > "Insurance"#2', "{{Inv}}")])
-        assert got["step_count"] == 11
+        # Every {{Name}} is defined by a capture step, so a run asks nothing.
+        assert got["inputs"] == [] and "step_count" not in got, got
 
 
 def test_isolated_create_load_checks_the_body():
@@ -5856,7 +10299,8 @@ def test_isolated_create_load_checks_the_body():
         except vk.VoiceKitError:
             pass
         assert [f.read_bytes() for f in files] == before, "a failed replace changes nothing"
-        assert not vk._module_backup_file("BodyProbeZz").exists(), \
+        assert not vk._module_backup_file("BodyProbeZz").exists() and \
+            not vk._version_files("module-backups", "BodyProbeZz"), \
             "a failed replace banks nothing"
 
 
@@ -5897,7 +10341,7 @@ def test_inprocess_clash_is_rolled_back_not_reported_live():
         # (2) A working module updated into a function clash: the previous
         #     bytes come back and it is switched back on.
         made = vk.create_hotkey_module("Clash Upd Zz", 'MsgBox("ok")', isolate=False, key="Q")
-        assert made["reloaded"] is True and "live now" in made["note"], made
+        assert made["reload_status"] == "reloaded", made
         mod = d / "hotkeys" / "ClashUpdZz.ahk"
         before = mod.read_bytes()
         src = vk.read_hotkey_module("Clash Upd Zz")["body"]
@@ -5910,7 +10354,8 @@ def test_inprocess_clash_is_rolled_back_not_reported_live():
         assert mod.read_bytes() == before, "the previous version must come back byte for byte"
         assert "hotkeys\\ClashUpdZz.ahk" in vk.index_modules()["active"], \
             "a module that was live before must be switched back on"
-        assert not vk._module_backup_file("ClashUpdZz").exists(), "a rolled-back update banks nothing"
+        assert not vk._module_backup_file("ClashUpdZz").exists() and \
+            not vk._version_files("module-backups", "ClashUpdZz"), "a rolled-back update banks nothing"
         assert vk.validate_ahk(str(d / "VoiceKit.ahk"))[0], "the sandbox master must load again"
 
 
@@ -6141,7 +10586,7 @@ def test_rollbacks_and_backups_are_byte_exact():
                 assert mac.read_bytes() == raw, "a raising load check must still roll back"
 
         got = vk.update_macro("Bytes Probe Zz", '#Requires AutoHotkey v2.0\nTrayTip("new")\n')
-        assert Path(got["previous_source_backup"]).read_bytes() == raw, \
+        assert vk._version_files("macro-backups", "BytesProbeZz")[0][2].read_bytes() == raw, \
             "the banked version must be the raw previous bytes"
         assert vk.read_macro_source("Bytes Probe Zz", previous=True)["source"] == \
             raw.decode("utf-8")
@@ -6173,7 +10618,7 @@ def test_batch_refuses_while_a_loop_runs_and_uses_its_own_file():
                   "cmd": f'"{vk.AHK_EXE}" "C:\\Elsewhere\\lib\\LoopRunner.ahk" X'}]
         launched: list = []
 
-        def fake_launch(cmd, launched_as, file, wait, cwd=None, tokens=()):
+        def fake_launch(cmd, launched_as, file, wait, cwd=None, tokens=(), **_run):
             launched.append(cmd)
             return {"launched": launched_as, "file": file, "finished": False, "note": ""}
         with _patched(_ahk_processes=lambda: other, _launch_and_report=fake_launch):
@@ -6398,8 +10843,9 @@ def test_run_automation_test_mode_is_quiet():
         with _DialogWatch("Zz") as watch:
             r = vk.run_automation("Quiet Probe Zz", test=True, args=[str(fixture)])
         assert not watch.seen, f"a test run showed a dialog: {watch.seen}"
-        assert r["test"] is True and r["exit_code"] == 3 and r["ok"] is False, r
-        assert r["timed_out"] is False and not r["killed"], r
+        # No echoes or empties: no test=True, no false timed_out, no empty killed.
+        assert "test" not in r and r["exit_code"] == 3 and r["ok"] is False, r
+        assert "timed_out" not in r and "killed" not in r, r
         assert r["result"] == ["Yes", 'multi\nline "q" \\ tab\t end', 1,
                                [1, "two", {"k": "v"}], "Cancel|", str(fixture)], r["result"]
         kinds = [(x["kind"], x.get("returned", "")) for x in r["dialogs"]]
@@ -6411,7 +10857,8 @@ def test_run_automation_test_mode_is_quiet():
         assert len(r["warnings"]) == 1 and "never execute" in r["warnings"][0], r["warnings"]
         ue = r["uncaught_error"]
         assert ue["type"] == "UnsetItemError" and ue["extra"] == "missing key" \
-            and isinstance(ue["line"], int) and ue["file"].endswith("QuietProbeZz.ahk"), ue
+            and isinstance(ue["line"], int) and "file" not in ue, ue
+        assert r["file"].endswith("QuietProbeZz.ahk"), "the script's file is said once, at the top"
         assert "no error dialog" in r["note"], r["note"]
         assert "load_errors" not in r, r
         assert not (d / "logs" / "errors.log").exists(), \
@@ -6471,32 +10918,563 @@ def test_run_automation_test_mode_stderr_ansi_and_handled_errors():
 
 
 def test_run_automation_result_channel_without_test_mode():
-    """Any run run_automation WAITS on gets the result channel and a stdout:
+    """Any run run_automation launches gets the result channel and a stdout:
     VkResult values (one with a newline) and FileAppend(x, "*") come back
-    without test=True; VkTestMode() is false there. Fire-and-forget launches
-    exactly as before — nothing redirected, no run folder."""
+    without test=True; VkTestMode() is false there. Since the run records
+    (2026-12-23) a fire-and-forget launch gets the same channel — all three
+    std handles given (none inherited from the server: the MCP pipe), the
+    run's variables set, its result file in its record's folder — and a
+    job_id that read_job reads its values and stdout from once it ends. A
+    waited run that finished keeps only meta + exit: the reply carried the
+    rest."""
+    import types
     with _sandbox(libs=_TEST_LIBS) as d, _patched(RUNS_ROOT=None):
         vk.RUNS_ROOT = d / "runs"
         vk.create_launch_macro("Result Probe Zz", ahk_body=(
-            'VkResult("a`nb")\nVkResult(VkTestMode())\nFileAppend("out", "*", "UTF-8")\n'))
+            'VkResult("a`nb")\nVkResult(VkTestMode())\nFileAppend("out", "*", "UTF-8")\n'
+            'VkStatus("Page 3 of 7")\n'))
         r = vk.run_automation("Result Probe Zz", wait_seconds=20)
         assert r.get("finished") and r["exit_code"] == 0, r
         assert r["result"] == ["a\nb", 0] and r["stdout"] == "out", r
-        assert "test" not in r and "dialogs" not in r, r
+        assert "test" not in r and "dialogs" not in r and "job_id" not in r, r
+        # The last VkStatus line is in a finished run's reply, and its record
+        # keeps it once status.txt is gone (review 2026-12-23: both lost).
+        assert r["status"]["text"] == "Page 3 of 7", r
+        recs = vk.read_job()["jobs"]
+        assert len(recs) == 1 and recs[0]["kind"] == "automation", recs
+        assert recs[0]["state"] == "exited" and recs[0]["mode"] == "run", recs
+        kept = sorted(p.name for p in (d / "jobs" / recs[0]["job_id"]).iterdir())
+        assert kept == ["exit.json", "meta.json"], kept
+        assert vk.read_job(recs[0]["job_id"])["status"]["text"] == "Page 3 of 7"
+        # Status text and alert titles are capped (they were unbounded).
+        vk.create_launch_macro("Long Status Zz", ahk_body=(
+            's := ""\nLoop 3000\n    s .= "x"\nVkStatus(s)\nVkAlert("t", s)\nExitApp(1)\n'))
+        g = vk.run_automation("Long Status Zz", wait_seconds=20)
+        assert g["finished"] and g["exit_code"] == 1, g
+        assert g["status"]["text"] == "x" * vk.ALERT_TEXT_CAP + " ...", len(g["status"]["text"])
+        assert g["alerts"][0]["title"] == "x" * vk._DIALOG_TEXT_CAP + " ...", g["alerts"]
         launched: list = []
+        real = subprocess.Popen
 
-        class _P:
-            pid = 0
-
-        def fake_popen(cmd, **kw):
+        def spy(cmd, **kw):
             launched.append(kw)
-            return _P()
-        with _patched(subprocess=type("S", (), {"Popen": staticmethod(fake_popen),
-                                                "DEVNULL": subprocess.DEVNULL,
-                                                "TimeoutExpired": subprocess.TimeoutExpired})):
+            return real(cmd, **kw)
+        fake = types.SimpleNamespace(**{k: getattr(subprocess, k) for k in dir(subprocess)
+                                        if not k.startswith("__")})
+        fake.Popen = spy
+        with _patched(subprocess=fake):
             r = vk.run_automation("Result Probe Zz")
-        assert launched == [{"cwd": str(d / "macros")}], launched
-        assert "result" not in r and r["finished"] is False, r
+        jid = r["job_id"]
+        assert r["finished"] is False and "result" not in r and f"read_job('{jid}')" in r["note"], r
+        kw = launched[0]
+        assert kw["cwd"] == str(d / "macros") and kw["stdin"] is subprocess.DEVNULL, kw
+        assert kw["stdout"] is not None and kw["stderr"] is not None, kw
+        assert kw["env"]["VOICEKIT_RESULT_FILE"] == str(d / "jobs" / jid / "result.txt"), kw["env"]
+        assert os.path.normcase(kw["env"]["VOICEKIT_RUN_SCRIPT"]) == \
+            os.path.normcase(str(d / "macros" / "ResultProbeZz.ahk")), kw["env"]
+        st = _poll(lambda: (lambda s: s if s["state"] != "running" else None)(vk.read_job(jid)))
+        assert st and st["state"] == "exited" and st["exit_code"] == 0, st
+        assert st["result"] == ["a\nb", 0] and st["stdout_tail"] == "out", st
+        assert st["name"] == "Result Probe Zz" and "stderr_tail" not in st, st
+        log = (d / "logs" / "created.log").read_text(encoding="utf-8-sig")
+        assert f"| mcp run | Result Probe Zz | run | {jid}" in log, log
+
+
+def test_a_run_left_on_a_dialog_says_so():
+    """B1-B4 (2026-12-23): a real run whose wait ends while it sits on a box
+    says so — `dialog` (title, text, kind), its VkStatus line as `status`,
+    its VkAlert messages as `alerts` (shown nowhere on an MCP run) and a
+    job_id — and read_job says the same while it runs; stop_job ends it. A
+    workflow stuck on its failure popup carries `run` (what failed) and the
+    popup with its text withheld (WfRunFail's detail is local-only)."""
+    with _sandbox(libs=_TEST_WF_LIBS) as d, _patched(RUNS_ROOT=None):
+        vk.RUNS_ROOT = d / "runs"
+        vk.create_launch_macro("Dialog Probe Zz", ahk_body=(
+            'VkStatus("Page 3 of 7")\nVkAlert("Smith totals checked", "Zz Alert")\n'
+            'MsgBox("Smith totals", "Zz Probe Box")\n'))
+        r = vk.run_automation("Dialog Probe Zz", wait_seconds=4)
+        jid = r.get("job_id", "")
+        try:
+            assert r["finished"] is False and jid, r
+            assert r["dialog"]["title"] == "Zz Probe Box" and r["dialog"]["kind"] == "message", r
+            assert r["dialog"]["text"] == "Smith totals" and "pid" not in r["dialog"], r["dialog"]
+            assert r["status"]["text"] == "Page 3 of 7" and "when" in r["status"], r
+            assert r["alerts"] == [{"title": "Zz Alert", "text": "Smith totals checked"}], r
+            assert "waiting on a dialog ('Zz Probe Box')" in r["note"], r["note"]
+            assert f"stop_job('{jid}')" in r["note"] and "left running" in r["note"], r["note"]
+            st = vk.read_job(jid)
+            assert st["state"] == "running" and st["dialog"]["title"] == "Zz Probe Box", st
+            assert st["status"]["text"] == "Page 3 of 7" and st["alerts"] == r["alerts"], st
+            assert [x["job_id"] for x in vk.list_running().get("runs", [])] == [jid]
+            s = vk.stop_job(jid)
+            assert s["stopped"] and r["still_running"][0]["pid"] in [k["pid"] for k in s["killed"]], s
+            assert not _gone_within([p["pid"] for p in r["still_running"]]), s
+            st = vk.read_job(jid)
+            assert st["state"] == "stopped" and "dialog" not in st, st
+            assert st["status"]["text"] == "Page 3 of 7", "the record keeps how far it got"
+        finally:
+            for p in r.get("still_running", []):
+                _reap(p["pid"])
+        # A workflow on its failure popup: `run` says what failed; the text is withheld.
+        vk.create_workflow("Wf Popup Zz", [("capture", "Out", "cmd /c exit 3", "10")])
+        r = vk.run_automation("Wf Popup Zz", wait_seconds=6)
+        try:
+            assert r["finished"] is False and r["job_id"], r
+            assert r["ok"] is False and r["run"]["failed_step"] == 1, r
+            assert r["dialog"]["title"] == "VoiceKit workflow", r
+            assert r["dialog"]["text"].startswith("(withheld"), r["dialog"]
+            st = vk.read_job(r["job_id"])
+            assert st["run"]["outcome"] == "failed" and st["dialog"]["text"].startswith("(withheld")
+            assert vk.stop_job(r["job_id"])["stopped"]
+        finally:
+            for p in r.get("still_running", []):
+                _reap(p["pid"])
+
+
+def test_stop_job_ends_a_run_it_launched_and_nothing_else():
+    """B4: stop_job on a run record ends THAT process (pid + creation time)
+    and the AutoHotkey scripts it started; any other program it started is
+    left running and reported (left_running). grace_s first posts WM_CLOSE
+    to the script's main window, so its OnExit runs (measured here). A
+    record whose pid now belongs to another process is never acted on, and
+    Workflow Studio is refused."""
+    import sys
+    with _sandbox(libs=_TEST_LIBS) as d:
+        child = d / "child.ahk"
+        child.write_text("#Requires AutoHotkey v2.0\n#SingleInstance Off\nPersistent\n"
+                         "Sleep(60000)\n", encoding="utf-8")
+        marker = d / "onexit.txt"
+        py = sys.executable
+        vk.create_launch_macro("Stop Probe Zz", ahk_body=(
+            f'OnExit((why, *) => FileAppend(why, "{marker}"))\n'
+            f'Run(\'"\' A_AhkPath \'" "{child}"\', , , &apid)\n'
+            f'Run(\'"{py}" -c "import time; time.sleep(60)"\', , "Hide", &ppid)\n'
+            'VkResult(apid)\nVkResult(ppid)\nSleep(60000)\n'))
+        r = vk.run_automation("Stop Probe Zz")
+        jid = r["job_id"]
+        pids: list = []
+        try:
+            st = _poll(lambda: (lambda s: s if len(s.get("result", [])) == 2 else None)(
+                vk.read_job(jid)), 15)
+            assert st, vk.read_job(jid)
+            apid, ppid = st["result"]
+            pids = [st["pid"], apid, ppid]
+            s = vk.stop_job(jid, grace_s=5)
+            assert s["stopped"] and s.get("closed") is True, s
+            assert _poll(lambda: marker.exists(), 5), "WM_CLOSE ran the macro's OnExit"
+            assert marker.read_text(encoding="utf-8-sig").strip() == "Close"
+            pids += [p["pid"] for p in s.get("left_running", [])]
+            assert [k["pid"] for k in s["killed"]] == [apid], s
+            # (a venv's python.exe starts the base python: both are left)
+            left = [p["pid"] for p in s["left_running"]]
+            assert ppid in left and _alive(ppid), s
+            assert all(p["image"].lower() == "python.exe" for p in s["left_running"]), s
+            assert not _gone_within([st["pid"], apid]), s
+            rec = vk.read_job(jid)
+            assert rec["state"] == "stopped" and rec["left_running"] == s["left_running"], rec
+            assert vk.stop_job(jid)["stopped"] is False, "a second stop has nothing to stop"
+            log = (d / "logs" / "created.log").read_text(encoding="utf-8-sig")
+            assert f"| stop run | Stop Probe Zz | {jid} | closed | left {len(left)}" in log, log
+        finally:
+            _reap(*pids)
+        # A recycled pid: the record's creation time doesn't match the live
+        # process that has its pid now, so nothing is touched.
+        other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            fake = d / "jobs" / "j20260101-000000-abcd"
+            fake.mkdir(parents=True)
+            fake_meta = {"kind": "automation", "name": "Old Zz", "file": str(d / "macros" / "X.ahk"),
+                         "pid": other.pid, "created": vk._process_created(other.pid) + 1}
+            (fake / "meta.json").write_text(json.dumps(fake_meta), encoding="utf-8")
+            s = vk.stop_job(fake.name)
+            assert s["stopped"] is False and other.poll() is None, s
+            fake_meta.update(file=str(d / "macros" / "WorkflowStudio.ahk"),
+                             created=vk._process_created(other.pid))
+            (fake / "meta.json").write_text(json.dumps(fake_meta), encoding="utf-8")
+            _raises(lambda: vk.stop_job(fake.name), "Workflow Studio", exc=vk.VoiceKitError)
+            assert other.poll() is None
+        finally:
+            _reap(other.pid)
+            shutil.rmtree(fake, ignore_errors=True)
+        # Only the run's OWN AutoHotkey scripts are ended (review 2026-12-23:
+        # Home's Edit starts the Studio as Home's child, a reload from Home
+        # starts the master as its child, and stopping the run killed them).
+        # Fake scripts of those names, wherever they sit in the tree, are
+        # left running with a reason, and what they started is not walked;
+        # a loop of another workflow too; a command line that can't be read
+        # is unknown, so it is left; the run's own child is ended.
+        fakes = d / "fakeapps"
+        fakes.mkdir()
+        hold = "#Requires AutoHotkey v2.0\n#SingleInstance Off\nPersistent\nSleep(60000)\n"
+        for n in ("WorkflowStudio.ahk", "VoiceKit.ahk", "Watchdog.ahk", "LoopRunner.ahk",
+                  "OwnZz.ahk", "OwnUnreadZz.ahk", "GrandZz.ahk"):
+            (fakes / n).write_text(hold, encoding="utf-8")
+        (fakes / "VoiceKitHome.ahk").write_text(
+            "#Requires AutoHotkey v2.0\n#SingleInstance Off\n"
+            f'Run(\'"\' A_AhkPath \'" "{fakes}\\GrandZz.ahk"\', , , &g)\n'
+            f'FileAppend(g, "{fakes}\\grand.pid")\nPersistent\nSleep(60000)\n', encoding="utf-8")
+
+        def runs(script, args=""):
+            return (f'Run(\'"\' A_AhkPath \'" "{fakes}\\{script}"{args}\', , , &p)\n'
+                    'VkResult(p)\n')
+        vk.create_launch_macro("Tree Probe Zz", ahk_body=(
+            runs("WorkflowStudio.ahk") + runs("VoiceKit.ahk") + runs("Watchdog.ahk")
+            + runs("VoiceKitHome.ahk") + runs("LoopRunner.ahk", ' "OtherWorkflowZz"')
+            + runs("OwnZz.ahk") + runs("OwnUnreadZz.ahk") + "Sleep(60000)\n"))
+        r = vk.run_automation("Tree Probe Zz")
+        jid = r["job_id"]
+        pids = []
+        try:
+            st = _poll(lambda: (lambda s: s if len(s.get("result", [])) == 7 and
+                                (fakes / "grand.pid").exists() else None)(vk.read_job(jid)), 20)
+            assert st, vk.read_job(jid)
+            studio, master, dog, home, loop, own, unread = st["result"]
+            grand = int((fakes / "grand.pid").read_text(encoding="utf-8-sig"))
+            pids = [st["pid"], studio, master, dog, home, loop, own, unread, grand]
+            real_scan = vk._cim_processes
+
+            def scan(*a, **kw):                  # one command line Windows didn't give
+                rows = real_scan(*a, **kw)
+                for row in rows:
+                    if row["pid"] == unread:
+                        row["cmd"] = ""
+                return rows
+            with _patched(_cim_processes=scan):
+                s = vk.stop_job(jid)
+            assert s["stopped"] and sorted(k["pid"] for k in s["killed"]) == sorted(
+                [st["pid"], own]), s
+            why = {p["pid"]: p.get("reason") for p in s["left_running"]}
+            for p in (studio, master, dog, home):
+                assert why.get(p) == vk._STOP_KEEP_VK and _alive(p), (p, s)
+            assert why.get(loop) == vk._STOP_KEEP_OTHER and _alive(loop), s
+            assert why.get(unread) == vk._STOP_KEEP_UNKNOWN and _alive(unread), s
+            assert grand not in why and _alive(grand), "what Home started is Home's, not walked"
+            assert "left_running says why" in s["note"], s["note"]
+            assert not _gone_within([st["pid"], own]), s
+        finally:
+            _reap(*pids)
+        # Another run's process is that run's (by pid + start time), and a
+        # loop runner of the run's OWN workflow is the run's.
+        row = {"pid": 4242, "started": "20261223100000", "cmd": f'"x.exe" "{fakes}\\OwnZz.ahk"'}
+        assert vk._stop_keep_reason(row, "", {(4242, "20261223100000")}) == vk._STOP_KEEP_OTHER
+        assert vk._stop_keep_reason(row, "", set()) == ""
+        row["cmd"] = f'"x.exe" /ErrorStdOut=UTF-8 /include "{fakes}\\a.ahk" "{fakes}\\LoopRunner.ahk" "Mine" "" "handover"'
+        assert vk._stop_keep_reason(row, "Mine", set()) == ""
+        assert vk._stop_keep_reason(row, "Other", set()) == vk._STOP_KEEP_OTHER
+        # A run whose own process can't be ended is never recorded 'stopped'
+        # (review 2026-12-23: it said stopped: true and wrote 'stopped', so a
+        # restarted server read a live run as finished).
+        vk.create_launch_macro("Stuck Probe Zz", ahk_body="Sleep(60000)\n")
+        r = vk.run_automation("Stuck Probe Zz")
+        jid = r["job_id"]
+        root = vk._JOBS[jid]["proc"].pid
+        try:
+            with _patched(_end_exact_process=lambda *a, **kw: False):
+                s = vk.stop_job(jid)
+            assert s["stopped"] is False and s["state"] == "running", s
+            assert s["still_running"][0]["pid"] == root and _alive(root), s
+            assert not (d / "jobs" / jid / "exit.json").exists(), "no 'stopped' over a live run"
+            assert vk.read_job(jid)["state"] == "running"
+            assert vk.stop_job(jid)["stopped"] is True and not _gone_within([root])
+        finally:
+            _reap(root)
+
+
+def test_a_real_run_is_in_no_job_and_outlives_its_call():
+    """A user's automation run is a plain process, never in a Windows job
+    object (IsProcessInJob false — a _ProcTree would end it with the call),
+    and it keeps running when the call's wait times out or the request is
+    cancelled (review 2026-12-23: only the Popen arguments were checked)."""
+    import ctypes
+
+    def in_job(pid):
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.OpenProcess.restype = ctypes.c_void_p
+        h = k.OpenProcess(0x1000, False, pid)            # PROCESS_QUERY_LIMITED_INFORMATION
+        assert h, f"can't open {pid}"
+        res = ctypes.c_int()
+        try:
+            assert k.IsProcessInJob(ctypes.c_void_p(h), None, ctypes.byref(res))
+        finally:
+            k.CloseHandle(ctypes.c_void_p(h))
+        return bool(res.value)
+    with _sandbox(libs=_TEST_LIBS):
+        vk.create_launch_macro("Outlive Probe Zz", ahk_body="Sleep(60000)\n")
+        # Two macros: a second start of the same one replaces the first
+        # (#SingleInstance Force in the generated header).
+        vk.create_launch_macro("Outlive Cancel Zz", ahk_body="Sleep(60000)\n")
+        pids = []
+        try:
+            r = vk.run_automation("Outlive Probe Zz", wait_seconds=2)
+            assert r["finished"] is False, r
+            root = vk._JOBS[r["job_id"]]["proc"].pid
+            pids.append(root)
+            assert in_job(root) is False, "a real run is in a job object"
+            assert _alive(root), "the wait timed out and it kept running"
+            req = ("outlive-probe", 1)
+            tok = vk.CURRENT_REQUEST.set(req)
+            try:
+                c = vk.run_automation("Outlive Cancel Zz")
+                pids.append(vk._JOBS[c["job_id"]]["proc"].pid)
+                vk.kill_request(req)
+            finally:
+                vk.CURRENT_REQUEST.reset(tok)
+                vk.request_done(req)
+            time.sleep(1)
+            assert _alive(pids[1]) and in_job(pids[1]) is False, "a cancel ended a real run"
+            assert _alive(pids[0]), "the timed-out run still runs"
+            for j in (r["job_id"], c["job_id"]):
+                assert vk.stop_job(j)["stopped"]
+        finally:
+            _reap(*pids)
+
+
+def test_background_test_run_and_snippet_report_through_read_job():
+    """B5: run_automation(test/dry_run, background=True) returns a job_id at
+    once; read_job, once it has ended, returns the SAME report a foreground
+    run gives (dialogs, result, ok), made once (report.json) — its logs then
+    go; the lifetime ends it. background without test is refused. And
+    run_ahk_snippet(background=True): Out() lines while it runs
+    (output_tail), the snippet's report once it ends. C2: a generated body's
+    placeholder now ends in VkFinish — logged like a MsgBox under test."""
+    with _sandbox(libs=_TEST_LIBS) as d, _patched(RUNS_ROOT=None):
+        vk.RUNS_ROOT = d / "runs"
+        vk.create_launch_macro("Bg Probe Zz", ahk_body=(
+            'VkStatus("half")\nMsgBox("hi", "Zz T")\nVkResult(42)\n'))
+        fg = vk.run_automation("Bg Probe Zz", test=True)
+        assert fg["ok"] and fg["status"]["text"] == "half", fg
+        r = vk.run_automation("Bg Probe Zz", test=True, background=True)
+        jid = r["job_id"]
+        assert "dialogs" not in r and r["lifetime_s"] == vk.BACKGROUND_TEST_LIFETIME_S, r
+        st = _poll(lambda: (lambda s: s if s["state"] != "running" else None)(vk.read_job(jid)), 30)
+        assert st and st["state"] == "exited" and st["ok"] is True, st
+        assert st["dialogs"] == fg["dialogs"] and st["result"] == fg["result"] == [42], (st, fg)
+        folder = d / "jobs" / jid
+        assert (folder / "report.json").exists() and not (folder / "test-log.txt").exists()
+        again = vk.read_job(jid)
+        assert again["dialogs"] == st["dialogs"], "the report reads back the same"
+        _raises(lambda: vk.run_automation("Bg Probe Zz", background=True),
+                "background=True is for test", exc=vk.VoiceKitError)
+        # The lifetime (wait_seconds) ends a background test run.
+        vk.create_launch_macro("Bg Slow Zz", ahk_body="Sleep(60000)\n")
+        k = vk.run_automation("Bg Slow Zz", test=True, background=True, wait_seconds=2)
+        st = _poll(lambda: (lambda s: s if s["state"] != "running" else None)(
+            vk.read_job(k["job_id"])), 20)
+        assert st["state"] == "killed" and st["ok"] is False and st["timed_out"] is True, st
+        assert not _gone_within([k["pid"]]), st
+    # A background snippet (its prelude includes Browser, UIA, Clip, ExplorerSel).
+    with _sandbox(libs=("_Common.ahk", "Browser.ahk", "UIA.ahk", "Clip.ahk", "ExplorerSel.ahk")) as d:
+        s = vk.run_ahk_snippet('Out("a")\nSleep(2500)\nOut("b")', timeout_s=30, background=True)
+        sid = s["job_id"]
+        mid = _poll(lambda: (lambda x: x if "a" in x.get("output_tail", "") or
+                             x["state"] != "running" else None)(vk.read_job(sid)), 10)
+        assert mid, vk.read_job(sid)
+        st = _poll(lambda: (lambda x: x if x["state"] != "running" else None)(vk.read_job(sid)), 20)
+        assert st["output"] == "a\nb" and st["exit_code"] == 0 and "errors" not in st, st
+        assert not (d / "jobs" / sid / "snippet.ahk").exists(), "its code goes with the report"
+        bad = vk.run_ahk_snippet('x := 1\ny := (', background=True)
+        st = _poll(lambda: (lambda x: x if x["state"] != "running" else None)(
+            vk.read_job(bad["job_id"])), 20)
+        assert st["exit_code"] == 2 and "snippet line" in st["errors"], st
+        # Its finished report keeps included_module, as a foreground run's
+        # does (review 2026-12-23: the background report dropped it).
+        vk.create_launch_macro("Inc Bg Zz", ahk_body="IncBgZz() => 7\n")
+        inc = vk.run_ahk_snippet("Out(IncBgZz())", background=True, include_module="Inc Bg Zz")
+        assert inc.get("included_module"), inc
+        st = _poll(lambda: (lambda x: x if x["state"] != "running" else None)(
+            vk.read_job(inc["job_id"])), 20)
+        assert st["output"] == "7" and st["included_module"] == inc["included_module"], st
+        # A report is made only from a complete exit record: read in the
+        # instant between the exit and the watcher's exit.json (widened here
+        # past read_job's own short wait), the job is 'exiting' with no
+        # report, never a cached exit_code None (review 2026-12-23).
+        real_watch = vk._watch_job
+
+        def slow_watch(jid, entry):
+            time.sleep(4)
+            real_watch(jid, entry)
+        with _patched(_watch_job=slow_watch):
+            q = vk.run_ahk_snippet('Out("quick")', background=True)
+        assert _poll(lambda: vk._JOBS[q["job_id"]]["tree"].proc.poll() is not None, 10)
+        st = vk.read_job(q["job_id"])
+        assert st["state"] == "exiting" and st["exit_code"] is None and "output" not in st, st
+        assert not (d / "jobs" / q["job_id"] / "report.json").exists()
+        st = _poll(lambda: (lambda x: x if x["state"] == "exited" else None)(
+            vk.read_job(q["job_id"])), 15)
+        assert st and st["exit_code"] == 0 and st["output"] == "quick", st
+    with _sandbox(libs=_TEST_LIBS) as d:
+        # C2: the placeholder body of a module with no code ends in VkFinish.
+        vk.create_hotkey_module("Zz Placeholder", isolate=True)
+        body = (d / "hotkeys" / "bodies" / "ZzPlaceholder.body.ahk").read_text(encoding="utf-8-sig")
+        assert "VkFinish(\"'Zz Placeholder' is wired up!" in body and "MsgBox(" not in body
+        t = vk.run_automation("Zz Placeholder", test=True)
+        assert t["exit_code"] == 0 and t["ok"], t
+        assert t["dialogs"][0]["text"].startswith("'Zz Placeholder' is wired up"), t["dialogs"]
+
+
+def test_background_job_keeps_the_pc_awake():
+    """B9: a background job's watcher thread asks Windows to keep the PC
+    awake (ES_CONTINUOUS | ES_SYSTEM_REQUIRED — the call returns nonzero,
+    measured here) and clears it when the job ends; the start reply says so
+    once. A foreground run_process and a user's automation run never hold
+    it."""
+    import sys
+    import threading
+    calls: list = []
+    real = vk._set_exec_state
+
+    def rec(flags):
+        got = real(flags)
+        calls.append((flags, threading.current_thread().name, got))
+        return got
+    with _jobs_sandbox(), _patched(_set_exec_state=rec):
+        vk.run_process(sys.executable, ["-c", "pass"])
+        assert calls == [], "a foreground run holds nothing"
+        j = vk.run_process(sys.executable, ["-c", "import time; time.sleep(1)"], background=True)
+        assert "doesn't go to sleep on its own" in j["note"], j["note"]
+        assert _poll(lambda: len(calls) >= 2, 15), calls
+        thread = f"voicekit-job-{j['job_id']}"
+        assert [c[0] for c in calls] == [0x80000001, 0x80000000], calls
+        assert all(c[1] == thread for c in calls), calls
+        assert calls[0][2] != 0, "SetThreadExecutionState answered 0 (failed)"
+        # The hold is the MAIN program's: released when it exits, while what
+        # it left running still runs (review 2026-12-23: a leftover held the
+        # PC awake for as long as it lived). A no-limit job says once that
+        # the PC stays awake until it ends or stop_job.
+        calls.clear()
+        left = vk.run_process(sys.executable, ["-c", (
+            "import subprocess, sys; subprocess.Popen([sys.executable, '-c', "
+            "'import time; time.sleep(30)'])")], background=True, timeout_s=0)
+        try:
+            assert "until it ends or stop_job" in left["note"], left["note"]
+            assert _poll(lambda: len(calls) >= 2, 15), calls
+            assert [c[0] for c in calls] == [0x80000001, 0x80000000], calls
+            tree = vk._JOBS[left["job_id"]]["tree"]
+            assert tree.proc.poll() is not None and tree.processes(), \
+                "released while the leftover still runs"
+        finally:
+            vk.stop_job(left["job_id"])
+
+
+def test_prune_keeps_process_jobs_and_run_records_apart():
+    """Run records (automation / test_run / snippet) and process jobs are
+    kept apart: at most JOB_KEEP_MAX process jobs and RUN_KEEP_MAX records,
+    so a session of runs never prunes a background job away."""
+    with _jobs_sandbox() as root:
+        def mk(name, kind):
+            p = root / name
+            p.mkdir()
+            meta = {"pid": 0} if kind == "process" else {"pid": 0, "kind": kind}
+            (p / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+            (p / "exit.json").write_text(json.dumps({"state": "exited"}), encoding="utf-8")
+        for i in range(3):
+            mk(f"j20250101-0000{i:02d}-aaaa", "process")
+        for i in range(vk.RUN_KEEP_MAX + 5):
+            mk(f"j20250102-{i:06d}-bbbb", "automation" if i % 2 else "test_run")
+        vk._prune_jobs()
+        ids = vk._job_ids()
+        procs = [j for j in ids if j.endswith("aaaa")]
+        runs = [j for j in ids if j.endswith("bbbb")]
+        assert len(procs) == 3 and len(runs) == vk.RUN_KEEP_MAX, (len(procs), len(runs))
+        assert "j20250102-000000-bbbb" not in runs, "the oldest records go first"
+
+
+def test_activity_log_names_what_happened():
+    """B8: created.log says what happened in words that can't be misread —
+    a macro's creation is 'macro |' (it used to be 'launch |', which read as
+    'it was launched'), a delete 'deleted macro |', an edit 'hotkey edited'
+    — and every change of code ends 'old12 -> new12', the first 12 hex of
+    the hashes the read tools return, so one edit is told from another."""
+    with _sandbox(libs=_TEST_LIBS) as d:
+        vk.create_launch_macro("Log Probe Zz", ahk_body="x := 1\n")
+        made = vk.create_hotkey_module("Log Key Zz", ahk_body="y := 1\n", isolate=True)
+        ed = vk.edit_hotkey_module("Log Key Zz", "y := 1", "y := 2")
+        again = vk.create_hotkey_module("Log Key Zz", ahk_body="y := 3\n", isolate=True)
+        vk.delete_automation("Log Probe Zz", "launch_macro")
+        log = (d / "logs" / "created.log").read_text(encoding="utf-8-sig")
+        assert "| macro | Log Probe Zz | macros\\LogProbeZz.ahk\n" in log, log
+        assert "| launch |" not in log and "| deleted macro | LogProbeZz\n" in log, log
+        old, new = made["body_sha256"][:12], ed["body_sha256"][:12]
+        assert f"| hotkey edited | Log Key Zz | LogKeyZz.body.ahk | {old} -> {new}\n" in log, log
+        assert f"| replaced {new} -> {again['body_sha256'][:12]}\n" in log, log
+
+
+def test_created_log_macro_line_matches_new_automation():
+    """B8's 'macro |' line is written on two sides: New Automation's Open
+    Something save path (macros\\NewAutomation.ahk, its Log(root, ...) line
+    lifted and run in a child with the same values) and create_launch_macro
+    (opens=...). The two lines are the same, character for character
+    (review 2026-12-23: only the Python side was pinned)."""
+    src = (REAL_ROOT / "macros" / "NewAutomation.ahk").read_text(encoding="utf-8-sig")
+    hits = re.findall(r'^\s*(Log\(root, "macro \| ".*\))\s*$', src, re.M)
+    assert len(hits) == 1, hits
+    target = "https://example.com/zz"
+    with _sandbox(libs=_TEST_LIBS) as d:
+        vk.create_launch_macro("Log Opens Zz", opens=target)
+        log = (d / "logs" / "created.log").read_text(encoding="utf-8-sig")
+        py = [ln.split(" | ", 1)[1] for ln in log.splitlines() if " | macro | " in ln]
+        assert len(py) == 1, log
+        out = d / "ahk-line.txt"
+        script = d / "logline.ahk"
+        script.write_text(
+            "#Requires AutoHotkey v2.0\n#NoTrayIcon\n"
+            f'Log(root, text) => FileAppend(text, "{out}", "UTF-8")\n'
+            f'root := "{d}", disp := "Log Opens Zz", target := "{target}"\n'
+            'nm := {fileBase: "LogOpensZz", phrase: "log opens zz"}\n'
+            + hits[0].strip() + "\n", encoding="utf-8")
+        subprocess.run([vk.AHK_EXE, "/ErrorStdOut", str(script)], timeout=30, check=True)
+        assert out.read_text(encoding="utf-8-sig") == py[0], (out.read_text("utf-8-sig"), py)
+
+
+def test_reload_stamps_reload_at():
+    """reload_voicekit writes [Master] reload_at (yyyyMMddHHmmss) into
+    logs\\master-status.ini just before it launches — as lib\\_Common.ahk's
+    ReloadMasterNotify does, so the watchdog's restart line can say a
+    reload was started — keeping IniWrite's UTF-16LE-with-BOM file and its
+    other keys (AutoHotkey's IniRead reads the stamp back), and only when
+    the file exists."""
+    with _sandbox(reload=None, libs=()) as d:
+        ini = d / "logs" / "master-status.ini"
+        script = d / "ini.ahk"
+        out = d / "ini-out.txt"
+        script.write_text(
+            "#Requires AutoHotkey v2.0\n#NoTrayIcon\n"
+            f'IniWrite("4242", "{ini}", "Master", "pid")\n'
+            f'IniWrite("x", "{ini}", "Other", "k")\n', encoding="utf-8")
+        subprocess.run([vk.AHK_EXE, "/ErrorStdOut", str(script)], timeout=30, check=True)
+        assert ini.read_bytes().startswith(b"\xff\xfe"), "IniWrite makes it UTF-16LE"
+        ino = os.stat(ini).st_ino
+        launched: list = []
+        with _patched(voicekit_running=lambda: True,
+                      master_preflight=lambda reasons=None: (True, [], ""),
+                      _launch_master=lambda target: launched.append(target)):
+            assert vk.reload_voicekit() == "reloaded" and launched
+        raw = ini.read_bytes()
+        assert raw.startswith(b"\xff\xfe"), raw[:4]
+        text = raw[2:].decode("utf-16-le")
+        m = re.search(r"\[Master\]\r\npid=4242\r\nreload_at=(\d{14})\r\n", text)
+        assert m and "[Other]\r\nk=x" in text, text
+        # Written in place, as IniWrite writes (WritePrivateProfileStringW):
+        # the same file, never a replacement that could drop a key the
+        # master wrote meanwhile (review 2026-12-23).
+        assert os.stat(ini).st_ino == ino, "the status file was replaced, not written in place"
+        script.write_text(
+            "#Requires AutoHotkey v2.0\n#NoTrayIcon\n"
+            f'FileAppend(IniRead("{ini}", "Master", "reload_at", "none") "|" '
+            f'IniRead("{ini}", "Master", "pid", "none"), "{out}", "UTF-8")\n', encoding="utf-8")
+        subprocess.run([vk.AHK_EXE, "/ErrorStdOut", str(script)], timeout=30, check=True)
+        assert out.read_text(encoding="utf-8-sig") == f"{m.group(1)}|4242"
+        ini.unlink()
+        with _patched(voicekit_running=lambda: True,
+                      master_preflight=lambda reasons=None: (True, [], ""),
+                      _launch_master=lambda target: None):
+            vk.reload_voicekit()
+        assert not ini.exists(), "no status file: nothing is created"
+        # A UTF-8 file can't be edited in place by that call (it appends a
+        # second section): it is left alone.
+        ini.write_bytes(b"\xef\xbb\xbf[Master]\r\npid=1\r\n")
+        assert vk._stamp_reload_at() is False
+        assert ini.read_bytes() == b"\xef\xbb\xbf[Master]\r\npid=1\r\n"
 
 
 def test_run_automation_test_mode_kills_the_tree_on_timeout():
@@ -6622,7 +11600,7 @@ def test_selection_file_changers_are_refused_over_mcp():
         rows_csv.write_text("Client\nSmith\n", encoding="utf-8")
         launched: list = []
 
-        def fake_launch(cmd, launched_as, file, wait, cwd=None, tokens=()):
+        def fake_launch(cmd, launched_as, file, wait, cwd=None, tokens=(), **_run):
             launched.append(cmd)
             return {"launched": launched_as, "file": file, "finished": False, "note": ""}
 
@@ -6746,7 +11724,7 @@ def test_refusal_advice_is_a_call_that_is_allowed():
         fx.write_bytes(b"%PDF fixture")
         launched: list = []
 
-        def fake_launch(cmd, launched_as, file, wait, cwd=None, tokens=()):
+        def fake_launch(cmd, launched_as, file, wait, cwd=None, tokens=(), **_run):
             launched.append(cmd)
             return {"launched": launched_as, "file": file, "finished": False, "note": ""}
 
@@ -6950,7 +11928,7 @@ def test_run_automation_dry_run_logs_instead_of_sending():
                 r = vk.run_automation("Dry Probe Zz", dry_run=True)
             assert launched, "the run went through the guarded launcher"
             assert not watch.seen, watch.seen
-            assert r["test"] is True and r["dry_run"] is True and r["ok"] is True, r
+            assert r["dry_run"] is True and r["ok"] is True, r
             assert r["result"] == ["orig", 1, 0, "orig", 1], r["result"]
             fns = [a["fn"] for a in r["actions"]]
             assert fns == ["Send", "SendText", "MouseClick", "ControlSend", "ControlSetText",
@@ -7044,6 +12022,38 @@ def test_dry_run_long_log_keeps_the_final_error():
         and "window commands" in r["note"], r["note"]
 
 
+def test_dry_run_warning_names_what_this_script_does():
+    """The dry-run reply's 'not covered' warning is about THIS script: what
+    its source shows it does that a dry run doesn't stop (Run, file writes,
+    window commands...), nothing when it shows none of it and includes only
+    lib\\_Common.ahk, and the short general warning when it can't tell. For
+    a workflow it names the step types that really act."""
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "DryNoteZz.ahk"
+        common = '#Include "%A_ScriptDir%\\..\\lib\\_Common.ahk"\n'
+        p.write_text(common + 'Run("notepad.exe")\nFileAppend("x", A_Temp "\\y.txt")\n'
+                     'WinClose("A")\n; DllCall in a comment only\n', encoding="utf-8")
+        got = vk._dry_not_covered(p, False)
+        assert got.startswith("Not covered, and this script does it: Run, file writes, "
+                              "window commands —"), got
+        assert "DllCall" not in got and "#Included" not in got, got
+        p.write_text(common + 'Send("abc")\nVkResult(1)\n', encoding="utf-8")
+        assert vk._dry_not_covered(p, False) == "", "nothing to warn about"
+        p.write_text(common + '#Include "%A_ScriptDir%\\helper.ahk"\nSend("abc")\n',
+                     encoding="utf-8")
+        assert vk._dry_not_covered(p, False) == vk._DRY_NOT_COVERED, "it can't tell"
+        assert vk._dry_not_covered(Path(td) / "missing.ahk", False) == vk._DRY_NOT_COVERED
+    with _sandbox(libs=_TEST_WF_LIBS):
+        vk.create_workflow("Dry Note Wf Zz", [("focus", "ahk_exe notepad.exe", "notepad.exe", ""),
+                                              ("capture", "Out", "cmd /c echo 1", "5"),
+                                              ("keys", "{Enter}", "", "")])
+        got = vk._dry_not_covered(vk._macro_file("DryNoteWfZz"), True)
+        assert "capture steps run their commands" in got and "focus step launches" in got, got
+        assert vk._DRY_WORKFLOW_NOTE not in got, "no file steps, no file-step sentence"
+        vk.create_workflow("Dry Note Wf2 Zz", [("keys", "{Enter}", "", "")])
+        assert vk._dry_not_covered(vk._macro_file("DryNoteWf2Zz"), True) == ""
+
+
 def test_workflow_test_run_withholds_error_text_and_tells_a_module_body_apart():
     """A workflow's test run shares its test log with any module step's body
     (WfModuleRun runs it under the same shim, as a test run of its own). An
@@ -7130,6 +12140,349 @@ def test_run_automation_dry_run_runs_a_module_body():
         assert not vk._body_mutex_held("DryModZz")
 
 
+def test_module_draft_is_tested_not_pressed():
+    """C1 (2026-12-23: a new body was live for a minute with a bug that
+    would have written into a client workbook). draft=True writes
+    hotkeys\\bodies\\<Base>.draft.ahk, which no press runs: a new module
+    is wired in with a placeholder body, an existing one keeps its body.
+    Test and dry runs and include_module take the draft (draft: true);
+    enable_module swaps it in through the load check and keeps the old
+    body as a saved version; discard deletes it; an in-process module has
+    no draft. The default (draft=False) is unchanged."""
+    with _sandbox(libs=tuple(dict.fromkeys(_DRY_LIBS + _snippet_libs()))) as d, \
+            _patched(RUNS_ROOT=None):
+        vk.RUNS_ROOT = d / "runs"
+        (d / "hotkeys" / "_index.ahk").write_text("#Requires AutoHotkey v2.0\n", encoding="utf-8")
+        (d / "bridge-map.txt").write_text("; map\n", encoding="utf-8")
+        name = "Draft Mod Zz"
+        body = d / "hotkeys" / "bodies" / "DraftModZz.body.ahk"
+        draft = d / "hotkeys" / "bodies" / "DraftModZz.draft.ahk"
+        got = vk.create_hotkey_module(name, 'DraftHello() => "hello v1"\nVkResult(DraftHello())\n',
+                                      draft=True)
+        assert "draft_sha256" in got and "body_sha256" not in got, got
+        assert "enable_module(name)" in got["note"] and got["voice_pairing"], got
+        assert "isn't switched on yet" in body.read_text(encoding="utf-8-sig"), "placeholder body"
+        assert "hello v1" not in body.read_text(encoding="utf-8-sig")
+        assert "hello v1" in draft.read_text(encoding="utf-8-sig")
+        assert "hotkeys\\DraftModZz.ahk" in (d / "hotkeys" / "_index.ahk").read_text(encoding="utf-8")
+        # Reads: the body by default (has_draft), the draft by version='draft'.
+        r = vk.read_hotkey_module(name)
+        assert r["has_draft"] is True and "hello v1" not in r["body"], r
+        rd = vk.read_hotkey_module(name, version="draft")
+        assert rd["draft_sha256"] == got["draft_sha256"] and "hello v1" in rd["body"], rd
+        assert rd["file"] == str(draft) and "body_sha256" not in rd, rd
+        mod = next(e for e in vk.list_automations()["hotkey_modules"] if e["name"] == name)
+        assert mod.get("has_draft") is True, mod
+        # A test run and a dry run run the draft; a test never names it twice.
+        t = vk.run_automation(name, test=True)
+        assert t["draft"] is True and t["result"] == ["hello v1"] and t["ok"] is True, t
+        with _dry_launch_only():
+            t = vk.run_automation(name, dry_run=True)
+        assert t["draft"] is True and t["result"] == ["hello v1"], t
+        # A draft edit checks the draft's hash; the body is never touched.
+        before = body.read_bytes()
+        e = vk.edit_hotkey_module(name, "hello v1", "hello v2", draft=True,
+                                  expected_sha256=got["draft_sha256"])
+        assert set(e) == {"draft_sha256"}, e
+        _refused(lambda: vk.edit_hotkey_module(name, "hello v2", "hello v9", draft=True,
+                                               expected_sha256=got["draft_sha256"]),
+                 "changed since you read it")
+        _refused(lambda: vk.update_hotkey_module(name, "x := (\n", draft=True),
+                 "wouldn't load", "live body is untouched")
+        assert body.read_bytes() == before
+        new_code = draft.read_text(encoding="utf-8-sig") + "; checked\n"
+        assert set(vk.update_hotkey_module(name, new_code, draft=True)) == {"draft_sha256"}
+        same = vk.update_hotkey_module(name, new_code, draft=True)
+        assert same["unchanged"] is True, same
+        # include_module includes the draft's definitions.
+        s = vk.run_ahk_snippet("Out(DraftHello())", include_module=name)
+        assert s["exit_code"] == 0 and s["output"] == "hello v2", s
+        assert s["included_module"]["draft"] is True and \
+            s["included_module"]["file"] == str(draft), s
+        # enable_module: the draft becomes the body, the old body a version.
+        en = vk.enable_module(name)
+        assert en["body_sha256"] == vk._text_sha256(body.read_text(encoding="utf-8-sig")), en
+        assert en["previous_body_sha256"] == vk._text_sha256(before.decode("utf-8-sig")), en
+        assert not draft.exists() and "hello v2" in body.read_text(encoding="utf-8-sig")
+        assert len(vk.read_hotkey_module(name, version="list")["versions"]) == 1
+        t = vk.run_automation(name, test=True)
+        assert "draft" not in t and t["result"] == ["hello v2"], t
+        assert "has_draft" not in vk.read_hotkey_module(name)
+        _refused(lambda: vk.enable_module(name), "has no draft")
+        _refused(lambda: vk.enable_module(name, discard=True), "has no draft")
+        _refused(lambda: vk.read_hotkey_module(name, version="draft"), "has no draft")
+        # A first draft edit starts from the body; discard leaves the body.
+        live = body.read_bytes()
+        e = vk.edit_hotkey_module(name, "hello v2", "hello v3", draft=True)
+        assert "stands beside the live body" in e["note"], e
+        assert "hello v3" in draft.read_text(encoding="utf-8-sig") and body.read_bytes() == live
+        assert vk.enable_module(name, discard=True) == {"discarded": True}
+        assert not draft.exists() and body.read_bytes() == live
+        # A create of the EXISTING module as a draft: body, wiring and reload alone.
+        index = (d / "hotkeys" / "_index.ahk").read_bytes()
+        c = vk.create_hotkey_module(name, 'DraftHello() => "hello v5"\n', draft=True)
+        assert set(c) == {"bridge_key", "draft_sha256", "note"}, c
+        assert body.read_bytes() == live and (d / "hotkeys" / "_index.ahk").read_bytes() == index
+        assert "hello v5" in draft.read_text(encoding="utf-8-sig")
+        again = vk.create_hotkey_module(name, 'DraftHello() => "hello v6"\n', draft=True)
+        assert "replaced the one before it" in again["note"], again
+        # update(draft=True, restore=...) puts a saved version of the body (the
+        # placeholder enable_module replaced) in the draft.
+        u = vk.update_hotkey_module(name, restore="previous", draft=True)
+        assert u["restored"] and "isn't switched on yet" in draft.read_text(encoding="utf-8-sig"), u
+        assert body.read_bytes() == live
+        # An in-process module has no draft.
+        (d / "hotkeys" / "InprocDraftZz.ahk").write_text("#Requires AutoHotkey v2.0\n",
+                                                         encoding="utf-8")
+        _refused(lambda: vk.edit_hotkey_module("Inproc Draft Zz", "v2.0", "v2.0 ", draft=True),
+                 "isolate=False")
+        _refused(lambda: vk.create_hotkey_module("New Inproc Zz", "x := 1", isolate=False,
+                                                 draft=True), "isolate=True")
+        # A delete takes the draft with the module.
+        vk.delete_automation(name, "hotkey_module")
+        assert not draft.exists() and not body.exists()
+
+
+def test_run_ahk_snippet_includes_a_macro():
+    """E10: include_module also takes a macro: its functions without its
+    top-level code (a marker it would write stays absent), A_ScriptDir its
+    macros\\ folder, an error in it named by the real file and line, and
+    kind: 'macro' in the report. A workflow stub, an AI action and a no-code
+    opener are refused by name; a name that is nothing says both kinds."""
+    with _sandbox(reload=None, libs=tuple(p.name for p in (REAL_ROOT / "lib").glob("*.ahk"))) \
+            as d, _patched(make_shortcut=lambda *a, **k: None):
+        shutil.copytree(REAL_ROOT / "templates", d / "templates")
+        macros = d / "macros"
+        macros.mkdir(exist_ok=True)
+        mac = macros / "IncMacroZz.ahk"
+        mac.write_text(
+            '#Requires AutoHotkey v2.0\n'                                    # 1
+            '#SingleInstance Force\n'                                        # 2
+            '#Include "%A_ScriptDir%\\..\\lib\\_Common.ahk"\n'               # 3
+            'FileAppend("RAN`n", A_ScriptDir "\\macro-ran.txt")\n'           # 4
+            'MacTotal(a, b) => a + b\n'                                      # 5
+            'MacWhere() => A_ScriptDir\n'                                    # 6
+            'MacBoom() {\n'                                                  # 7
+            '    x := 1\n'                                                   # 8
+            '    return x.NoSuchMethodZz()\n'                                # 9
+            '}\n', encoding="utf-8")
+        got = vk.run_ahk_snippet("Out(MacTotal(2, 5))\nOut(MacWhere())",
+                                 include_module="Inc Macro Zz")
+        assert got["exit_code"] == 0, got
+        assert got["output"].split("\n") == ["7", str(macros)], got
+        assert not (macros / "macro-ran.txt").exists(), "the macro's top-level code ran"
+        im = got["included_module"]
+        assert im["kind"] == "macro" and im["file"] == str(mac) and im["functions"] == 3, im
+        assert im["includes_already_in_snippet"] == ["lib\\_Common.ahk"], im
+        boom = vk.run_ahk_snippet("MacBoom()", include_module="IncMacroZz")
+        assert boom["exit_code"] == 3 and f"{mac} line 9" in boom["errors"], boom
+        # Review 2026-12-23 (F6): an uncaught error raised in the module also
+        # names the snippet line that called it (the stack's first frame in
+        # the snippet); one raised in the snippet itself is unchanged.
+        boom = vk.run_ahk_snippet("Out(1)\nOut(2)\nMacBoom()", include_module="IncMacroZz")
+        assert boom["exit_code"] == 3 and f"{mac} line 9" in boom["errors"] and \
+            "called from snippet line 3" in boom["errors"] and \
+            "called from snippet line 3" in boom["output"], boom
+        own = vk.run_ahk_snippet("Out(1)\nx := 1\nx.NopeZz()")
+        assert own["exit_code"] == 3 and "— snippet line 3" in own["errors"] and \
+            "called from" not in own["errors"], own
+        # A caught error from the macro's function names the real file too (E14).
+        caught = vk.run_ahk_snippet("try MacBoom()\ncatch as e\n    Out(e)",
+                                    include_module="IncMacroZz")
+        assert caught["exit_code"] == 0 and f"{mac} line 9" in caught["output"], caught
+        assert "module\\IncMacroZz" not in caught["output"], caught
+        # What can't be included is refused by what it is.
+        vk.create_launch_macro("Opens Pad Zz", opens="notepad.exe")
+        _refused(lambda: vk.run_ahk_snippet("Out(1)", include_module="Opens Pad Zz"),
+                 "only opens something", "nothing of it to include")
+        (macros / "StubZz.ahk").write_text(vk.workflow_stub("Stub Zz", "StubZz"), encoding="utf-8")
+        _refused(lambda: vk.run_ahk_snippet("Out(1)", include_module="Stub Zz"),
+                 "workflow's generated stub")
+        vk.create_ai_action("Ai Inc Zz", "Fix it.")
+        _refused(lambda: vk.run_ahk_snippet("Out(1)", include_module="Ai Inc Zz"),
+                 "AI action")
+        _refused(lambda: vk.run_ahk_snippet("Out(1)", include_module="Nothing Here Zz"),
+                 "No hotkey module or macro")
+
+
+_LINT_TRAPS = '''G(v) {
+    s := S(v)
+    return s
+}
+S(v) => v
+Jitter(max, extent) {
+    return Max(0, extent)
+}
+H() {
+    rb := 1
+    rB := 2
+    someVar := "x"
+    o := {kind: "x", base: someVar}
+    gui := Gui()
+}
+'''
+
+_LINT_CLEAN = '''F(x) {
+    count := 0
+    type_ := Type(x)
+    return count
+}
+K() {
+    global x
+    x := 1
+    x()
+}
+C() {
+    fn := Func("F")
+    fn()
+    g := (a) => a
+    g(1)
+    o := {}
+    o.S(1)
+    t := "s := S(1)"   ; s := S(1) in a comment
+    hWnd := WinExist()
+    WinActivate(hwnd)
+    p := {base: Foo.Prototype}
+    txt := "
+    (
+    gui := Gui()
+    )"
+}
+AllGlobal() {
+    global
+    s := S(1)
+}
+S(v) => v
+class Foo {
+    S(v) => v
+    M() {
+        s := 1
+        return s
+    }
+}
+'''
+
+
+def test_lint_warnings_name_traps():
+    """E12 (2026-12-23: three lost runs in one session were traps a reading
+    of the text decides). _lint_warnings is advice, never a refusal: a local
+    that the same function calls by its name when that name is a function
+    or class (s := S(v); gui := Gui(); a parameter max with Max(...) — all
+    measured to fail at run time on 2.0.26), one variable assigned in two
+    casings, and base: with a non-literal value. Quiet on legitimate code:
+    a declared global, a closure, a method call, text in strings, comments
+    and continuation sections, an assume-global function, a class's own
+    methods, a Prototype as base — and on every .ahk file in the repo. The
+    create / update / edit replies carry them as `warnings`, an edit only
+    those its change added."""
+    w = vk._lint_warnings(_LINT_TRAPS)
+    text = "\n".join(w)
+    assert len(w) == 5, w
+    assert "line 2: in G(), s is a local variable (assigned on line 2), so S(...)" in text, w
+    assert "in Jitter(), max is a parameter, so Max(...)" in text, w
+    assert "in H(), rB and rb are the same variable" in text, w
+    assert "base: someVar sets the object's PROTOTYPE" in text, w
+    assert "gui is a local variable (assigned on line 14), so Gui(...)" in text, w
+    assert vk._lint_warnings(_LINT_CLEAN) == [], vk._lint_warnings(_LINT_CLEAN)
+    # A hotkey's braced block runs as a function (review 2026-12-23: an
+    # in-process module, all of whose code is in one, got no warnings); its
+    # brace may be on the next line. A one-line hotkey and a hotstring are not
+    # scopes, and the block's names don't leak into the code after it.
+    hk = ("^!+k:: {\n    gui := Gui()\n    gui.Show()\n}\n"
+          "F9::\n{\n    max := 1\n    return Max(max, 2)\n}\n"
+          "^!+j::Go()\n:*:zzq::Regards\ngui2 := Gui()\n")
+    got = vk._lint_warnings(hk)
+    assert len(got) == 2, got
+    assert "line 2: in the ^!+k hotkey, gui is a local variable" in got[0], got
+    assert "in the F9 hotkey, max is a local variable" in got[1], got
+    # create_hotkey_module(isolate=False) lints the module file as saved.
+    with _sandbox(reload=lambda: True) as d:
+        (d / "hotkeys" / "_index.ahk").write_text("#Requires AutoHotkey v2.0\n", encoding="utf-8")
+        (d / "bridge-map.txt").write_text("; map\n", encoding="utf-8")
+        r = vk.create_hotkey_module("Lint Inproc Zz", "gui := Gui()\ngui.Show()", isolate=False)
+        assert any("hotkey, gui is a local variable" in x for x in r.get("warnings", [])), r
+    # Only what an edit added, and at most LINT_MAX with a count.
+    assert vk._lint_warnings(_LINT_TRAPS, before=_LINT_TRAPS) == []
+    added = _LINT_TRAPS + "T(type) {\n    return Type(type)\n}\n"
+    new = vk._lint_warnings(added, before=_LINT_TRAPS)
+    assert len(new) == 1 and "in T(), type is a parameter" in new[0], new
+    many = "".join(f"F{i}(max) {{\n    return Max(max, 1)\n}}\n" for i in range(8))
+    capped = vk._lint_warnings(many)
+    assert len(capped) == vk.LINT_MAX + 1 and capped[-1] == "(and 3 more)", capped
+    # Zero false warnings on the repo's own code: every tracked .ahk, and the
+    # not-yet-tracked ones of lib\, templates\, tests\ (never the user's own
+    # macros\ or hotkeys\, whose bugs are not this test's to fail on).
+    hits = []
+    try:
+        listed = subprocess.run(["git", "ls-files", "*.ahk"], cwd=REAL_ROOT, capture_output=True,
+                                text=True, timeout=30).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        listed = []
+    files = {(REAL_ROOT / f).resolve() for f in listed}
+    files |= {p.resolve() for sub in ("lib", "templates", "tests")
+              for p in (REAL_ROOT / sub).rglob("*.ahk")}
+    files = sorted(p for p in files if p.is_file())
+    for p in files:
+        for f in vk._lint_findings(p.read_text(encoding="utf-8-sig", errors="replace"), p):
+            hits.append(f"{p.relative_to(REAL_ROOT)}: {f[3]}")
+    assert len(files) > 100 and not hits, hits[:10]
+    # The replies.
+    with _sandbox(), _patched(make_shortcut=lambda *a, **k: None):
+        (vk.REPO_ROOT / "hotkeys").mkdir(exist_ok=True)
+        (vk.REPO_ROOT / "hotkeys" / "_index.ahk").write_text("#Requires AutoHotkey v2.0\n",
+                                                             encoding="utf-8")
+        (vk.REPO_ROOT / "bridge-map.txt").write_text("; map\n", encoding="utf-8")
+        mac = vk.create_launch_macro("Lint Mac Zz", ahk_body=_LINT_TRAPS)
+        assert len(mac["warnings"]) == 5, mac
+        clean = vk.create_launch_macro("Lint Clean Zz", ahk_body="F() {\n    return 1\n}\n")
+        assert "warnings" not in clean, clean
+        e = vk.edit_macro("Lint Mac Zz", "    return s\n", "    return s\n}\nQ(max) {\n"
+                          "    return Max(max, 1)\n")
+        assert e["warnings"] == [next(x for x in vk._lint_warnings(
+            vk.read_macro_source("Lint Mac Zz")["source"]) if "in Q()" in x)], e
+        u = vk.update_macro("Lint Mac Zz", vk.read_macro_source("Lint Mac Zz")["source"]
+                            + "; same traps\n")
+        assert "warnings" not in u, u
+        m = vk.create_hotkey_module("Lint Mod Zz", "Z(v) {\n    s := S(v)\n    return s\n}\n"
+                                    "S(v) => v\n")
+        assert len(m["warnings"]) == 1 and "in Z()" in m["warnings"][0], m
+        e = vk.edit_hotkey_module("Lint Mod Zz", "    return s\n", "    gui := Gui()\n"
+                                  "    return s\n")
+        assert len(e["warnings"]) == 1 and "gui is a local" in e["warnings"][0], e
+
+
+def test_snippet_errors_name_their_place_and_explain_two_traps():
+    """E14: Out(err) of a CAUGHT error prints its type, message, extra, the
+    snippet line it names and its stack — it used to come out as an object
+    ('@635'), its place lost (an uncaught one raised in an included module
+    also names the calling snippet line: test_run_ahk_snippet_includes_a_macro).
+    And two
+    hints in _explain_ahk_error (measured 2026-12-23 on 2.0.26): '??' after
+    an item or a property fails to load as 'Syntax error. Specifically: ??',
+    and a local that hides the function its own line calls fails at run
+    time as 'This local variable has not been assigned a value'."""
+    got = vk.run_ahk_snippet('Inner() {\n    throw ValueError("bad", -1, "xtra")\n}\n'
+                             'try Inner()\ncatch as e\n    Out(e)\n'
+                             'try {\n    zz := 1\n    zz.Nope()\n} catch as e {\n    Out(e)\n}')
+    assert got["exit_code"] == 0, got
+    out = got["output"]
+    assert out.startswith("ValueError: bad (xtra) — snippet line 4 [in Inner]"), out
+    assert "\n  snippet line 2 : [Inner]" in out, out
+    assert "MethodError: " in out and "— snippet line 9" in out, out
+    assert "snippet.ahk (" not in out, "a stack frame of the snippet names its own line"
+    # The prelude's helpers are taken names too.
+    assert "_snipfmt" in vk._snippet_scope_defs() and "_sniperrtext" in vk._snippet_scope_defs()
+    nn = vk.run_ahk_snippet('m := Map()\nx := m["a"] ?? 0\nOut(x)')
+    assert nn["exit_code"] == 2 and "left side of ?? must be a plain variable" in nn["errors"], nn
+    hid = vk.run_ahk_snippet("G(v) {\n    s := S(v)\n    return s\n}\nS(v) => v\nOut(G(1))")
+    assert hid["exit_code"] == 3 and "s is assigned in that function" in hid["errors"], hid
+    gui = vk.run_ahk_snippet("F() {\n    gui := Gui()\n}\nF()")
+    assert gui["exit_code"] == 3 and "Gui(...) calls that variable" in gui["errors"], gui
+    # A plain unset local with no call of its name gets no such hint.
+    plain = vk.run_ahk_snippet("F() {\n    y := q\n    q := 1\n}\nF()")
+    assert plain["exit_code"] == 3 and "calls that variable" not in plain["errors"], plain
+
+
 
 def test_press_hotkey_resolves_a_companion_by_its_listed_name():
     """list_automations folds a companion hotkey onto its automation ('Record
@@ -7171,11 +12524,19 @@ def test_reload_notes_are_consistent():
             assert vk._reload_outcome(subj)["reload_status"] == "not_running"
     finally:
         vk._LAST_RELOAD_ERROR = orig_err
-    # Tools whose result never depends on a reload say so, instead of a bare
-    # reloaded:false.
+    # Tools whose result never depends on a reload carry no reload field at
+    # all (not a bare reloaded:false), and no fixed note saying so.
     with _sandbox(), _patched(make_shortcut=lambda *a, **k: None):
         got = vk.create_launch_macro("Note Probe Zz", ahk_body='TrayTip("x")')
-        assert "reloaded" not in got and "nothing needs reloading" in got["note"], got
+        assert not {"reloaded", "reload_status", "note"} & set(got), got
+    # A reload's reply: reload_status, and its sentence in note only when it
+    # is news (anything but a reload that worked); never reload_note too.
+    ok = vk._reload_reply({"reload_status": "reloaded", "reload_note": "x is live now."})
+    assert ok == {"reload_status": "reloaded"}, ok
+    off = vk._reload_reply({"reload_status": "not_running",
+                            "reload_note": vk._reload_note("not_running", subj)}, "Also this.")
+    assert off["note"].startswith("VoiceKit isn't running") and off["note"].endswith("Also this."), off
+    assert "reload_note" not in off and "reloaded" not in off, off
 
 
 def test_server_schema_matches_the_writer():
@@ -7189,125 +12550,287 @@ def test_server_schema_matches_the_writer():
         print("      (skipped: fastmcp not importable — the MCP add-on isn't installed)")
         return
 
-    def literal_values(ann):
-        if typing.get_origin(ann) is typing.Literal:
-            return set(typing.get_args(ann))
-        for a in typing.get_args(ann):
-            if typing.get_origin(a) is typing.Literal:
-                return set(typing.get_args(a))
-        raise AssertionError(f"no Literal in {ann}")
+    with _sandbox():     # every create_workflow below must be refused; if one isn't, it lands here
+        def literal_values(ann):
+            if typing.get_origin(ann) is typing.Literal:
+                return set(typing.get_args(ann))
+            for a in typing.get_args(ann):
+                if typing.get_origin(a) is typing.Literal:
+                    return set(typing.get_args(a))
+            raise AssertionError(f"no Literal in {ann}")
 
-    f = server.WorkflowStep.model_fields
-    assert literal_values(f["type"].annotation) == set(vk.STEP_TYPES)
-    assert literal_values(f["condition"].annotation) == set(vk.WAIT_CONDS)
-    assert literal_values(f["position"].annotation) == set(vk.MOVE_POSITIONS)
-    # to_abc only maps; the writer owns the rules and names the step.
-    abc = server.WorkflowStep(type="click", window="ahk_exe x.exe").to_abc()
-    try:
-        vk.create_workflow("Schema Probe Zz", [("wait", "100", "", ""), abc])
-        assert False
-    except vk.VoiceKitError as e:
-        assert str(e).startswith("Step 2:") and "element name" in str(e), e
-    assert server.WorkflowStep(type="drag", window="w", xy="1, 2, 3 ,4").to_abc() == \
-        ("drag", "w", "", "1,2,3,4")
-    assert server.WorkflowStep(type="waitfor", window="w", condition="textvisible",
-                               element="Done", seconds=5).to_abc() == \
-        ("waitfor", "w", "Done", "textvisible,5")
-    assert server.WorkflowStep(type="capture", label="Invoice Data", command="python invoice.py",
-                               seconds=90).to_abc() == ("capture", "Invoice Data", "python invoice.py", "90")
-    assert server.WorkflowStep(type="capture", label="Inv", command="x").to_abc() == \
-        ("capture", "Inv", "x", "")
-    assert server.WorkflowStep(type="fill", window="w", element="Amount#2",
-                               value="{{Box 1}}").to_abc() == ("fill", "w", "Amount#2", "{{Box 1}}")
-    assert server.WorkflowStep(type="fill", window="w", element="Memo", value="").to_abc() == \
-        ("fill", "w", "Memo", "")
-    abc = server.WorkflowStep(type="fill", window="w", element="Amount").to_abc()   # no value
-    try:
-        vk.create_workflow("Schema Probe Zz", [abc])
-        assert False, "a fill with no value must be refused, not turned into a clear"
-    except vk.VoiceKitError as e:
-        assert "needs a value" in str(e), e
-    assert server.WorkflowStep(type="module", module="send number", seconds=120).to_abc() == \
-        ("module", "send number", "120", "")
-    assert server.WorkflowStep(type="module", module="x").to_abc() == ("module", "x", "", "")
-    abc = server.WorkflowStep(type="module").to_abc()                    # no module
-    try:
-        vk.create_workflow("Schema Probe Zz", [abc])
-        assert False
-    except vk.VoiceKitError as e:
-        assert "needs the hotkey module" in str(e), e
-    abc = server.WorkflowStep(type="capture", label="Inv").to_abc()      # no command
-    try:
-        vk.create_workflow("Schema Probe Zz", [abc])
-        assert False
-    except vk.VoiceKitError as e:
-        assert "needs a command" in str(e), e
-    # The file steps: waitfile's separate folder + pattern join into <where>
-    # (and the two joins the engine would read differently are refused while
-    # the halves are still apart); rename/move map their own fields.
-    W = server.WorkflowStep
-    assert W(type="waitfile", label="Download").to_abc() == ("waitfile", "Download", "", "")
-    assert W(type="waitfile", label="D", pattern="*.pdf", seconds=30).to_abc() == \
-        ("waitfile", "D", "*.pdf", "30")
-    assert W(type="waitfile", label="D", folder=r"C:\Scans").to_abc() == ("waitfile", "D", r"C:\Scans", "")
-    assert W(type="waitfile", label="D", folder="C:\\Scans\\", pattern="st?.pdf").to_abc() == \
-        ("waitfile", "D", r"C:\Scans\st?.pdf", "")
-    assert W(type="waitfile", label="D", folder='"C:\\Scans"', pattern="*").to_abc()[2] == \
-        "C:\\Scans\\*", "one pair of quotes around the folder is dropped before the join"
-    assert W(type="waitfile", label="D", folder="C:\\", pattern="*.pdf").to_abc()[2] == r"C:\*.pdf"
-    for folder, pattern, needle in ((r"C:\Scans", "statement.pdf", "statement*.pdf"),
-                                    (r"C:\Scans\*.pdf", None, "`pattern`")):
+        f = server.WorkflowStep.model_fields
+        assert literal_values(f["type"].annotation) == set(vk.STEP_TYPES)
+        assert literal_values(f["condition"].annotation) == set(vk.WAIT_CONDS)
+        assert literal_values(f["position"].annotation) == set(vk.MOVE_POSITIONS)
+        # to_abc only maps; the writer owns the rules and names the step.
+        abc = server.WorkflowStep(type="click", window="ahk_exe x.exe").to_abc()
         try:
-            W(type="waitfile", label="D", folder=folder, pattern=pattern).to_abc()
-            assert False, (folder, pattern)
-        except ValueError as e:
-            assert needle in str(e), e
-    assert vk.where_parts(W(type="waitfile", label="D", folder=r"C:\A b", pattern="*.pdf")
-                          .to_abc()[2]) == {"folder": r"C:\A b", "pattern": "*.pdf", "downloads": False}
-    assert W(type="renamefile", file="{{Download}}", new_name="{{date}} W-2").to_abc() == \
-        ("renamefile", "{{Download}}", "{{date}} W-2", "")
-    assert W(type="movefile", file="{{Download}}", folder=r"C:\C\{{Client}}", create=True).to_abc() == \
-        ("movefile", "{{Download}}", r"C:\C\{{Client}}", "create")
-    assert W(type="movefile", file="{{Download}}", folder=r"C:\C").to_abc() == \
-        ("movefile", "{{Download}}", r"C:\C", "")
-    abc = W(type="renamefile", file="{{Download}}").to_abc()               # no new name
-    try:
-        vk.create_workflow("Schema Probe Zz", [abc])
-        assert False
-    except vk.VoiceKitError as e:
-        assert str(e).startswith("Step 1: Type the new name"), e
-    # A field a file step doesn't use is refused by NAME (a rename given a
-    # folder must not silently become a rename in place), never echoing a
-    # value; a waitfile folder error never echoes the folder.
-    for kw, needle in (({"type": "renamefile", "file": "{{D}}", "new_name": "n",
-                         "folder": r"C:\Zebra"}, "a 'renamefile' step doesn't take folder"),
-                       ({"type": "movefile", "file": "{{D}}", "folder": r"C:\x",
-                         "new_name": "Quokka"}, "a 'movefile' step doesn't take new_name"),
-                       ({"type": "waitfile", "label": "D", "file": r"C:\Zebra\a.pdf",
-                         "create": True}, "a 'waitfile' step doesn't take file, create"),
-                       ({"type": "waitfile", "label": "D", "folder": r"C:\Zebra\Quokka*"},
-                        "`pattern`")):
+            vk.create_workflow("Schema Probe Zz", [("wait", "100", "", ""), abc])
+            assert False
+        except vk.VoiceKitError as e:
+            assert str(e).startswith("Step 2:") and "element name" in str(e), e
+        assert server.WorkflowStep(type="drag", window="w", xy="1, 2, 3 ,4").to_abc() == \
+            ("drag", "w", "", "1,2,3,4")
+        assert server.WorkflowStep(type="waitfor", window="w", condition="textvisible",
+                                   element="Done", seconds=5).to_abc() == \
+            ("waitfor", "w", "Done", "textvisible,5")
+        assert server.WorkflowStep(type="capture", label="Invoice Data", command="python invoice.py",
+                                   seconds=90).to_abc() == ("capture", "Invoice Data", "python invoice.py", "90")
+        assert server.WorkflowStep(type="capture", label="Inv", command="x").to_abc() == \
+            ("capture", "Inv", "x", "")
+        assert server.WorkflowStep(type="fill", window="w", element="Amount#2",
+                                   value="{{Box 1}}").to_abc() == ("fill", "w", "Amount#2", "{{Box 1}}")
+        assert server.WorkflowStep(type="fill", window="w", element="Memo", value="").to_abc() == \
+            ("fill", "w", "Memo", "")
+        abc = server.WorkflowStep(type="fill", window="w", element="Amount").to_abc()   # no value
+        try:
+            vk.create_workflow("Schema Probe Zz", [abc])
+            assert False, "a fill with no value must be refused, not turned into a clear"
+        except vk.VoiceKitError as e:
+            assert "needs a value" in str(e), e
+        assert server.WorkflowStep(type="module", module="send number", seconds=120).to_abc() == \
+            ("module", "send number", "120", "")
+        assert server.WorkflowStep(type="module", module="x").to_abc() == ("module", "x", "", "")
+        abc = server.WorkflowStep(type="module").to_abc()                    # no module
+        try:
+            vk.create_workflow("Schema Probe Zz", [abc])
+            assert False
+        except vk.VoiceKitError as e:
+            assert "needs the hotkey module" in str(e), e
+        abc = server.WorkflowStep(type="capture", label="Inv").to_abc()      # no command
+        try:
+            vk.create_workflow("Schema Probe Zz", [abc])
+            assert False
+        except vk.VoiceKitError as e:
+            assert "needs a command" in str(e), e
+        # The file steps: waitfile's separate folder + pattern join into <where>
+        # (and the two joins the engine would read differently are refused while
+        # the halves are still apart); rename/move map their own fields.
+        W = server.WorkflowStep
+        assert W(type="waitfile", label="Download").to_abc() == ("waitfile", "Download", "", "")
+        assert W(type="waitfile", label="D", pattern="*.pdf", seconds=30).to_abc() == \
+            ("waitfile", "D", "*.pdf", "30")
+        assert W(type="waitfile", label="D", folder=r"C:\Scans").to_abc() == ("waitfile", "D", r"C:\Scans", "")
+        assert W(type="waitfile", label="D", folder="C:\\Scans\\", pattern="st?.pdf").to_abc() == \
+            ("waitfile", "D", r"C:\Scans\st?.pdf", "")
+        assert W(type="waitfile", label="D", folder='"C:\\Scans"', pattern="*").to_abc()[2] == \
+            "C:\\Scans\\*", "one pair of quotes around the folder is dropped before the join"
+        assert W(type="waitfile", label="D", folder="C:\\", pattern="*.pdf").to_abc()[2] == r"C:\*.pdf"
+        for folder, pattern, needle in ((r"C:\Scans", "statement.pdf", "statement*.pdf"),
+                                        (r"C:\Scans\*.pdf", None, "`pattern`")):
+            try:
+                W(type="waitfile", label="D", folder=folder, pattern=pattern).to_abc()
+                assert False, (folder, pattern)
+            except ValueError as e:
+                assert needle in str(e), e
+        assert vk.where_parts(W(type="waitfile", label="D", folder=r"C:\A b", pattern="*.pdf")
+                              .to_abc()[2]) == {"folder": r"C:\A b", "pattern": "*.pdf", "downloads": False}
+        assert W(type="renamefile", file="{{Download}}", new_name="{{date}} W-2").to_abc() == \
+            ("renamefile", "{{Download}}", "{{date}} W-2", "")
+        assert W(type="movefile", file="{{Download}}", folder=r"C:\C\{{Client}}", create=True).to_abc() == \
+            ("movefile", "{{Download}}", r"C:\C\{{Client}}", "create")
+        assert W(type="movefile", file="{{Download}}", folder=r"C:\C").to_abc() == \
+            ("movefile", "{{Download}}", r"C:\C", "")
+        abc = W(type="renamefile", file="{{Download}}").to_abc()               # no new name
+        try:
+            vk.create_workflow("Schema Probe Zz", [abc])
+            assert False
+        except vk.VoiceKitError as e:
+            assert str(e).startswith("Step 1: Type the new name"), e
+        # A field a file step doesn't use is refused by NAME (a rename given a
+        # folder must not silently become a rename in place), never echoing a
+        # value; a waitfile folder error never echoes the folder.
+        for kw, needle in (({"type": "renamefile", "file": "{{D}}", "new_name": "n",
+                             "folder": r"C:\Zebra"}, "a 'renamefile' step doesn't take folder"),
+                           ({"type": "movefile", "file": "{{D}}", "folder": r"C:\x",
+                             "new_name": "Quokka"}, "a 'movefile' step doesn't take new_name"),
+                           ({"type": "waitfile", "label": "D", "file": r"C:\Zebra\a.pdf",
+                             "create": True}, "a 'waitfile' step doesn't take file, create"),
+                           ({"type": "waitfile", "label": "D", "folder": r"C:\Zebra\Quokka*"},
+                            "`pattern`")):
+            try:
+                W(**kw).to_abc()
+                assert False, kw
+            except ValueError as e:
+                assert needle in str(e) and "Zebra" not in str(e) and "Quokka" not in str(e), e
+        assert W(type="movefile", file="{{D}}", folder=r"C:\x", create=False).to_abc() == \
+            ("movefile", "{{D}}", r"C:\x", "")
+        # The tool's own step errors go through the privacy pipeline.
+        sp = server._protect_error
+        seen = []
+        server._protect_error = lambda msg, fn, known=None: seen.append((msg, fn)) or "PROTECTED"
+        try:
+            try:
+                getattr(server.create_workflow, "fn", server.create_workflow)("Schema Probe Zz", [W(type="renamefile", file="{{D}}",
+                                                                new_name="n", folder=r"C:\x")])
+                assert False
+            except Exception as e:      # noqa: BLE001
+                assert str(e) == "PROTECTED", e
+        finally:
+            server._protect_error = sp
+        assert seen and seen[0][1] == "create_workflow" and seen[0][0].startswith("Step 1: "), seen
+
+
+def test_server_tool_defaults_match_the_writer():
+    """Every tool parameter the writer function also has carries the writer's
+    default, and is optional or required on both sides alike: the server's
+    signature is what a caller sees, the writer's is what runs, and the two
+    drifted (read_log's tail, read_workflow_sheet's rows, list_processes,
+    dump_uia_tree's max_lines, delete_automation's type)."""
+    import asyncio
+    import inspect
+    server = _server_or_none()
+    if server is None:
+        return
+    # read_reference maps an omitted name/find (None) to the writer's "".
+    allowed = {("read_reference", "name"), ("read_reference", "find")}
+    bad = []
+    for tool in asyncio.run(server.mcp.list_tools()):
+        fn, w = getattr(tool, "fn", None), getattr(vk, tool.name, None)
+        if fn is None or w is None:
+            continue
+        sp, wp = inspect.signature(fn).parameters, inspect.signature(w).parameters
+        for p, s in sp.items():
+            if p not in wp or (tool.name, p) in allowed:
+                continue
+            sd, wd = s.default, wp[p].default
+            if (sd is inspect.Parameter.empty) != (wd is inspect.Parameter.empty) or sd != wd:
+                bad.append(f"{tool.name}.{p}: server {sd!r}, writer {wd!r}")
+    assert not bad, bad
+
+
+def test_workflow_step_refuses_fields_its_type_doesnt_use():
+    """A field the step's type doesn't use is refused by name (never its
+    value), for every type: a set given text= used to save an empty value and
+    a waitwin given ms= the 10 s default, without a word. An unknown field is
+    refused by the schema itself. The field table is the one the step
+    schema's docstring is generated from."""
+    server = _server_or_none()
+    if server is None:
+        return
+    W = server.WorkflowStep
+    fields = set(W.model_fields) - {"type"}
+    assert set(server._STEP_FIELDS) == set(vk.STEP_TYPES), "every step type has a field list"
+    for t, used in server._STEP_FIELDS.items():
+        assert set(used) <= fields, (t, used)
+        assert t in W.__doc__, f"the step docstring must list '{t}'"
+    assert "read_reference('workflow-steps')" in W.__doc__
+    for kw, needle in (({"type": "set", "label": "Greeting", "text": "Zebra"},
+                        "a 'set' step doesn't take text — it uses label, value"),
+                       ({"type": "collect", "label": "Total", "text": "Zebra"},
+                        "a 'collect' step doesn't take text"),
+                       ({"type": "waitwin", "window": "w", "ms": 5000},
+                        "a 'waitwin' step doesn't take ms — it uses window, seconds"),
+                       ({"type": "focus", "window": "w", "target": "Zebra.exe"},
+                        "a 'focus' step doesn't take target"),
+                       ({"type": "capture", "label": "C", "command": "x", "ms": 100},
+                        "a 'capture' step doesn't take ms"),
+                       ({"type": "ask", "label": "Name", "value": "Smith"},
+                        "an 'ask' step doesn't take value"),
+                       ({"type": "endif", "window": "Zebra"},
+                        "an 'endif' step doesn't take window — it takes no fields")):
         try:
             W(**kw).to_abc()
             assert False, kw
         except ValueError as e:
-            assert needle in str(e) and "Zebra" not in str(e) and "Quokka" not in str(e), e
-    assert W(type="movefile", file="{{D}}", folder=r"C:\x", create=False).to_abc() == \
-        ("movefile", "{{D}}", r"C:\x", "")
-    # The tool's own step errors go through the privacy pipeline.
-    sp = server._protect_error
-    seen = []
-    server._protect_error = lambda msg, fn, known=None: seen.append((msg, fn)) or "PROTECTED"
-    try:
+            assert needle in str(e) and "Zebra" not in str(e) and "Smith" not in str(e), e
+    # element stays accepted on waitfor/if with any condition (dropped where unused).
+    assert W(type="waitfor", window="w", condition="winexists", element="x").to_abc() == \
+        ("waitfor", "w", "", "winexists")
+    assert W(type="if", window="w", condition="textvisible", element="No matches").to_abc() == \
+        ("if", "w", "No matches", "textvisible")
+    # What a client fills in as a harmless default ("", false, 0) carries
+    # nothing and is not a stray field; true, a number or text still is.
+    assert W(type="run", target="calc.exe", window="").to_abc() == ("run", "calc.exe", "", "")
+    assert W(type="click", window="w", element="OK", create=False, seconds=0, ms=0, text="",
+             xy="").to_abc() == ("click", "w", "OK", "")
+    for kw, needle in (({"type": "click", "window": "w", "create": True}, "doesn't take create"),
+                       ({"type": "click", "window": "w", "seconds": 5}, "doesn't take seconds"),
+                       ({"type": "close", "window": "w", "ms": -1}, "doesn't take ms"),
+                       ({"type": "set", "label": "a", "value": "b", "text": " "},
+                        "doesn't take text")):
         try:
-            getattr(server.create_workflow, "fn", server.create_workflow)("Schema Probe Zz", [W(type="renamefile", file="{{D}}",
-                                                            new_name="n", folder=r"C:\x")])
-            assert False
-        except Exception as e:      # noqa: BLE001
-            assert str(e) == "PROTECTED", e
-    finally:
-        server._protect_error = sp
-    assert seen and seen[0][1] == "create_workflow" and seen[0][0].startswith("Step 1: "), seen
+            W(**kw).to_abc()
+            assert False, kw
+        except ValueError as e:
+            assert needle in str(e), (kw, e)
+    from pydantic import ValidationError
+    for model, kw in ((W, {"type": "waitwin", "window": "w", "timeout": 5}),
+                      (server.SpliceEdit, {"old_string": "a", "new_string": "b", "count": 2})):
+        try:
+            model(**kw)
+            assert False, kw
+        except ValidationError as e:
+            assert "extra_forbidden" in str(e) or "Extra inputs" in str(e), e
+    assert W.model_json_schema().get("additionalProperties") is False
+
+
+def test_read_workflow_steps_round_trip_through_create_workflow():
+    """read_workflow returns each step in create_workflow's named fields (the
+    inverse of to_abc, empty fields left out), so read -> change -> send back
+    saves the same file. Every STEPS row maps back exactly; a sandboxed
+    create -> read -> create reproduces the steps file byte for byte; a line
+    the fields can't express (hand-edited) is shown raw, and a stored password
+    suggestion stays (hidden)."""
+    server = _server_or_none()
+    if server is None:
+        return
+    W = server.WorkflowStep
+    for abc in STEPS:
+        d = server._from_abc(*abc)
+        assert W(**d).to_abc() == tuple(abc), (abc, d)
+        assert server._step_for_caller(dict(zip(("type", "a", "b", "c"), abc))) == d, abc
+    assert server._from_abc("click", "w", "OK", "") == {"type": "click", "window": "w", "element": "OK"}
+    assert server._from_abc("fill", "w", "Memo", "") == \
+        {"type": "fill", "window": "w", "element": "Memo", "value": ""}, "'' clears a box: kept"
+    assert server._from_abc("wait", "600-1400") == {"type": "wait", "ms": 600, "ms_max": 1400}
+    assert server._from_abc("waitfor", "w", "Done", "textvisible,5") == \
+        {"type": "waitfor", "window": "w", "element": "Done", "condition": "textvisible", "seconds": 5}
+    assert server._from_abc("movefile", "{{D}}", r"C:\x", "create")["create"] is True
+    raw = server._step_for_caller({"type": "waitwin", "a": "w", "b": "soon", "c": ""})
+    assert raw == {"type": "waitwin", "a": "w", "b": "soon", "c": "", "raw": True}, raw
+    wf_libs = ("_Common.ahk", "Workflow.ahk", "Acc.ahk", "UIA.ahk", "Clip.ahk", "ExplorerSel.ahk")
+    with _sandbox(libs=wf_libs) as d, _patched(make_shortcut=lambda *a, **k: None):
+        # Every fixture row the writer accepts on its own (module steps need
+        # a registered module; some fixture paths are refused by design).
+        steps = [s for s in STEPS if s[0] != "module"]
+        for _ in range(len(steps)):
+            try:
+                vk.create_workflow("Round Trip Zz", steps)
+                break
+            except vk.VoiceKitError as e:
+                m = re.match(r"Step (\d+):", str(e))
+                assert m, e
+                del steps[int(m.group(1)) - 1]
+        assert len(steps) >= 25, len(steps)
+        f = d / "workflows" / "RoundTripZz.steps.txt"
+        before = f.read_bytes()
+        got = server.read_workflow("Round Trip Zz")
+        assert "steps_note" not in got and not any(s.get("raw") for s in got["steps"]), got
+        assert all(set(s) <= set(W.model_fields) for s in got["steps"]), got["steps"]
+        server.create_workflow("Round Trip Zz", [W(**s) for s in got["steps"]])
+        assert f.read_bytes() == before, "create -> read -> create must save the same bytes"
+        (d / "workflows" / "PwProbeZz.steps.txt").write_text(
+            "; p\nask|Password|hunter2|\nwaitwin|w|soon|\n", encoding="utf-8")
+        pw = server.read_workflow("Pw Probe Zz")
+        # A password can't have a suggestion (create_workflow refuses one), so
+        # the stored one is left out of the step and steps_note says so once.
+        assert pw["steps"][0] == {"type": "ask", "label": "Password"}, pw["steps"]
+        assert pw["steps"][1].get("raw") and "Step(s) 2" in pw["steps_note"], pw
+        assert "Step(s) 1: a password ask" in pw["steps_note"], pw["steps_note"]
+        assert "hunter2" not in json.dumps(pw), pw
+        # ... and the steps go back as they are once the raw line is rewritten.
+        back = [pw["steps"][0], {"type": "waitwin", "window": "w"}]
+        server.create_workflow("Pw Probe Zz", [W(**s) for s in back])
+        saved = (d / "workflows" / "PwProbeZz.steps.txt").read_text(encoding="utf-8-sig")
+        assert "ask|Password||" in saved and "hunter2" not in saved, saved
+        # A non-password ask keeps its suggestion, (hidden) or not.
+        (d / "workflows" / "NotPwZz.steps.txt").write_text(
+            "; p\nask|Client|Smith|\n", encoding="utf-8")
+        np = server.read_workflow("Not Pw Zz")
+        assert np["steps"][0] == {"type": "ask", "label": "Client", "suggestion": "Smith"}, np
+        assert "steps_note" not in np, np
 
 
 def test_master_liveness_reads_the_status_file():
@@ -7415,6 +12938,21 @@ def _builtins_resolved(names) -> dict:
             for ln in out.splitlines() if "|" in ln}
 
 
+def test_load_error_names_the_line_of_the_callers_ahk_body():
+    """A load error in a body or macro made from ahk_body
+    named a line of the generated file (header included). The reply now adds
+    the matching line of the code the caller sent."""
+    bad = 'x := 1\ny := 2\nz := "unterminated'
+    with _sandbox(reload=lambda: False) as d, _patched(make_shortcut=lambda *a, **k: None):
+        (d / "hotkeys" / "_index.ahk").write_text("#Requires AutoHotkey v2.0\n", encoding="utf-8")
+        (d / "bridge-map.txt").write_text("; map\n", encoding="utf-8")
+        _raises(lambda: vk.create_hotkey_module("Bad Line Zz", bad),
+                "That is line 3 of your ahk_body", exc=vk.VoiceKitError)
+        _raises(lambda: vk.create_launch_macro("Bad Line Mac Zz", ahk_body="\n\n" + bad),
+                "That is line 5 of your ahk_body", exc=vk.VoiceKitError)
+        assert not vk._macro_file("BadLineMacZz").exists()
+
+
 def test_load_error_explains_name_clash():
     """WP1 (the extraction feedback): a top-level `LOG := ...` failed with "This Func
     cannot be used as an output variable. Specifically: LOG" and nothing said
@@ -7452,7 +12990,7 @@ def test_load_error_explains_name_clash():
         # (3) A function-local variable of the same name still loads.
         got = vk.create_launch_macro("Local Log Zz",
                                      ahk_body="F() {\n    log := 1\n    return log\n}\nF()")
-        assert got["type"] == "launch_macro"
+        assert got["voice_phrase"] == "open Local Log Zz", got
 
     # A plain file with no includes: Log is purely the built-in.
     with tempfile.TemporaryDirectory() as d:
@@ -7541,9 +13079,16 @@ def test_instructions_names_exist():
                  "list_processes", "check_path", "unmask=[", f"over {vk.max_wait_s()} s",
                  "prefixes", "re-list",
                  # 2026-10-12: where the library function lists live.
-                 "read_reference('uia')"):
+                 "read_reference('uia')", "find=",
+                 # The depth lives in the guides; the instructions point there
+                 # (what moved is asserted in test_guide_references_are_served).
+                 "read_reference('privacy')", "read_reference('testing')",
+                 "workflow-steps", "batch", "modules", "processes", "fixture under %TEMP%",
+                 "Never delete-and-recreate"):
         assert must in text, must
-    assert len(text) < 4000, "instructions load every session — keep them short"
+    # About 10% above the 2,702 characters of 2026-11-27: a real budget,
+    # since every session pays for this text. New text replaces old text.
+    assert len(text) < 3000, f"instructions load every session — keep them short ({len(text)})"
     try:
         import server
     except ImportError:
@@ -7579,7 +13124,14 @@ def test_server_info_and_version():
         with _patched(_CODE_STAMPS={**vk._CODE_STAMPS, first: 1}):
             h = vk.health()
             assert h["server_stale"] is True and "reconnect" in h.get("note", ""), h
-            assert vk.server_info()["server_stale"] is True
+            # server_info's own reply carries version, install_root and
+            # server_stale (so they arrive even when the health block can't
+            # be built); the stale-code note stays in that block.
+            with _patched(_python_processes=lambda: [], _client_config_files=lambda: []):
+                si = vk.server_info()
+            assert si["server_stale"] is True and si["version"] == vk.VERSION \
+                and si["install_root"].endswith(vk.REPO_ROOT.name), si
+            assert "started before its code changed" not in si["note"], si["note"]
 
     # One server per registration: a venv launcher and its child fold into
     # one entry; this process is marked; a non-VoiceKit server.py is ignored.
@@ -7617,6 +13169,11 @@ def test_server_info_and_version():
                       _python_processes=lambda: rows):
             info = vk.server_info()
     assert info["server_pid"] == me and info["version"] == vk.VERSION, info
+    # A running server's script and interpreter stand for its command line.
+    assert info["running_servers"] and all(
+        "command" not in s and s["script"] for s in info["running_servers"]), info
+    assert [s["python"] for s in info["running_servers"]] == \
+        ["venv\\python.exe", "venv\\python.exe"], info["running_servers"]
     regs = info["registrations"]
     assert [r["name"] for r in regs] == ["voicekit", "VoiceKit-dev", "voicekit"], regs
     assert [r["this_install"] for r in regs] == [True, False, True], regs
@@ -7633,7 +13190,10 @@ def test_server_info_and_version():
     assert "ONE client" in info["note"] and "'VoiceKit-dev'" in info["note"] \
         and "different clients" in info["note"], info["note"]
     assert info["connected_client"] is None, "no request: no client"
-    pre = info["tool_name_prefixes"]
+    # The prefix text (the session instructions carry it) only for a client
+    # that may come through a bridge — test_server_info_registrations_by_client.
+    assert "tool_name_prefixes" not in info, info
+    pre = vk.TOOL_PREFIX_NOTE
     assert "mcp__remote-devices__voicekit__" in pre and "stable" in pre and "re-list" in pre, pre
     try:
         import server
@@ -7643,6 +13203,54 @@ def test_server_info_and_version():
     assert getattr(server.mcp, "version", vk.VERSION) == vk.VERSION
     assert callable(getattr(server, "server_info", None))
     assert server._connected_client() is None, "outside a request there is no client"
+
+
+def test_server_start_is_quiet_offline_and_logged():
+    """The server starts with no network call and no banner (fastmcp's update
+    check and banner off before it is imported), logs one start line to its
+    own file (never stdout), records startup problems where health() and
+    server_info read them, and falls back to short instructions when the full
+    ones can't be built."""
+    import sys
+    server = _server_or_none()
+    if server is None:
+        return
+    log = Path(tempfile.gettempdir()) / f"vk-mcp-start-{os.getpid()}.log"
+    log.unlink(missing_ok=True)
+    code = ("import os, sys; os.environ['VOICEKIT_MCP_LOG'] = sys.argv[1]; "
+            "import server, fastmcp; "
+            "assert fastmcp.settings.check_for_updates == 'off', fastmcp.settings.check_for_updates; "
+            "assert fastmcp.settings.show_server_banner is False; "
+            "assert server._setup_file_log(); server._log_start(); "
+            "import logging; [h.flush() for h in logging.getLogger('voicekit').handlers]")
+    try:
+        r = subprocess.run([sys.executable, "-c", code, str(log)], capture_output=True, text=True,
+                           cwd=str(REAL_ROOT / "mcp"), timeout=120)
+        assert r.returncode == 0, r.stderr[-2000:]
+        assert r.stdout == "", f"nothing may reach stdout (the MCP pipe): {r.stdout!r}"
+        text = log.read_text(encoding="utf-8")
+        assert "start: python" in text and "fastmcp" in text and "AutoHotkey" in text, text
+    finally:
+        log.unlink(missing_ok=True)
+    # Startup problems: appended to vk.STARTUP_PROBLEMS, made when missing.
+    had = hasattr(vk, "STARTUP_PROBLEMS")
+    saved = list(vk.STARTUP_PROBLEMS) if had else None
+    try:
+        if had:
+            del vk.STARTUP_PROBLEMS
+        server._startup_problem("Probe problem Zz.")
+        server._startup_problem("Probe problem Zz.")
+        assert vk.STARTUP_PROBLEMS == ["Probe problem Zz."], vk.STARTUP_PROBLEMS
+        with _patched(server_instructions=lambda: (_ for _ in ()).throw(UnicodeDecodeError(
+                "utf-8", b"\xff", 0, 1, "invalid start byte"))):
+            m = server._make_server()
+        assert m.instructions == server._FALLBACK_INSTRUCTIONS, m.instructions
+        assert any("instructions couldn't be built" in p for p in vk.STARTUP_PROBLEMS)
+    finally:
+        if had:
+            vk.STARTUP_PROBLEMS = saved
+        elif hasattr(vk, "STARTUP_PROBLEMS"):
+            del vk.STARTUP_PROBLEMS
 
 
 def test_server_info_registrations_by_client():
@@ -7693,15 +13301,104 @@ def test_server_info_registrations_by_client():
     i = info_with([(U, "voicekit", None), (D, "voicekit", None)],
                   {"name": "claude-code", "version": "2.1.0"})
     assert i["connected_client"] == {"name": "claude-code", "version": "2.1.0"}, i
-    assert i["same_client_duplicates"] == [] and "never twice in the same client" in i["note"] \
+    assert "same_client_duplicates" not in i and "never twice in the same client" in i["note"] \
         and "normal" in i["note"], i["note"]
+    assert "tool_name_prefixes" not in i, "a known client: the instructions already say it"
     i = info_with([(D, "voicekit", None), (D, "voicekit-old", None)],
                   {"name": "claude-ai", "version": "0.9"})
     assert "Claude Desktop — the client with the duplicate registration" in i["note"], i["note"]
     i = info_with([(U, "voicekit", None)], {"name": "remote-devices", "version": "1"})
     assert "bridge" in i["note"] and "'remote-devices'" in i["note"], i["note"]
+    assert "stable" in i["tool_name_prefixes"], i
     i = info_with([(U, "voicekit", None)], None)
     assert i["note"].startswith("One VoiceKit server, registered once"), i["note"]
+
+
+def test_server_info_names_modules_voicekit_does_not_load():
+    """server_info is the first stop for "hotkeys stopped working": it names
+    the modules VoiceKit doesn't load (the same _module_wiring check
+    list_automations makes, first ten and a count) and points at
+    read_hotkey_module; nothing when every module is wired in. A module
+    whose index and bridge-map lines remain with its file gone is named too
+    ("file missing"), by server_info and list_automations alike, and
+    delete_automation removes those lines."""
+    with _sandbox(reload=lambda: False) as d, \
+            _patched(_python_processes=lambda: [], _client_config_files=lambda: []):
+        (d / "hotkeys" / "_index.ahk").write_text("#Requires AutoHotkey v2.0\n", encoding="utf-8")
+        (d / "bridge-map.txt").write_text("; map\n", encoding="utf-8")
+        vk.create_hotkey_module("Wired Probe Zz", 'MsgBox("x")')
+        assert "problems" not in vk.server_info(), "all wired: nothing to say"
+        for i in range(12):
+            (d / "hotkeys" / f"LooseZz{i:02}.ahk").write_text("#Requires AutoHotkey v2.0\n",
+                                                             encoding="utf-8")
+        info = vk.server_info()
+        (p,) = info["problems"]
+        assert p.startswith("12 hotkey module(s) VoiceKit doesn't load") and "LooseZz00" in p \
+            and "LooseZz09" in p and "LooseZz10" not in p and "and 2 more" in p, p
+        assert "WiredProbeZz" not in p and "read_hotkey_module" in p, p
+        listed = [h["name"] for h in vk.list_automations()["hotkey_modules"] if "not_loaded" in h]
+        assert len(listed) == 12, listed
+        assert "file missing" not in p, p
+        # Lines left for a file that is gone.
+        idx, bm = d / "hotkeys" / "_index.ahk", d / "bridge-map.txt"
+        with open(idx, "a", encoding="utf-8") as fh:
+            fh.write('\n#Include "%A_ScriptDir%\\hotkeys\\GoneSmithZz.ahk"\n')
+        with open(bm, "a", encoding="utf-8") as fh:
+            fh.write("\nCtrl+Alt+Shift+Q|gone smith zz|hotkeys\\GoneSmithZz.ahk|2026-11-27\n")
+        (p,) = vk.server_info()["problems"]
+        assert "1 hotkey module(s) are still listed" in p and "(file missing): GoneSmithZz." in p \
+            and "delete_automation" in p and p.startswith("12 hotkey module(s)"), p
+        assert "(file missing): GoneSmithZz." in vk.list_automations()["note"]
+        vk.delete_automation("gone smith zz", type="hotkey_module")
+        assert "GoneSmithZz" not in idx.read_text(encoding="utf-8-sig") + \
+            bm.read_text(encoding="utf-8-sig")
+        assert "file missing" not in vk.server_info()["problems"][0]
+        for i in range(12):
+            (d / "hotkeys" / f"LooseZz{i:02}.ahk").unlink()
+        # Only the lines left: the sentence stands alone, bounded like the rest.
+        with open(idx, "a", encoding="utf-8") as fh:
+            fh.writelines(f'\n#Include "%A_ScriptDir%\\hotkeys\\GoneZz{i:02}.ahk"'
+                          for i in range(12))
+        (p,) = vk.server_info()["problems"]
+        assert p.startswith("12 hotkey module(s) are still listed") and "GoneZz09" in p \
+            and "GoneZz10" not in p and "and 2 more" in p, p
+
+
+def test_server_info_tells_orphans_from_live_clients():
+    """server_info blamed 'registered twice' whenever another server.py ran,
+    but Claude Desktop runs two processes per server (venv launcher +
+    interpreter) and may start more than one copy from one entry. Each
+    running server now names its client (the parent's image) and whether it
+    is alive; the note calls a live client's copies normal, an orphan safe
+    to end, and mentions double registration only for a same-client
+    duplicate. A parent created after the server is a reused pid: orphaned."""
+    import sys
+    srv = str(REAL_ROOT / "mcp" / "server.py")
+    gone = subprocess.Popen([sys.executable, "-c", "pass"], creationflags=vk._CREATE_NO_WINDOW)
+    gone.wait(timeout=30)
+    newer = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                             creationflags=vk._CREATE_NO_WINDOW)
+    try:
+        assert vk._server_client(newer.pid, os.getpid()) == \
+            (os.path.basename(sys.executable), True)
+        assert vk._server_client(os.getpid(), newer.pid) == ("", False), "a reused parent pid"
+        assert vk._server_client(os.getpid(), gone.pid) == ("", False)
+        rows = [
+            {"pid": 901, "ppid": os.getpid(), "cmd": f"venv\\python.exe {srv}", "started": "a"},
+            {"pid": 902, "ppid": 901, "cmd": f"python.exe {srv}", "started": "a"},
+            {"pid": 903, "ppid": gone.pid, "cmd": f"python.exe {srv}", "started": "b"},
+        ]
+        got = vk._mcp_server_processes(rows)
+        assert [(g["pids"], g["client_alive"]) for g in got] == [([901, 902], True), ([903], False)]
+        assert got[0]["client"] == os.path.basename(sys.executable) and got[1]["client"] == ""
+        with _patched(_client_config_files=lambda: [], _python_processes=lambda: rows):
+            note = vk.server_info()["note"]
+        assert "belong to a running client" in note and "normal" in note, note
+        assert "orphaned, pids 903" in note and "safe to end" in note, note
+        assert "two sets" not in note and "registered" not in note, \
+            "no double-registration talk without a same-client duplicate"
+    finally:
+        _reap(newer.pid)
 
 
 def test_paths_normalized_in_responses():
@@ -7752,7 +13449,7 @@ def test_paths_normalized_in_responses():
             "; probe\nask|File||\ntext|{{File}}||\n", encoding="utf-8")
         launched: list = []
 
-        def fake_launch(cmd, launched_as, file, wait, cwd=None, tokens=()):
+        def fake_launch(cmd, launched_as, file, wait, cwd=None, tokens=(), **_run):
             launched.append(cmd)
             return {"launched": launched_as, "file": file, "finished": False, "note": ""}
         with _patched(_ahk_processes=lambda: [], _launch_and_report=fake_launch):
@@ -7773,7 +13470,11 @@ def test_paths_normalized_in_responses():
             "authored source must round-trip byte-for-byte"
         assert prof.lower() in r["source"].lower()
         assert r["file"].startswith("%TEMP%"), r["file"]
-        assert "%TEMP%" in r["voicekit"]["install_root"], r["voicekit"]
+        # The full health block (server_info / list_automations) carries the
+        # install root normalized; other replies carry a slim one without it.
+        assert "install_root" not in r.get("voicekit", {}), r.get("voicekit")
+        li = server._guard(vk.list_automations)
+        assert "%TEMP%" in li["voicekit"]["install_root"], li["voicekit"]
         w = server._guard(vk.read_workflow, "Temp Open Zz")
         assert w["steps"][0]["a"] == steps[0]["a"], "read_workflow steps are exempt too"
         r = server._guard(vk.create_launch_macro, "Open Tmp Zz", None, tmp)
@@ -7786,6 +13487,105 @@ def test_paths_normalized_in_responses():
             assert False
         except ToolError as e:
             assert "%USERPROFILE%" in str(e) and prof.lower() not in str(e).lower(), str(e)
+
+
+def test_guard_health_block_rides_only_when_needed():
+    """server_info and list_automations carry the full health block; every
+    other reply carries nothing while all is well, and only the abnormal
+    fields plus the note when something is wrong (a master that went down
+    must still be news on the next reply of any tool)."""
+    server = _server_or_none()
+    if server is None:
+        return
+
+    def probe():
+        return {"ok": True}
+
+    healthy = {"master_running": True, "modules_loaded": 3, "version": "9.9", "install_root":
+               str(vk.REPO_ROOT), "server_stale": False, "pid": "1", "heartbeat_age_s": 2}
+    down = {**healthy, "master_running": False, "note": "VoiceKit isn't running, so no hotkey "
+            "or snippet works."}
+    with _sandbox():
+        with _patched(health=lambda: dict(healthy)):
+            assert "voicekit" not in server._guard(probe), "all well: no block"
+            full = server._guard(vk.list_automations)["voicekit"]
+            assert full["version"] == "9.9" and full["privacy"] and "install_root" in full, full
+            # server_info says version / install_root / server_stale itself,
+            # once: its health block leaves them out.
+            with _patched(_python_processes=lambda: [], _client_config_files=lambda: []):
+                si = server._guard(vk.server_info)
+            assert si["version"] == vk.VERSION and "server_stale" in si \
+                and si["install_root"], si
+            assert not ({"version", "install_root", "server_stale"} & set(si["voicekit"])) \
+                and si["voicekit"]["master_running"] is True, si["voicekit"]
+        with _patched(health=lambda: (_ for _ in ()).throw(RuntimeError("x"))), \
+                _patched(_python_processes=lambda: [], _client_config_files=lambda: []):
+            si = server._guard(vk.server_info)
+            assert "voicekit" not in si and si["version"] == vk.VERSION and si["install_root"], \
+                "version and install_root arrive even when the health block can't be built"
+        with _patched(health=lambda: dict(down)):
+            slim = server._guard(probe)["voicekit"]
+            assert slim["master_running"] is False and "isn't running" in slim["note"], slim
+            assert not ({"version", "install_root", "pid", "modules_loaded"} & set(slim)), slim
+            full = server._guard(vk.list_automations)["voicekit"]
+            assert full["master_running"] is False and full["modules_loaded"] == 3, full
+        with _patched(health=lambda: (_ for _ in ()).throw(RuntimeError("x"))):
+            assert server._guard(probe) == {"ok": True}, "health is never a reason to fail"
+
+
+def test_guard_os_errors_name_the_file_not_autohotkey():
+    """Only a missing AutoHotkey gets the 'is AutoHotkey installed?' hint; any
+    other file error says which file and that it may be open elsewhere or
+    read-only; a failed command carries the tail of its stderr. All of it
+    through the privacy pipeline."""
+    server = _server_or_none()
+    if server is None:
+        return
+    from fastmcp.exceptions import ToolError
+
+    def failing(exc):
+        def fn():
+            raise exc
+        return fn
+
+    def text(exc):
+        try:
+            server._guard(failing(exc))
+        except ToolError as e:
+            return str(e)
+        raise AssertionError("no error")
+
+    with _sandbox() as d:
+        locked = str(d / "workflows" / "Sheet.inputs.csv")
+        t = text(PermissionError(13, "Permission denied", locked))
+        assert "AutoHotkey" not in t and "open in another program" in t, t
+        assert str(d) not in t and "%TEMP%" in t, "the path goes through the privacy pipeline"
+        t = text(FileNotFoundError(2, "No such file or directory", str(d / "templates" / "x.ahk")))
+        assert "AutoHotkey" not in t and "isn't there" in t, t
+        t = text(FileNotFoundError(2, "The system cannot find the file specified", vk.AHK_EXE))
+        assert "Is AutoHotkey v2 installed" in t and "VOICEKIT_AHK" in t, t
+        t = text(subprocess.CalledProcessError(1, ["powershell"], stderr=b"New-Object : access denied"))
+        assert "exit code 1" in t and "access denied" in t and "AutoHotkey" not in t, t
+    # A missing name under the profile is masked into a token
+    # that runs on to the next '.word', so each sentence ends with its path
+    # and still reads whole after masking (a fake profile here).
+    with _privacy_sandbox(libs=()) as s:
+        gone = s.prof / "Documents" / "Zebra Holdings Zz" / "Smith ledger.xlsx"
+        t = text(FileNotFoundError(2, "No such file or directory", str(gone)))
+        assert t.startswith("File error: a file isn't there (No such file or directory). "
+                            "The file: %USERPROFILE%\\Documents\\<dir#"), t
+        assert "Zebra" not in t and "Smith" not in t, t
+        t = text(PermissionError(13, "Permission denied", str(gone)))
+        assert t.startswith("File error (PermissionError): Permission denied. Is it open in "
+                            "another program, or read-only? The file: %USERPROFILE%\\Documents\\"
+                            "<dir#"), t
+        ahk = str(s.prof / "AppData" / "Local" / "Programs" / "AutoHotkey Zz" / "AutoHotkey64.exe")
+        with _patched(AHK_EXE=ahk):
+            t = text(FileNotFoundError(2, "The system cannot find the file specified", ahk))
+        assert t.startswith("Couldn't run AutoHotkey (The system cannot find the file "
+                            "specified). Is AutoHotkey v2 installed? Set the VOICEKIT_AHK env var "
+                            "if it's somewhere else. Looked for: %USERPROFILE%\\AppData\\Local\\"
+                            "Programs\\<dir#"), t
 
 
 # ---------------------------------------------------------------------------
@@ -7809,7 +13609,7 @@ def _fake_batch_launch(loops=()):
     to pretend are running."""
     launched: list = []
 
-    def fake(cmd, launched_as, file, wait, cwd=None, tokens=()):
+    def fake(cmd, launched_as, file, wait, cwd=None, tokens=(), **_run):
         launched.append(cmd)
         return {"launched": launched_as, "file": file, "finished": False, "note": ""}
     procs = [{"pid": 4242, "started": "", "cmd": c} for c in loops]
@@ -8162,7 +13962,8 @@ def test_batch_source_dry_run_launches_nothing_and_hides_values_otherwise():
             r = vk.run_workflow_batch("Send Amount Zz", source=str(src))
             assert launched and r["passes"] == 22, r
             assert "SENTINEL" not in json.dumps(r) and "client.pdf" not in json.dumps(r), r
-            assert "never written" in r["results_land"] and "appended" in r["results_land"], r
+            assert "never written" in r["results_note"] and "appended" in r["results_note"], r
+            assert "results_land" not in r, "one note on where results go, not two"
             if server is None:
                 print("      (server half skipped: fastmcp not importable)")
                 return
@@ -8256,7 +14057,7 @@ def test_batch_source_own_sheet_runs_in_place():
         assert is_own(str(d / "amounts.csv")) == "0"
         assert r["source_kind"] == "workflow_sheet" and r["pass_rows"] == "2, 4", r
         assert r["skipped"] == {"blank": {"count": 1}}, r
-        assert "beside each row" in r["results_land"], r
+        assert "beside each row" in r["results_note"] and "results_land" not in r, r
         assert "next_cell_range" not in r
         _refused(lambda: vk.run_workflow_batch("Send Amount Zz", source=str(sheet),
                                                require=["Amount"]),
@@ -8328,9 +14129,49 @@ def test_batch_rows_and_source_are_exclusive_and_rows_mode_is_unchanged():
                                                source=str(d / "x.csv")), "exactly one of rows")
         _refused(lambda: vk.run_workflow_batch("Send Amount Zz", [{"Amount": 1, "Label": 2}],
                                                require=["Amount"], dry_run=True),
-                 "require, dry_run only apply with source=")
+                 "require only applies to a source file", "leave it out")
+        _refused(lambda: vk.run_workflow_batch("Send Amount Zz", [{"Amount": 1, "Label": 2}],
+                                               require=["Amount"], sheet="S"),
+                 "sheet and require only apply to a source file", "leave them out")
         vk.run_workflow_batch("Send Amount Zz", [{"amount": "1,5", "LABEL": "x"}])
         assert Path(launched[-1][3]).read_bytes() == b'\xef\xbb\xbfAmount,Label\r\n"1,5",x\r\n'
+
+
+def test_batch_rows_dry_run_previews_without_launching():
+    """run_workflow_batch(rows=..., dry_run=True) used to be refused, and the
+    refusal (like run_automation's dry-run refusal for a workflow with
+    inputs) pointed at a REAL batch. Now it checks the rows exactly as a
+    launch does — a missing input, an all-blank row and a password value are
+    refused; a key that answers no input is named — and replies with the
+    plan, writing and launching nothing. run_automation's refusal names only
+    ways that launch nothing, or says plainly that a batch really runs."""
+    with _sandbox() as d, _fake_batch_launch() as launched:
+        _batch_workflow(d, collect=True)
+        rows = [{"Amount": "1", "Label": "a"}, {"amount": "2", "LABEL": "b", "Labl": "x"}]
+        r = vk.run_workflow_batch("Send Amount Zz", rows, dry_run=True)
+        assert r["dry_run"] is True and r["launched"] is False and r["passes"] == 2, r
+        assert r["each_row_answers"] == ["Amount", "Label"] and r["ignored_keys"] == ["Labl"], r
+        assert r["collects"] == ["Result"] and "really runs on the desktop" in r["note"], r
+        assert "Smith" not in json.dumps(r) and '"1"' not in json.dumps(r), "values not echoed"
+        _refused(lambda: vk.run_workflow_batch("Send Amount Zz", [{"Amount": "1"}],
+                                               dry_run=True), "Row 1 is missing: Label")
+        _refused(lambda: vk.run_workflow_batch("Send Amount Zz", [{"Amount": "", "Label": " "}],
+                                               dry_run=True), "Row 1 has no values")
+        assert not launched and not list((d / "logs").glob("mcp-batch*.csv")), launched
+        # A password input: refused as a value, asked on screen in the plan.
+        _batch_workflow(d, "SignInZz", labels=("Amount", "Password"))
+        _refused(lambda: vk.run_workflow_batch("Sign In Zz", [{"Amount": "1", "Password": "Zebra"}],
+                                               dry_run=True), "which is a password")
+        p = vk.run_workflow_batch("Sign In Zz", [{"Amount": "1"}], dry_run=True)
+        assert p["asks_on_screen"] == ["Password"] and p["each_row_answers"] == ["Amount"], p
+        assert not launched, launched
+        # run_automation's dry-run refusal names a preview, not a real batch.
+        (d / "macros" / "SendAmountZz.ahk").write_text("; stub\n", encoding="utf-8")
+        e = _refused(lambda: vk.run_automation("Send Amount Zz", dry_run=True), "has inputs",
+                     "rows=[{...}], dry_run=True)", "dry_run=True). run_workflow_batch without "
+                     "dry_run really runs it")
+        assert "runs quietly" not in e, e
+        assert "test=True" in _refused(lambda: vk.run_automation("Send Amount Zz", test=True))
 
 
 # ---------------------------------------------------------------------------
@@ -8382,6 +14223,8 @@ def _privacy_sandbox(settings: str | None = None, libs=("_Common.ahk",)):
         pv._MAPS.clear()
         pv._KEY_CACHE.clear()
         pv._SETTINGS_CACHE.clear()
+        pv._SETTINGS_LAST_GOOD.clear()
+        pv._SETTINGS_SUSPECT.clear()
         tmp.cleanup()
 
 
@@ -8514,11 +14357,646 @@ def test_privacy_bare_names_are_masked_in_the_same_response():
         assert _pv({"t": "Client: Smith John"})["t"] == "Client: Smith John"
 
 
+def test_privacy_bare_pass_spares_keys_own_names_and_everyday_words():
+    """2026-12-23 field feedback: the bare-name pass rewrote an argument KEY
+    ('sheet=%TEMP%\\...\\sheet.csv' came back '<file#..>=...'), a sentence's
+    subject ('Zephyr rows ...' after a 'zephyr.csv' fixture), a readable
+    macro path ('macros\\<dir#..>.ahk' because a %TEMP% folder had the
+    automation's name) and VoiceKit's own temp names ('The <file#..> failed
+    to load'). Now: keys before '=' stay; a one-word name is replaced only in
+    a case it was found in or in ALL CAPS, and never when it is an everyday
+    file/data word or an automation's own name; text the path pass left
+    readable is never rewritten; VoiceKit's own temp folders and files are
+    readable by their exact shapes. Multi-part names keep the caseless
+    whole-word match (test_privacy_bare_names_are_masked_in_the_same_response)."""
+    old_ahk = os.environ.get("VOICEKIT_AHK")
+    libs = tuple(p.name for p in (REAL_ROOT / "lib").glob("*.ahk"))
+    try:
+        _privacy_bare_pass_cases(libs)
+    finally:
+        if old_ahk is None:
+            os.environ.pop("VOICEKIT_AHK", None)
+        else:
+            os.environ["VOICEKIT_AHK"] = old_ahk
+
+
+def _privacy_bare_pass_cases(libs):
+    with _privacy_sandbox(libs=libs) as s:
+        tok = rf"<(?:dir|file)#{_T}>"
+        # (1) An argument key is never a name.
+        r = _pv({"args": [f"sheet={s.temp}\\rr_fixture\\sheet.csv",
+                          f"--zephyr={s.temp}\\rr_fixture\\zephyr.csv"],
+                 "note": "Zephyr rows came from a test file.", "o": "read zephyr.csv; sheet 2",
+                 "z": "zephyr: 3 rows, ZEPHYR done, zephyr==x"})
+        a0, a1 = r["args"]
+        assert re.fullmatch(rf"sheet=%TEMP%\\<dir#{_T}>\\<file#{_T}>\.csv", a0), a0
+        assert re.fullmatch(rf"--zephyr=%TEMP%\\<dir#{_T}>\\<file#{_T}>\.csv", a1), a1
+        ztok = re.findall(tok, a1)[1]
+        assert r["note"] == "Zephyr rows came from a test file.", \
+            "a one-word name in another case is an ordinary word"
+        assert r["o"] == f"read {ztok}.csv; sheet 2", r["o"]
+        assert r["z"] == f"{ztok}: 3 rows, {ztok} done, {ztok}==x", \
+            "the found case and ALL CAPS are masked; '==' is no key"
+        # (2) An automation's own name, and a readable path, are never rewritten.
+        (s.root / "macros" / "ReconcileOrders.ahk").write_text("; x\n", encoding="utf-8")
+        mpath = "%USERPROFILE%\\AppData\\Local\\Programs\\VoiceKit\\macros\\ReconcileOrders.ahk"
+        r = _pv({"a": str(s.temp / "ReconcileOrders" / "r.html"),
+                 "b": str(s.root / "macros" / "ReconcileOrders.ahk"),
+                 "c": "ReconcileOrders finished", "d": "Reconcile Orders finished"})
+        assert re.fullmatch(rf"%TEMP%\\<dir#{_T}>\\<file#{_T}>\.html", r["a"]), r["a"]
+        assert r["b"] == mpath, r["b"]
+        assert r["c"] == "ReconcileOrders finished" and r["d"] == "Reconcile Orders finished", r
+        # A readable path whose name equals a masked client folder stays
+        # readable; the same name in prose elsewhere is still masked.
+        os.environ["VOICEKIT_AHK"] = "Q:\\AhkTools\\AutoHotkey64.exe"     # a tree outside the profile
+        # (Since the review of 2026-12-23 a readable name with a space is kept
+        # only when its folder lists it: test_privacy_review_findings_stay_closed.)
+        (s.root / "logs" / "Smith John.txt").write_text("x", encoding="utf-8")
+        r = _pv({"p": str(s.inv), "l": str(s.root / "logs" / "Smith John.txt"),
+                 "q": "Q:\\AhkTools\\Smith John\\notes.txt was read", "x": "Smith John called"})
+        dtok = re.findall(tok, r["p"])[1]
+        assert r["l"] == "%USERPROFILE%\\AppData\\Local\\Programs\\VoiceKit\\logs\\Smith John.txt", r
+        assert r["q"] == "Q:\\AhkTools\\Smith John\\notes.txt was read", r["q"]
+        assert r["x"] == f"{dtok} called", r["x"]
+        assert "\ue000" not in json.dumps(r) and "\ue001" not in json.dumps(r)
+        # Nothing to mask at all: still no marker left behind.
+        r = _pv({"l": str(s.root / "logs" / "a.txt")})
+        assert r["l"] == "%USERPROFILE%\\AppData\\Local\\Programs\\VoiceKit\\logs\\a.txt", r
+        # (3) VoiceKit's own temp folders and files are readable by exact shape.
+        own = {"n": "The snippet failed to load or run - see 'errors'.",
+               "e": f"{s.temp}\\vk-snippet-abcd_123\\snippet.ahk (snippet line 2)",
+               "p": f"{s.temp}\\vk-probe-k2j4h6g8\\probe-stdout.txt",
+               "r": f"{s.temp}\\VoiceKit\\runs\\r20261223-101500-a1b2c3\\test-log.txt",
+               "j": f"{s.temp}\\VoiceKit\\runs\\r20261223-101500-a1b2c3\\Smith.txt",
+               "w": f"{s.temp}\\vk-snippet-abcd123\\snippet.ahk",
+               "x": f"{s.temp}\\vk-snippet-abcd_123\\Smith.xlsx"}
+        r = _pv(own)
+        assert r["n"] == own["n"], r["n"]
+        assert r["e"] == "%TEMP%\\vk-snippet-abcd_123\\snippet.ahk (snippet line 2)", r["e"]
+        assert r["p"] == "%TEMP%\\vk-probe-k2j4h6g8\\probe-stdout.txt", r["p"]
+        assert r["r"] == "%TEMP%\\VoiceKit\\runs\\r20261223-101500-a1b2c3\\test-log.txt", r["r"]
+        assert re.fullmatch(rf"%TEMP%\\VoiceKit\\runs\\r20261223-101500-a1b2c3\\<file#{_T}>\.txt",
+                            r["j"]), "anything else in a run folder stays masked"
+        assert re.fullmatch(rf"%TEMP%\\<dir#{_T}>\\<file#{_T}>\.ahk", r["w"]), \
+            "only the exact 8-character suffix is VoiceKit's"
+        assert re.fullmatch(rf"%TEMP%\\vk-snippet-abcd_123\\<file#{_T}>\.xlsx", r["x"]), r["x"]
+        # (4) Everyday words as folder names don't shred prose.
+        for nm in ("out", "Final", "index", "Smith"):
+            (s.prof / "Documents" / nm).mkdir()
+        r = _pv({"f": [str(s.prof / "Documents" / nm / "a.pdf") for nm in ("out", "Final",
+                                                                          "index", "Smith")],
+                 "t": "2 out of 3 done; Final check; index rebuilt; FINAL",
+                 "s1": "Smith called", "s2": "SMITH called", "s3": "smith called"})
+        assert all("<dir#" in f for f in r["f"]), r["f"]
+        stok = re.findall(tok, r["f"][3])[0]
+        assert r["t"] == "2 out of 3 done; Final check; index rebuilt; FINAL", r["t"]
+        assert r["s1"] == f"{stok} called" and r["s2"] == f"{stok} called", r
+        # Changed by the review of 2026-12-23: a one-word name found
+        # Capitalised is matched caseless (only one found all lowercase,
+        # 'zephyr' above, keeps prose in other cases).
+        assert r["s3"] == f"{stok} called", "a Capitalised one-word name: caseless"
+        # (5) Through the server: a snippet's own temp folder is readable.
+        server = _server_or_none()
+        if server is not None:
+            g = server._guard(vk.run_ahk_snippet, "Out(A_ScriptDir)\nOut(A_ScriptName)", 30)
+            assert re.fullmatch(r"%TEMP%\\vk-snippet-[a-z0-9_]{8}\nsnippet\.ahk", g["output"]), g
+            g = server._guard(vk.run_ahk_snippet, "x := (", 30)
+            assert "snippet.ahk" in g.get("errors", "") and "<file#" not in json.dumps(g), g
+            assert "The snippet failed" in g.get("note", ""), g
+
+
+def test_privacy_status_titles_and_dialogs_mask_file_names():
+    """2026-12-23 field feedback: a hotkey body's status line ('Pasted <a
+    client's file>.xlsx'), an activity-log line, a dialog's text and the
+    window title of inspect_focus / dump_uia_tree ('2026 Plan - <name> -
+    Excel') carried client names outside any path, so only the lines that
+    happened to hold a full path came back masked. Now the fields listed in
+    voicekit_writer.TEXT_FIELDS mask every file name with an extension
+    (status, log and dialog text) and the document part of a window title
+    (the app name kept); the same name is then masked wherever else the
+    reply shows it; a masked title handed back as dump_uia_tree's window
+    still finds the window; and in strict mode a message the script itself
+    showed is sent as its length only."""
+    tok = rf"<file#{_T}>"
+    with _privacy_sandbox() as s:
+        tf = vk.TEXT_FIELDS["list_automations"]
+        texts = ["Wrote 2025 Ownership Map - Smith.html", "Pasted Smith Jane.xlsx into Summary",
+                 "Page 3 of 7", "Saved SplitPages.ahk at v1.3, e.g. example.com",
+                 "Read Report.pdf; wrote result.txt and logs\\body-status-Zz.txt",
+                 "Done: Smith John", "Opened ReconcileOrders.steps.txt"]
+        (s.root / "workflows" / "ReconcileOrders.steps.txt").write_text("; p\n", encoding="utf-8")
+        r = _pv({"hotkey_modules": [{"status": {"text": t}} for t in texts],
+                 "x": "2025 Ownership Map - Smith.html sent; smith jane.xlsx"}, text_fields=tf)
+        got = [m["status"]["text"] for m in r["hotkey_modules"]]
+        assert re.fullmatch(rf"Wrote {tok}\.html", got[0]), got[0]
+        assert re.fullmatch(rf"Pasted {tok}\.xlsx into Summary", got[1]), got[1]
+        assert got[2:] == texts[2:], "no file name, a program file, VoiceKit's own files, " \
+                                     "an everyday word and an automation stay as they are"
+        assert r["x"] == got[0][6:] + " sent; " + got[1][7:-13], \
+            "the same names elsewhere in the reply (multi-part: caseless)"
+        assert "Smith" not in json.dumps(r["x"]), r
+        # Through the server: list_automations with a real status file.
+        (s.root / "hotkeys" / "ExportZz.ahk").write_text("; module\n", encoding="utf-8")
+        (s.root / "logs" / "body-status-ExportZz.txt").write_text(
+            "2026-12-23 10:00:00|Wrote Smith Jane.xlsx (3 sheets)", encoding="utf-8")
+        (s.root / "logs" / "created.log").write_text(
+            "2026-12-23 10:00:01 | Split Pages | Saved Statement Smith.pdf (3 pages)\n",
+            encoding="utf-8")
+        server = _server_or_none()
+        if server is not None:
+            g = server._guard(vk.list_automations)
+            st = next(m for m in g["hotkey_modules"] if m["name"] == "Export Zz")["status"]["text"]
+            assert re.fullmatch(rf"Wrote {tok}\.xlsx \(3 sheets\)", st), st
+            assert "Smith" not in json.dumps(g), "every name in the listing is masked"
+            lg = server._guard(vk.read_log, "activity", 10, None)
+            assert re.fullmatch(rf"2026-12-23 10:00:01 \| Split Pages \| Saved {tok}\.pdf "
+                                rf"\(3 pages\)", lg["lines"][0]), lg
+        # Window titles: the document part, the app kept; a masked title
+        # handed back as dump_uia_tree's window finds the real window.
+        sent: list = []
+        title = "2026 Plan - Smith 1222 - Excel"
+
+        def probe(header):
+            def run(args, timeout=30):
+                sent.append(args)
+                return header + "\n\n" + f'Window "{title}"\n  Edit "Name Box"'
+            return run
+        hdr = (f"window_title={title}\nwindow_class=XLMAIN\nwindow_exe=EXCEL.EXE\nvisited=2\n"
+               f"cut_at_depth=0\nbudget_hit=0\ntime_hit=0\nlines_hit=0\nfingerprint=ab\nlines=2")
+        tf = vk.TEXT_FIELDS["dump_uia_tree"]
+        with _patched(_run_uia_probe=probe(hdr)):
+            r = _pv(vk.dump_uia_tree(None), text_fields=tf)
+            assert re.fullmatch(rf"{tok} - Excel", r["window_title"]), r["window_title"]
+            assert r["tree"].startswith(f'Window "{r["window_title"]}"'), r["tree"]
+            assert "Smith" not in json.dumps(r), r
+            _raises(lambda: vk.dump_uia_tree(r["window_title"], root_name=r["window_title"]),
+                    "didn't report the root element")      # the fake probe names no root
+            assert sent[-1][1] == title and sent[-1][6] == title, sent[-1]
+            if server is not None:
+                g = server._guard(vk.dump_uia_tree, r["window_title"])
+                assert sent[-1][1] == title and g["window_title"] == r["window_title"], g
+        for t, exe, kept in (("Book1 - Excel", "EXCEL.EXE", True),
+                             ("New Tab - Google Chrome", "chrome.exe", True),
+                             ("Smith John", "explorer.exe", False),
+                             ("Documents", "explorer.exe", True),
+                             ("Smith John", "notepad.exe", True),
+                             ("Zebra Holdings - Workflow Studio", "AutoHotkey64.exe", True)):
+            r = _pv({"window_title": t, "window_exe": exe}, text_fields=tf)
+            assert (r["window_title"] == t) == kept, (t, exe, r)
+        r = _pv({"window_title": "Smith John", "window_exe": "explorer.exe"}, text_fields=tf)
+        assert re.fullmatch(rf"<dir#{_T}>", r["window_title"]), r
+        # Dialogs: file names in their text and title masked; the text kept in
+        # paths mode (it is read_module_status' diagnostic).
+        dialogs = [{"title": "Export Zz", "text": "Totals 12,345.67 written to Smith Jane.xlsx",
+                    "kind": "message", "buttons": ["OK"], "pid": 7},
+                   {"title": "ExportZz.body.ahk", "text": "Error: no such file\n\u25b6 012: x()",
+                    "kind": "error", "buttons": ["ExitApp", "Continue"], "pid": 7}]
+        rows = [{"base": "ExportZz", "pid": 7, "started": "2026-12-23 10:00:00"}]
+        tf = vk.TEXT_FIELDS["read_module_status"]
+        with _patched(_body_processes=lambda: rows, _process_dialogs=lambda pids: dialogs):
+            r = _pv(vk.read_module_status("Export Zz"), text_fields=tf)
+            assert re.fullmatch(rf"Totals 12,345\.67 written to {tok}\.xlsx",
+                                r["dialog"]["text"]), r["dialog"]
+            assert r["dialogs"][1]["text"] == dialogs[1]["text"], r["dialogs"]
+            if server is not None:
+                g = server._guard(vk.read_module_status, "Export Zz")
+                assert "Smith" not in json.dumps(g) and "12,345.67" in g["dialog"]["text"], g
+    with _privacy_sandbox(settings="[Privacy]\nMode=strict\n") as s:
+        (s.root / "hotkeys" / "ExportZz.ahk").write_text("; module\n", encoding="utf-8")
+        with _patched(_body_processes=lambda: rows, _process_dialogs=lambda pids: dialogs):
+            r = _pv(vk.read_module_status("Export Zz"), text_fields=tf)
+        d0, d1 = r["dialogs"]
+        assert "text" not in d0 and d0["text_chars"] == len(dialogs[0]["text"]), d0
+        assert "text" not in r["dialog"] and r["dialog"]["title"] == "Export Zz", r["dialog"]
+        assert d1["text"] == dialogs[1]["text"], "AutoHotkey's error dialog keeps its text"
+        r = _pv({"dialogs": [{"kind": "MsgBox", "title": "T", "text": "Smith owes 40"},
+                             {"kind": "FileSelect", "title": "", "text": "C:\\Scans"}]},
+                text_fields=vk.TEXT_FIELDS["run_automation"])
+        assert r["dialogs"][0] == {"kind": "MsgBox", "title": "T", "text_chars": 13}, r
+        assert r["dialogs"][1]["text"] == "C:\\Scans", r
+        # A VkAlert / VkFinish record is a message the script showed: in
+        # strict mode its text goes as its length too, in every run reply
+        # (review 2026-12-23: it went out in full); its title keeps the
+        # status rule.
+        alert = {"title": "Smith Jane.xlsx", "text": "Totals 12,345.67 checked"}
+        for tool in ("run_automation", "read_job", "run_workflow_batch"):
+            r = _pv({"alerts": [dict(alert, final=True)]}, text_fields=vk.TEXT_FIELDS[tool])
+            a = r["alerts"][0]
+            assert "text" not in a and a["text_chars"] == len(alert["text"]), (tool, a)
+            assert re.fullmatch(rf"{tok}\.xlsx", a["title"]) and a["final"], (tool, a)
+    with _privacy_sandbox():
+        r = _pv({"alerts": [dict(alert)]}, text_fields=vk.TEXT_FIELDS["read_job"])
+        assert r["alerts"][0]["text"] == alert["text"], "paths mode keeps an alert's text"
+
+
+def test_privacy_review_findings_stay_closed():
+    """The review of 2026-12-23 (after the field-feedback changes to the
+    bare pass and the new status / title rules) found names that went out in
+    clear. Each is pinned here; every assertion failed before its fix.
+    F1/F9 the status rule cut a client file name at ', ' '; ' '. ' '(' '['
+    and took any relative folder named like one of VoiceKit's as VoiceKit's;
+    F2 a readable tree's last segment kept the prose after it from the bare
+    pass; F3 any name before '=' was skipped as an argument key; F4 a
+    one-word name was masked only in the found spelling; F5 incoming U+E000
+    / U+E001 shielded a name; F7 a title with no app part, or an AutoHotkey
+    window's, was sent as it is; F11 a temp folder in another case read as
+    VoiceKit's; and dump_uia_tree's page-mode root carried the page title.
+    Its verification found four more: D1 an extension followed by a curly
+    quote, '|', '-' or '}'; D2 'smith.jane.pdf' kept '.jane'; D3 the page
+    root kept a title's ' - Smith Jane' end; D4 'Smith="1"' read as a key."""
+    tok = rf"<(?:dir|file)#{_T}>"
+    with _privacy_sandbox() as s:
+        inv = str(s.inv)                        # ...\Clients\Smith John\2025 Invoice Smith.pdf
+        tf = vk.TEXT_FIELDS["read_log"]
+
+        def line(t):
+            return _pv({"lines": [t]}, text_fields=tf)["lines"][0]
+        # F1: the usual client file shapes are masked whole.
+        for t, kept in (("Saved Smith, Jane.pdf", "Saved "),
+                        ("Wrote Smith & James, LLC.xlsx", "Wrote "),
+                        ("Pasted Smith Jane (2025).xlsx", "Pasted "),
+                        ("Wrote Smith J. 2025.pdf", "Wrote "),
+                        ("Wrote Smith Jane [final].pdf", "Wrote "),
+                        ("Wrote Smith Jane.Xlsx", "Wrote "),
+                        ("Smith Jane wrote 2025.pdf", ""),
+                        ("Alive, on a dialog ('Smith Jane.pdf') - x", "Alive, on a dialog ('")):
+            got = line(t)
+            assert got.startswith(kept) and "Smith" not in got and "James" not in got \
+                and "Jane" not in got and re.search(tok, got), (t, got)
+        # D1 (verify 2026-12-23): an extension ends at any punctuation — a
+        # closing curly quote, '|', '-', '}', '>', a dash — not only . , ; : ) ].
+        for t, end in (("Saved \u201cSmith Jane.pdf\u201d ok", "\u201d ok"),
+                       ("Saved \u2018Smith Jane.pdf\u2019 ok", "\u2019 ok"),
+                       ("Saved Smith Jane.pdf|42", "|42"), ("Saved Smith Jane.pdf-done", "-done"),
+                       ("Saved Smith Jane.pdf}", "}"), ("Saved Smith Jane.pdf>x", ">x"),
+                       ("Saved Smith Jane.xlsx\u2014done", "\u2014done")):
+            got = line(t)
+            assert re.fullmatch(r"Saved \S?" + tok + r"\.(?:pdf|xlsx)" + re.escape(end), got), (t, got)
+        # D2: a dotted name in one case runs to its LAST extension.
+        for t, ext in (("Saved smith.jane.pdf", "pdf"), ("Saved SMITH.JANE.PDF", "PDF"),
+                       ("Saved james.smith.xlsx", "xlsx"), ("Saved jane.smith.final.csv", "csv"),
+                       ("Saved Smith, Jane & James (2025) v2.final.xlsx", "xlsx")):
+            got = line(t)
+            assert re.fullmatch(rf"Saved {tok}\.{ext}", got), (t, got)
+        # ...and an abbreviation, a version, a program file and a web name are no file.
+        for t in ("Saved SplitPages.ahk at v1.3, e.g. example.com", "Mr.Smith arrived",
+                  "Read Report.pdf; wrote result.txt and logs\\body-status-Zz.txt",
+                  "Built v1.2-beta and 3.5-4.0", "an index.html-like page",
+                  "see example.com/x, mail jane@example.com", "Saved Report.pdf.Next"):
+            assert line(t) == t, (t, line(t))
+        # F9: a relative folder is VoiceKit's only when the file is there.
+        for t in ("Saved docs\\Smith Jane.pdf", "Moved to tests/Smith Jane 2025.xlsx",
+                  "Saved logs\\Smith Jane.txt"):
+            got = line(t)
+            assert "Smith" not in got and re.search(tok, got), (t, got)
+        (s.root / "logs" / "Kept Name.txt").write_text("x", encoding="utf-8")
+        assert line("Saved logs\\Kept Name.txt") == "Saved logs\\Kept Name.txt"
+        # F2: prose after a readable path still gets the bare pass.
+        r = _pv({"p": inv,
+                 "u": str(s.prof / "AppData" / "Local" / "Programs" / "Python") +
+                 "\\Python312 crashed reading Smith John",
+                 "v": str(s.root / "macros" / "Nope") + " was sent to Smith John",
+                 "w": str(s.root / "macros" / "Nope.ahk") + " was sent to Smith John"})
+        dtok = re.findall(tok, r["p"])[1]
+        assert r["u"].endswith(f"\\Python312 crashed reading {dtok}"), r["u"]
+        assert r["v"].endswith(f"\\macros\\Nope was sent to {dtok}"), r["v"]
+        assert r["w"].endswith(f"\\macros\\Nope.ahk was sent to {dtok}"), r["w"]
+        old_ahk = os.environ.get("VOICEKIT_AHK")
+        os.environ["VOICEKIT_AHK"] = "Q:\\AhkTools\\AutoHotkey64.exe"
+        try:
+            r = _pv({"p": inv, "q": "Q:\\AhkTools\\lib crashed for Smith John",
+                     "o": "Q:\\AhkTools\\notes.txt was read by Smith John"})
+        finally:
+            if old_ahk is None:
+                os.environ.pop("VOICEKIT_AHK", None)
+            else:
+                os.environ["VOICEKIT_AHK"] = old_ahk
+        assert r["q"] == f"Q:\\AhkTools\\lib crashed for {dtok}", r["q"]
+        assert r["o"] == f"Q:\\AhkTools\\notes.txt was read by {dtok}", r["o"]
+        # F3: only an identifier before '=' and a path or quoted value is a key.
+        (s.prof / "Documents" / "Smith").mkdir()
+        r = _pv({"p": [inv, str(s.prof / "Documents" / "Smith" / "a.pdf")],
+                 "t": ["Smith John=1,234.56 James=2", "Smith=1,234.56",
+                       f"Smith={s.temp}\\a.csv", f"x Smith John={s.temp}\\a.csv",
+                       # D4: a quote alone is no path; a quoted path or a path is.
+                       'Smith="1,234.56"', "smith='x' y", 'x (SMITH="12")',
+                       f'Smith="{s.temp}\\zq9 x.csv"', 'Smith="C:\\Temp\\a b.csv"',
+                       "Smith=C:\\Temp\\a.csv"]})
+        stok = re.findall(tok, r["p"][1])[0]
+        assert r["t"][0] == f"{dtok}=1,234.56 James=2", r["t"]
+        assert r["t"][1] == f"{stok}=1,234.56", r["t"]
+        assert re.fullmatch(rf"Smith=%TEMP%\\{tok}\.csv", r["t"][2]), r["t"]
+        assert r["t"][3].startswith(f"x {dtok}=%TEMP%"), "a name with a space is never a key"
+        assert r["t"][4:7] == [f'{stok}="1,234.56"', f"{stok}='x' y", f'x ({stok}="12")'], r["t"]
+        assert re.fullmatch(rf'Smith="%TEMP%\\{tok}\.csv"', r["t"][7]), r["t"]
+        assert r["t"][8:] == ['Smith="C:\\Temp\\a b.csv"', "Smith=C:\\Temp\\a.csv"], r["t"]
+        # F4: a one-word name found Capitalised or in capitals: caseless.
+        for nm in ("SMITHJAMES", "jamesltd", "Zebraholdings"):
+            (s.prof / "Documents" / nm).mkdir()
+        r = _pv({"p": [str(s.prof / "Documents" / nm / "a.pdf") for nm in
+                       ("SMITHJAMES", "jamesltd", "Zebraholdings")],
+                 "t": "Smithjames called; SmithJames; Jamesltd paid; JAMESLTD; jamesltd; zebraholdings, ZebraHoldings"})
+        t1, t2, t3 = (re.findall(tok, p)[0] for p in r["p"])
+        assert r["t"] == (f"{t1} called; {t1}; Jamesltd paid; {t2}; {t2}; {t3}, {t3}"), r["t"]
+        # F5: incoming markers shield nothing and never vanish unseen.
+        r = _pv({"p": inv, "t": "page says \ue000Smith John\ue001 owes",
+                 "\ue000k\ue001": ["\ue001", "\ue000"]})
+        assert r["t"] == f"page says \ufffd{dtok}\ufffd owes", r["t"]
+        blob = json.dumps(r, ensure_ascii=False)
+        assert "\ue000" not in blob and "\ue001" not in blob and "\ufffdk\ufffd" in r, r
+        assert _pv("\ue000Smith John\ue001 " + inv).startswith(f"\ufffd{dtok}\ufffd "), \
+            "error text (a plain string) too"
+        # F7: titles with no app part, and AutoHotkey windows, get the status rule.
+        tt = vk.TEXT_FIELDS["inspect_focus"]
+        for title, exe in (("Smith Jane.xlsx", "EXCEL.EXE"), ("Smith Jane.pdf", "AutoHotkey64.exe"),
+                           ("Smith Jane.jpg \u200e- Photos", "Photos.exe")):
+            r = _pv({"window_title": title, "window_exe": exe, "ancestry": ["Smith Jane.xlsx"]},
+                    text_fields=tt)
+            assert "Smith" not in json.dumps(r), (title, r)
+        r = _pv({"window_title": "Smith Jane.xlsx  -  Saved - Excel", "window_exe": "EXCEL.EXE",
+                 "ancestry": ["Smith Jane.xlsx"]}, text_fields=tt)
+        assert "Smith" not in json.dumps(r), r
+        assert re.fullmatch(rf"{tok}\.jpg \u200e- Photos", _pv(
+            {"window_title": "Smith Jane.jpg \u200e- Photos", "window_exe": "Photos.exe"},
+            text_fields=tt)["window_title"]), "the app part stays"
+        # F11: the tempfile folders are VoiceKit's only in tempfile's own case.
+        r = _pv({"a": f"{s.temp}\\VK-SNIPPET-SMITHJAN\\snippet.ahk",
+                 "b": f"{s.temp}\\vk-snippet-smithjan\\SNIPPET.AHK",
+                 "c": f"{s.temp}\\vk-snippet-smithjan\\snippet.ahk"})
+        assert re.fullmatch(rf"%TEMP%\\{tok}\\{tok}\.ahk", r["a"]), r["a"]
+        assert re.fullmatch(rf"%TEMP%\\vk-snippet-smithjan\\{tok}\.AHK", r["b"]), r["b"]
+        assert r["c"] == "%TEMP%\\vk-snippet-smithjan\\snippet.ahk", r["c"]
+        # The page-mode root: the page title in it is masked WHOLE (D3: the
+        # title rule's app-part split kept ' - Smith Jane' at its end).
+        td = vk.TEXT_FIELDS["dump_uia_tree"]
+        for root, rest in (('Document "Smith Jane - Example Portal" <id=RootWebArea>',
+                            '" <id=RootWebArea>'),
+                           ('Document "Invoice 1234 - Smith Jane" <id=RootWebArea>',
+                            '" <id=RootWebArea>'),
+                           ('Document "Portal - Zebra Holdings Smith" @1,2 3x4', '" @1,2 3x4'),
+                           ('Document "Account \u2014 James Smith" = "https://x" @none',
+                            '" = "https://x" @none'),
+                           ('Document "Smith Jane.pdf" = "https://x" @1,2 30x40',
+                            '.pdf" = "https://x" @1,2 30x40'),
+                           ('Document "Smith Jane.pdf" @none', '.pdf" @none')):
+            hdr = ("window_title=Return - Google Chrome\nwindow_class=Chrome_WidgetWin_1\n"
+                   f"window_exe=chrome.exe\nscope=page\nroot={root}\nvisited=2\ncut_at_depth=0\n"
+                   "budget_hit=0\ntime_hit=0\nlines_hit=0\nfingerprint=ab\nlines=2")
+            with _patched(_run_uia_probe=lambda args, timeout=30, h=hdr, t=root:
+                          h + "\n\n" + t + '\n  Button "b"'):
+                r = _pv(vk.dump_uia_tree("ahk_exe chrome.exe"), text_fields=td)
+            assert re.fullmatch(rf'Document "{tok}' + re.escape(rest), r["root"]), r["root"]
+            assert not re.search("Smith|James|Zebra", json.dumps(r)), r
+        # ...with the window title's document part as the same token.
+        r = _pv({"window_title": "Invoice 1234 - Smith Jane - Google Chrome", "window_exe": "chrome.exe",
+                 "root": 'Document "Invoice 1234 - Smith Jane" <id=x>'}, text_fields=td)
+        wtok = re.fullmatch(rf"({tok}) - Google Chrome", r["window_title"]).group(1)
+        assert r["root"] == f'Document "{wtok}" <id=x>', r
+        assert _pv({"root": 'Document "New Tab" @none', "window_exe": "chrome.exe"},
+                   text_fields=td)["root"] == 'Document "New Tab" @none'
+        r = _pv({"root": 'Document [13 chars] <id=RootWebArea>', "window_exe": "chrome.exe"},
+                text_fields=td)
+        assert r["root"] == 'Document [13 chars] <id=RootWebArea>', r
+
+
+def test_privacy_long_lines_stay_linear():
+    """Review 2026-12-23: the status rule backtracked over a whole word at
+    every start (a 40,000-character word took 5 s, 80,000 about 20 s). Every
+    pass is linear now: a 200,000-character line of one word, of 'a.b.c...',
+    of 'x=x=...' and of a long word ending '.pdf' each take under a second,
+    in a status field, a plain field and a key, with a name found in the same
+    reply so the bare pass runs too. The 5,000-path bound is
+    test_privacy_adversarial_leaks_stay_closed's."""
+    with _privacy_sandbox() as s:
+        (s.prof / "Documents" / "xab").mkdir()
+        tf = vk.TEXT_FIELDS["read_log"]
+        for label, text in (("one word", "a" * 200_000), ("a.b.c", "a." * 100_000),
+                            ("x=x=", "x=" * 100_000), ("word.pdf", "ab" * 100_000 + ".pdf"),
+                            ("ab.", "ab." * 66_000 + "pdf"), ("spaces.pdf", "x .pdf" * 33_000),
+                            ("dots.", "." * 199_999 + "x")):
+            t0 = time.perf_counter()
+            _pv({"p": [str(s.inv), str(s.prof / "Documents" / "xab" / "a.pdf")], "lines": [text],
+                 "t": text, text[:60_000]: 1, "q": str(s.root / "macros") + "\\" + text},
+                text_fields=tf)
+            took = time.perf_counter() - t0
+            assert took < 1.0, f"{label}: {took:.2f} s"
+
+
+def test_privacy_stop_words_hold_no_names():
+    """Review 2026-12-23: the bare pass never replaces a word on its stop
+    lists, so a client folder 'Page' left 'Page called, PAGE' in clear. No
+    stop word may be a common surname or given name."""
+    names = ("Page Pages Book Bill Mark Rose Price Field Banks Cash Day Post Stone Reed Wood "
+             "Hall Lane King Law Long Small Young Gray Grey Brown White Green Black Jobs Job "
+             "List Sample Sheets Claude Bell Ward Cook Baker Hunter Archer Fisher Mason Porter "
+             "Carter Turner Walker Parker Cooper Hill Moore Rice Little Major Short Strong "
+             "Sharp Wise Best Good Love May June April Grace Hope Faith Joy Victor Frank Will "
+             "Bob Pat Sue Art Gene Dawn Summer Winter Spring Snow Frost Rain Storm Bird Fox "
+             "Wolf Lamb Swan Crane Drake Finch Nash Ray Lee Reid Case Chase Cross Dean Fry Gold "
+             "Silver Hart Hunt Jordan Kay Knight Lord Marsh Miles Noble Page Park Payne Pope "
+             "Read Rich Ross Sage Shepherd Steel Sterling Street Tanner Tucker Wells West "
+             "North South Bond Burns Hand Head Holmes Story Temple Bush Forest Glass Penny "
+             "Ball Bank Barber Bishop Booth Chamberlain Clay Coffee Cotton Dock Fields Ford "
+             "Fortune Gates Hale Hammer Hay Hood Horn Lake Land Lowe Mann Moon Rivers Root "
+             "Salt Sands Ship Sparks Spears Star Sweet Tower Waters Wing Woods").split()
+    stop = pv._KNOWN_WORDS | pv._VK_OWN_WORDS | pv._COMMON_WORDS
+    found = sorted({n for n in names if n.casefold() in stop})
+    assert not found, f"surnames or given names on a stop list: {found}"
+    with _privacy_sandbox() as s:
+        (s.prof / "Documents" / "Page").mkdir()
+        r = _pv({"p": str(s.prof / "Documents" / "Page" / "a.pdf"), "t": "Page called, PAGE"})
+        ptok = re.findall(rf"<dir#{_T}>", r["p"])[0]
+        assert r["t"] == f"{ptok} called, {ptok}", r
+
+
+def _text_field_values(obj, path):
+    """Every value at key_path `path` ('*' = each list item) in obj."""
+    if not path:
+        return [obj]
+    head, rest = path[0], path[1:]
+    if head == "*":
+        return [v for it in (obj if isinstance(obj, list) else []) for v in
+                _text_field_values(it, rest)]
+    if isinstance(obj, dict) and head in obj:
+        return _text_field_values(obj[head], rest)
+    return []
+
+
+def test_privacy_text_fields_hit_every_reply_shape():
+    """vk.TEXT_FIELDS names reply fields by key path, and a path that
+    matches nothing masks nothing, silently. So every listed tool must still
+    exist (a writer function the server routes through _guard), and the
+    reply shapes that carry status, alert and dialog text are BUILT here by
+    the writer itself (a run record and its listing, a running record on a
+    dialog, a finished background test run, a test run's report, a live
+    run's fields, list_running, the page-mode dump): each listed path is hit
+    by at least one of them, and a file name put in every such field comes
+    back masked."""
+    server_src = (REAL_ROOT / "mcp" / "server.py").read_text(encoding="utf-8")
+    for name in vk.TEXT_FIELDS:
+        assert callable(getattr(vk, name, None)), f"TEXT_FIELDS lists '{name}': no such tool"
+        assert f"_guard(vk.{name}" in server_src, f"TEXT_FIELDS lists '{name}': no server tool"
+    nm = "Smith Jane.xlsx"
+    hit: dict = {}
+
+    def check(tool, reply, keep=()):
+        for path, _kind in vk.TEXT_FIELDS[tool]:
+            if _text_field_values(reply, path):
+                hit.setdefault(tool, set()).add(path)
+        out = _pv(reply, text_fields=vk.TEXT_FIELDS[tool])
+        blob = json.dumps(out, ensure_ascii=False)
+        assert "Smith" not in blob, (tool, blob)
+        return out
+
+    def dialog(i):
+        return {"title": f"T{i} {nm}", "text": f"Saved {nm}", "kind": "MsgBox",
+                "buttons": ["OK"], "pid": 999_990 + i, "default": nm, "returned": nm}
+    with _privacy_sandbox() as s, _jobs_sandbox() as jobs, \
+            _patched(_enforce_orphan_lifetimes=lambda: [], _same_process_alive=lambda p, c: False):
+        def record(kind, files, ex=True, **meta):
+            jid = f"j20261223-1000{len(list(jobs.iterdir())):02d}-abcd"
+            d = jobs / jid
+            d.mkdir()
+            (d / "meta.json").write_text(json.dumps({"id": jid, "kind": kind, "name": "Zz",
+                                                     "mode": "run", "pid": 999_999, "created": 1,
+                                                     "started": "2026-12-23 10:00:00",
+                                                     "started_epoch": time.time() - 5, **meta}),
+                                         encoding="utf-8")
+            if ex:
+                (d / "exit.json").write_text(json.dumps({"state": "exited", "exit_code": 0,
+                                                         "ended": "2026-12-23 10:00:05",
+                                                         "ended_epoch": time.time()}),
+                                             encoding="utf-8")
+            for f, text in files.items():
+                (d / f).write_text(text, encoding="utf-8")
+            return jid
+        status = {"status.txt": time.strftime("%Y%m%d%H%M%S") + f"|Wrote {nm}",
+                  "alerts.txt": json.dumps({"title": nm, "text": f"Saved {nm}"}) + "\n"}
+        jid = record("automation", status)
+        report = {"uncaught_error": {"message": f"Can't open {nm}", "extra": nm},
+                  "module_errors": [{"message": f"Can't open {nm}", "extra": nm,
+                                     "script": "Zz.body.ahk"}],
+                  "dialogs": [dialog(1), dialog(2)], "dialog": dialog(3),
+                  "status": {"text": f"Wrote {nm}"}, "alerts": [{"title": nm, "text": nm}]}
+        jid2 = record("test_run", {"report.json": json.dumps(report)})
+        check("read_job", vk.read_job(jid))
+        check("read_job", vk.read_job(jid2))
+        # The listing is brief (review 2026-12-23: it carried every record's
+        # status, alerts and values, unmasked and unbounded): no text at all.
+        listing = check("read_job", vk.read_job(None))
+        assert listing["count"] == 2 and [j["job_id"] for j in listing["jobs"]] == [jid2, jid]
+        for j in listing["jobs"]:
+            assert set(j) <= set(vk._LISTING_KEYS) and j["name"] == "Zz", j
+        # A record still running, on one dialog and on two.
+        jid3 = record("automation", status, ex=False)
+        for dl in ([dialog(4)], [dialog(5), dialog(6)]):
+            with _patched(_same_process_alive=lambda p, c: True, _tree_of=lambda pid: [{"pid": pid}],
+                          _process_dialogs=lambda pids, dl=dl: [dict(d) for d in dl]):
+                out = check("read_job", vk.read_job(jid3))
+            assert "Smith" not in out.get("note", "x"), out
+        # A test run's report (run_automation, run_workflow_batch: the same
+        # top level), and a live run's fields.
+        folder = s.temp / "rr"
+        folder.mkdir()
+        lines = [{"kind": "MsgBox", "title": nm, "text": f"Saved {nm}"},
+                 {"kind": "InputBox", "title": "Client", "text": "Name?", "default": nm,
+                  "returned": nm},
+                 {"kind": "error", "message": f"Can't open {nm}", "extra": nm},
+                 {"kind": "error", "message": f"Can't open {nm}", "extra": nm,
+                  "script": str(s.root / "hotkeys" / "bodies" / "Zz.body.ahk")}]
+        (folder / "test-log.txt").write_text("\n".join(json.dumps(x) for x in lines),
+                                             encoding="utf-8")
+        (folder / "status.txt").write_text(time.strftime("%Y%m%d%H%M%S") + f"|Wrote {nm}", encoding="utf-8")
+        (folder / "alerts.txt").write_text(status["alerts.txt"], encoding="utf-8")
+        macro = s.root / "macros" / "Zz.ahk"
+        r = {"exit_code": 0, "duration_s": 1.0, "timed_out": False, "killed": [],
+             "left_running": [], "possibly_left_running": [], "cancelled": False}
+        rep = vk._test_report(folder, r, macro, False, False, "Zz", 5, "")
+        for tool in ("run_automation", "run_workflow_batch"):
+            for dl in ([dialog(7)], [dialog(8), dialog(9)]):
+                live = dict(rep)
+                with _patched(_process_dialogs=lambda pids, dl=dl: [dict(d) for d in dl]):
+                    vk._run_live_fields(live, folder, [1], False)
+                check(tool, live)
+        # list_running: a body's status line and the dialog it sits on.
+        rows = [{"base": "Zz", "pid": 999_990 + 10, "started": "2026-12-23 10:00:00"}]
+        with _patched(_body_processes=lambda: rows, _process_dialogs=lambda pids: [dialog(10)],
+                      body_status=lambda b: {"text": f"Wrote {nm}", "when": "x", "age_seconds": 1}):
+            check("list_running", vk.list_running())
+            (s.root / "hotkeys" / "Zz.ahk").write_text("; m\n", encoding="utf-8")
+            with _patched(_process_dialogs=lambda pids: [dialog(10), dialog(11)]):
+                check("read_module_status", vk.read_module_status("Zz"))
+        (s.root / "logs" / "body-status-Zz.txt").write_text(time.strftime("%Y%m%d%H%M%S") + f"|Wrote {nm}",
+                                                           encoding="utf-8")
+        check("list_automations", vk.list_automations())
+        (s.root / "logs" / "created.log").write_text(f"2026-12-23 | x | Saved {nm}\n",
+                                                     encoding="utf-8")
+        check("read_log", vk.read_log("activity", 10, None))
+        check("inspect_focus", {"window_title": f"{nm} - Excel", "window_exe": "EXCEL.EXE"})
+        hdr = ("window_title=Example - Google Chrome\nwindow_class=Chrome_WidgetWin_1\n"
+               f"window_exe=chrome.exe\nscope=page\nroot=Document \"{nm} - Example\" <id=R>\n"
+               "visited=2\ncut_at_depth=0\nbudget_hit=0\ntime_hit=0\nlines_hit=0\n"
+               "fingerprint=ab\nlines=1")
+        with _patched(_run_uia_probe=lambda args, timeout=30: hdr + "\n\nButton \"b\""):
+            check("dump_uia_tree", vk.dump_uia_tree("x"))
+    for tool, fields in vk.TEXT_FIELDS.items():
+        missed = [p for p, _k in fields if p not in hit.get(tool, set())]
+        assert not missed, f"{tool}: TEXT_FIELDS paths no built reply has: {missed}"
+
+
+def test_privacy_health_says_what_is_not_masked():
+    """2026-12-23 field feedback: 'privacy: paths' next to the health block
+    read as 'everything private is hidden'. server_info's block (only there:
+    it is read once a session) carries one fixed sentence per mode saying
+    what is NOT masked and where the guide says more; list_automations' full
+    block and every slim block never do. The guide's 'What masking is not'
+    names the one-word and everyday-word rules, and the testing guide asks
+    for sample names in fixtures."""
+    import guides
+    server = _server_or_none()
+    text = guides.PRIVACY
+    for needle in ("one-word name", "everyday", "file name with an extension",
+                   "document part of a window title", "never appear in a path"):
+        assert needle in " ".join(text.split()), needle
+    assert "Zebra Holdings" in guides.TESTING and "never a name read off" in \
+        " ".join(guides.TESTING.split())
+    if server is None:
+        return
+    for mode in ("paths", "strict", "off"):
+        assert server._PRIVACY_NOT_MASKED[mode] and len(server._PRIVACY_NOT_MASKED[mode]) < 330
+    assert "find='masking is not'" in server._PRIVACY_NOT_MASKED["paths"]
+    # The review of 2026-12-23: the sentence claimed 'cell text (only file
+    # names in them are)', which no field does. It claims what protect() does.
+    for mode in ("paths", "strict"):
+        said = server._PRIVACY_NOT_MASKED[mode]
+        assert "sheet cells" in said and "file names with an extension" in said, said
+        assert "cell text" not in said, said
+    for needle in ("sheet cells", "starts with a digit", "all lowercase",
+                   "another separator", "AutoHotkey window", "page dump's root"):
+        assert needle in " ".join(text.split()), needle
+    part = vk.read_reference("privacy", find="masking is not")
+    assert part.get("sections") == 1 and "== What masking is not ==" in part["code"], part
+    healthy = {"master_running": True, "modules_loaded": 3, "version": "9.9", "install_root":
+               "x", "server_stale": False, "pid": "1", "heartbeat_age_s": 2}
+    down = {**healthy, "master_running": False, "note": "VoiceKit isn't running."}
+    for ini, mode in ((None, "paths"), ("[Privacy]\nMode=strict\n", "strict"),
+                      ("[Privacy]\nMode=off\n", "off")):
+        with _privacy_sandbox(settings=ini), _patched(health=lambda: dict(healthy)), \
+                _patched(_python_processes=lambda: [], _client_config_files=lambda: []):
+            si = server._guard(vk.server_info)["voicekit"]
+            assert si["privacy"] == mode and \
+                si["privacy_not_masked"] == server._PRIVACY_NOT_MASKED[mode], si
+            assert "privacy_not_masked" not in server._guard(vk.list_automations)["voicekit"]
+        with _privacy_sandbox(settings=ini), _patched(health=lambda: dict(down)):
+            slim = server._guard(lambda: {"ok": True})["voicekit"]
+            assert "privacy_not_masked" not in slim, slim
+
+
 def test_privacy_mask_roots_and_settings_reload():
     """MaskRoots adds roots outside the profile (a drive folder, a UNC share):
     the root stays, every name under it is masked; a sibling that merely
     starts with the root's name is not. The mode is re-read when the file
-    changes; an unknown Mode falls back to paths and says so."""
+    changes; an unknown Mode reads as strict and says so."""
     ini = "[Privacy]\nMode=paths\nMaskRoots=Q:\\Clients; \\\\srv\\share\\clients ;relative\\x\n"
     with _privacy_sandbox(settings=ini) as s:
         cfg = pv.settings(s.root)
@@ -8536,12 +15014,505 @@ def test_privacy_mask_roots_and_settings_reload():
         ini_p = s.root / "logs" / "settings.ini"
         ini_p.write_text("[privacy]\nmode = OFF\n", encoding="utf-16")   # AHK IniWrite's encoding
         os.utime(ini_p, ns=(time.time_ns(), time.time_ns() + 10_000_000))
-        assert pv.mode(s.root) == "off"
+        assert pv.mode(s.root) == "paths", "a weaker save is held for a moment first"
+        assert _settings_saved(s.root)["mode"] == "off"
         assert _pv(str(s.inv)) == "%USERPROFILE%\\Documents\\Clients\\Smith John\\2025 Invoice Smith.pdf", \
             "off: phase-1 normalization only"
         ini_p.write_text("[Privacy]\nMode=none\n", encoding="utf-8")
         os.utime(ini_p, ns=(time.time_ns(), time.time_ns() + 20_000_000))
-        assert pv.mode(s.root) == "paths" and "using paths" in pv.settings(s.root)["note"]
+        # An unknown word: the user meant to set something, so the strictest.
+        assert pv.mode(s.root) == "strict" and "using strict" in pv.settings(s.root)["note"]
+
+
+def test_settings_ini_is_read_like_iniread():
+    """logs\\settings.ini is shared by all of VoiceKit, and a strict parse of
+    the whole file made ONE junk line anywhere (or a key above the first
+    section) fall back to every default: Mode=strict became paths (masking
+    failed open) and MaxWaitSeconds was dropped, while AutoHotkey's IniRead
+    kept reading the file. Both readers now share privacy.read_ini: junk
+    lines skipped, the FIRST value of a duplicate key wins (as with IniRead),
+    UTF-16 (IniWrite) / UTF-8 / ANSI; 'couldn't be read' only for a real
+    read failure."""
+    def write(p, text, enc="utf-8"):
+        p.write_text(text, encoding=enc)
+        os.utime(p, ns=(time.time_ns(), time.time_ns() + 10_000_000 * (1 + write.n)))
+        write.n += 1
+        vk._MCP_SETTINGS_CACHE.clear()
+    write.n = 0
+    with _privacy_sandbox() as s:
+        ini = s.root / "logs" / "settings.ini"
+        write(ini, "stray=1\n[Studio]\nTheme=dark\nthis is junk\n[Privacy]\nMode=strict\n"
+                   "[MCP]\nMaxWaitSeconds=30\n[Recorder]\nbare word\n")
+        cfg = pv.settings(s.root)
+        assert cfg["mode"] == "strict" and cfg["note"] == "", cfg
+        assert vk.max_wait_s() == 30
+        write(ini, "[Privacy]\nMode=off\nMode=strict\n[privacy]\nmode=paths\n")
+        assert pv.mode(s.root) == "strict", "a duplicate never weakens the mode: the strictest"
+        write(ini, "[Privacy]\nMode strict\nMode=strict\n")
+        cfg = pv.settings(s.root)
+        assert cfg["mode"] == "strict" and "line 2" in cfg["note"], cfg
+        # What AutoHotkey's IniWrite makes: UTF-16LE with a BOM.
+        ini.write_bytes(b"\xff\xfe" + "[Studio]\r\nx=1\r\n[Privacy]\r\nMode=strict\r\n"
+                        "[MCP]\r\nMaxWaitSeconds=45\r\n".encode("utf-16-le"))
+        os.utime(ini, ns=(time.time_ns(), time.time_ns() + 900_000_000))
+        vk._MCP_SETTINGS_CACHE.clear()
+        assert pv.mode(s.root) == "strict" and vk.max_wait_s() == 45
+        write(ini, "[Privacy]\nMode=strict\n", enc="cp1252")
+        assert pv.mode(s.root) == "strict"
+    vk._MCP_SETTINGS_CACHE.clear()
+    # The Win32 call's view: '[B' (no ']') names section B; a section written
+    # a second time is skipped whole. `every` keeps each value written.
+    every: dict = {}
+    sections, skipped = pv.parse_ini("top=1\n[A]\nk = v \n; c\n# c\n[B\nz=2\n[a]\nk=w\nj=3\n",
+                                     every=every)
+    assert sections == {"a": {"k": "v"}, "b": {"z": "2"}} and [n for _s, n in skipped] == [1], \
+        (sections, skipped)
+    assert every == {"a": {"k": ["v", "w"], "j": ["3"]}, "b": {"z": ["2"]}}, every
+    assert pv.parse_ini("[P]\nk=1\n", first_line_hidden=True)[0] == {}, \
+        "a UTF-8 BOM hides line 1's header from the Win32 call"
+    assert [pv.unquote(v) for v in ("'strict'", '" strict "', '"strict', "a\"b\"", '""')] == \
+        ["strict", "strict", '"strict', 'a"b"', ""]
+
+
+def _settings_saved(root) -> dict:
+    """privacy.settings once the hold on a weaker save is over: the first
+    read after a change that weakens the last clean read keeps the stricter
+    setting, and a later call that reads the same bytes again uses them."""
+    with _patched_attr(pv, "_SUSPECT_HOLD_S", 0.0), _patched_attr(pv, "_READ_RETRY_S", 0.0):
+        pv.settings(root)
+        return pv.settings(root)
+
+
+def _profile_api():
+    """kernel32's GetPrivateProfileStringW / WritePrivateProfileStringW —
+    what AutoHotkey's IniRead / IniWrite call, so the Connect Claude dialog's
+    view of settings.ini can be checked without running AutoHotkey."""
+    import ctypes
+    k = ctypes.WinDLL("kernel32")
+
+    def read(path, sect, key):
+        buf = ctypes.create_unicode_buffer(4096)
+        k.GetPrivateProfileStringW(sect, key, "", buf, 4096, str(path))
+        return buf.value
+
+    def write(path, sect, key, value):
+        assert k.WritePrivateProfileStringW(sect, key, value, str(path))
+    return read, write
+
+
+def test_settings_ini_never_reads_weaker_than_the_user_chose():
+    """A duplicate [Privacy] section or key, an unclosed '[Privacy'
+    header, quotes, an unknown word and a UTF-8 byte-order mark (which hides
+    the first section from IniRead, so the Connect Claude dialog's IniWrite
+    appends a second one) each read WEAKER than the dialog shows. Now Mode
+    is the strictest of every value written and of IniRead's reading;
+    AllowBlanketUnmask needs every value to allow it; MaskRoots is the
+    union; a setting written more than once says so in the note."""
+    order = {"off": 0, "paths": 1, "strict": 2}
+    api_read, api_write = _profile_api()
+    bom8, bom16 = b"\xef\xbb\xbf", b"\xff\xfe"
+    cases = [
+        # (label, bytes, expected mode, a note fragment or "")
+        ("plain", b"[Privacy]\r\nMode=strict\r\n", "strict", ""),
+        ("off", b"[Privacy]\r\nMode=off\r\n", "off", ""),
+        ("dup key", b"[Privacy]\r\nMode=off\r\nMode=strict\r\n", "strict", "more than once"),
+        ("dup section", b"[Privacy]\r\nMode=off\r\n[Studio]\r\nA=1\r\n[Privacy]\r\nMode=strict\r\n",
+         "strict", "more than once"),
+        ("first section has no Mode",
+         b"[Privacy]\r\nMaskRoots=Q:\\x\r\n[Privacy]\r\nMode=off\r\n", "paths", ""),
+        ("unclosed header", b"[Privacy\r\nMode=strict\r\n", "strict", ""),
+        ("single quotes", b"[Privacy]\r\nMode='strict'\r\n", "strict", ""),
+        ("double quotes, spaces", b"[Privacy]\r\nMode=\" strict \"\r\n", "strict", ""),
+        ("unknown word", b"[Privacy]\r\nMode=tight\r\n", "strict", "using strict"),
+        ("inline comment", b"[Privacy]\r\nMode=strict ; tighter\r\n", "strict", "using strict"),
+        ("UTF-8 BOM off", bom8 + b"[Privacy]\r\nMode=off\r\n", "paths", "byte-order mark"),
+        ("UTF-8 BOM off, then the dialog's strict",
+         bom8 + b"[Privacy]\r\nMode=off\r\n[Privacy]\r\nMode=strict\r\n", "strict", "more than once"),
+        ("UTF-16LE", bom16 + "[Privacy]\r\nMode=off\r\n".encode("utf-16-le"), "off", ""),
+        ("UTF-16LE dup", bom16 + "[Privacy]\r\nMode=off\r\n[Privacy]\r\nMode=paths\r\n"
+                                 .encode("utf-16-le"), "paths", "more than once"),
+        ("UTF-16LE torn mid-save", bom16 + "[Privacy]\r\nMode=off\r\n".encode("utf-16-le")[:-1],
+         "strict", "mid-save"),
+    ]
+    with _privacy_sandbox() as s:
+        ini = s.root / "logs" / "settings.ini"
+        for n, (label, raw, want, note) in enumerate(cases):
+            ini.write_bytes(raw)
+            os.utime(ini, ns=(time.time_ns(), time.time_ns() + 10_000_000 * (n + 1)))
+            pv._SETTINGS_LAST_GOOD.clear()
+            cfg = pv.settings(s.root)
+            assert cfg["mode"] == want, (label, cfg)
+            assert note in cfg["note"], (label, cfg)
+            # Never weaker than what IniRead (the dialog) sees.
+            seen = pv.unquote(api_read(ini, "Privacy", "Mode")).lower()
+            seen = seen if seen in order else ("paths" if not seen else "strict")
+            assert order[cfg["mode"]] >= order[seen], (label, seen, cfg)
+        # AllowBlanketUnmask: every value must allow it; MaskRoots: the union.
+        ini.write_bytes(b"[Privacy]\r\nAllowBlanketUnmask=1\r\nMaskRoots=Q:\\A\r\n"
+                        b"[Privacy]\r\nAllowBlanketUnmask=0\r\nMaskRoots=\"Q:\\B; q:\\a\"\r\n")
+        os.utime(ini, ns=(time.time_ns(), time.time_ns() + 900_000_000))
+        cfg = pv.settings(s.root)
+        assert cfg["allow_blanket_unmask"] is False and cfg["mask_roots"] == ["Q:\\A", "Q:\\B"], cfg
+        assert "MaskRoots and AllowBlanketUnmask more than once" in cfg["note"], cfg
+        ini.write_bytes(b"[Privacy]\r\nAllowBlanketUnmask=\"1\"\r\n")
+        os.utime(ini, ns=(time.time_ns(), time.time_ns() + 950_000_000))
+        assert _settings_saved(s.root)["allow_blanket_unmask"] is True, "a quoted 1 is a 1"
+        # What IniWrite does to each encoding (the Win32 call behind it), and
+        # every result reads strict here as in IniRead.
+        for label, start in (("UTF-16LE", bom16 + "[Privacy]\r\nMode=off\r\n".encode("utf-16-le")),
+                             ("ANSI", "[Privacy]\r\nMode=off\r\n".encode("cp1252")),
+                             ("UTF-8 BOM", bom8 + b"[Privacy]\r\nMode=off\r\n")):
+            ini.write_bytes(start)
+            api_write(ini, "Privacy", "Mode", "strict")
+            api_write(ini, "MCP", "MaxWaitSeconds", "30")
+            os.utime(ini, ns=(time.time_ns(), time.time_ns() + 990_000_000))
+            vk._MCP_SETTINGS_CACHE.clear()
+            raw = ini.read_bytes()
+            assert api_read(ini, "Privacy", "Mode") == "strict", label
+            assert pv.mode(s.root) == "strict" and vk.max_wait_s() == 30, (label, raw)
+            assert "mid-save" not in pv.settings(s.root)["note"], ("IniWrite's file is whole",
+                                                                   label, raw)
+            if label == "UTF-8 BOM":
+                assert raw.count(b"[Privacy]") == 2, "IniWrite can't see the BOM'd section"
+            else:
+                assert raw.count("[Privacy]".encode("utf-16-le" if label == "UTF-16LE"
+                                                    else "cp1252")) == 1, (label, raw)
+    vk._MCP_SETTINGS_CACHE.clear()
+
+
+def test_unreadable_settings_ini_is_never_read_weaker():
+    """A read that fails (a sharing violation from a virus scanner or a
+    backup leaves the mtime alone) is retried, then read as the last clean
+    settings or, with none, as strict, never as the default 'paths', and it
+    is never cached as a clean read. A UTF-16 file caught mid-save reads
+    stricter, with a note. Neither grants AllowBlanketUnmask."""
+    real = Path.read_bytes
+    calls = {"n": 0, "fail": 0}
+
+    def flaky(self):
+        if self.name == "settings.ini" and calls["fail"]:
+            calls["n"] += 1
+            calls["fail"] -= 1
+            raise PermissionError(32, "The process cannot access the file")
+        return real(self)
+    with _privacy_sandbox(settings="[Privacy]\nMode=off\nAllowBlanketUnmask=1\n") as s, \
+            _patched_attr(Path, "read_bytes", flaky), _patched_attr(pv, "_READ_RETRY_S", 0.0), \
+            _patched_attr(pv, "_SUSPECT_HOLD_S", 0.0):
+        ini = s.root / "logs" / "settings.ini"
+        calls["fail"] = 99
+        cfg = pv.settings(s.root)
+        assert cfg["mode"] == "strict" and "couldn't be read" in cfg["note"], cfg
+        assert calls["n"] == pv._READ_TRIES, "retried before giving up"
+        calls["fail"] = 2                      # fails twice, then reads
+        assert pv.settings(s.root)["mode"] == "off", "a brief lock is retried through"
+        calls["fail"] = 0
+        assert pv.settings(s.root)["mode"] == "off", "the failure was not cached"
+        os.utime(ini, ns=(time.time_ns(), time.time_ns() + 50_000_000))
+        calls["fail"], calls["n"] = 99, 0
+        cfg = pv.settings(s.root)
+        # The last clean read, but never weaker than the default: IniRead of a
+        # file it can't open is the default too.
+        assert cfg["mode"] == "paths" and "last read" in cfg["note"], cfg
+        assert cfg["allow_blanket_unmask"] is False, "a failed read never grants the blanket form"
+        calls["fail"] = 0
+        cfg = pv.settings(s.root)
+        assert cfg["note"] == "" and cfg["allow_blanket_unmask"] is True, \
+            "the next clean read is used again"
+        # A torn UTF-16 read: stricter of it and the last clean read, not cached.
+        ini.write_bytes(b"\xff\xfe" + "[Privacy]\r\nMode=strict\r\n".encode("utf-16-le"))
+        os.utime(ini, ns=(time.time_ns(), time.time_ns() + 60_000_000))
+        assert pv.mode(s.root) == "strict"
+        ini.write_bytes(b"\xff\xfe" + "[Privacy]\r\nMode=off\r\n".encode("utf-16-le")[:-1])
+        os.utime(ini, ns=(time.time_ns(), time.time_ns() + 70_000_000))
+        cfg = pv.settings(s.root)
+        assert cfg["mode"] == "strict" and "mid-save" in cfg["note"], cfg
+        assert str(ini) not in pv._SETTINGS_CACHE or \
+            pv._SETTINGS_CACHE[str(ini)][1]["mode"] == "strict", "a suspect read isn't cached"
+    # A file that may be half written (Mode= with no value, a [Privacy]
+    # header with nothing after it, a last line with no line end inside
+    # [Privacy] or that may be a cut '[Privacy]' header) is suspect: not
+    # cached, not kept as last good, never weaker than the last good, strict
+    # with no blanket unmask when there is none. An empty file, or a last line
+    # with no line end anywhere else (Notepad saves that way), is whole;
+    # after a last good read that protected more, it is held as weaker.
+    u16 = lambda t: b"\xff\xfe" + t.encode("utf-16-le")
+    half = [("Mode= with no value", u16("[Privacy]\r\nMode=\r\n")),
+            ("Mode='' quoted empty", b"[Privacy]\r\nMode=''\r\n"),
+            ("header only", u16("[Privacy]\r\n")),
+            ("cut inside [Privacy]", u16("[Privacy]\r\nMode=off")),
+            ("cut [Privacy] header", u16("[AI]\r\nKey=abc\r\n[Pri")),
+            ("cut to a lone [", u16("[AI]\r\nKey=abc\r\n[")),
+            ("cut header, spaced", b"[AI]\r\nKey=abc\r\n [ PRIV"),
+            ("blanket, cut", u16("[Privacy]\r\nAllowBlanketUnmask=1\r\nMode=off")),
+            ("blanket, torn UTF-16",
+             u16("[Privacy]\r\nAllowBlanketUnmask=1\r\nMode=off\r\n")[:-1])]
+    weaker_only = [("empty", b""), ("BOM only", b"\xff\xfe"),
+                   ("cut before [Privacy]", u16("[AI]\r\nKey=abc"))]
+    with _privacy_sandbox() as s, _patched_attr(pv, "_READ_RETRY_S", 0.0):
+        ini = s.root / "logs" / "settings.ini"
+        for n, (label, raw) in enumerate(half + weaker_only):
+            pv._SETTINGS_LAST_GOOD.clear()
+            pv._SETTINGS_CACHE.clear()
+            if (label, raw) in half:
+                ini.write_bytes(raw)
+                os.utime(ini, ns=(time.time_ns(), time.time_ns() + 10_000_000 * (n + 1)))
+                cfg = pv.settings(s.root)
+                assert cfg["mode"] == "strict" and cfg["allow_blanket_unmask"] is False, \
+                    (label, cfg)
+                assert "mid-save" in cfg["note"], (label, cfg)
+                assert str(ini) not in pv._SETTINGS_CACHE and \
+                    str(ini) not in pv._SETTINGS_LAST_GOOD, (label, "a suspect read isn't kept")
+            # With a clean strict read before it: still strict, not 'paths'.
+            ini.write_bytes(u16("[Privacy]\r\nMode=strict\r\nAllowBlanketUnmask=1\r\n"))
+            os.utime(ini, ns=(time.time_ns(), time.time_ns() + 10_000_000 * (n + 1) + 1_000_000))
+            assert pv.mode(s.root) == "strict"
+            ini.write_bytes(raw)
+            os.utime(ini, ns=(time.time_ns(), time.time_ns() + 10_000_000 * (n + 1) + 2_000_000))
+            cfg = pv.settings(s.root)
+            assert cfg["mode"] == "strict", (label, "never weaker than the last good")
+            assert cfg["allow_blanket_unmask"] is False, (label, "blanket only from a whole read")
+            assert "mid-save" in cfg["note"], (label, cfg)
+            assert pv._SETTINGS_LAST_GOOD[str(ini)]["mode"] == "strict", label
+        # A blanket unmask the last clean read allowed is not granted by a
+        # torn read, even one whose text allows it too.
+        pv._SETTINGS_LAST_GOOD.clear()
+        ini.write_bytes(u16("[Privacy]\r\nAllowBlanketUnmask=1\r\n"))
+        os.utime(ini, ns=(time.time_ns(), time.time_ns() + 500_000_000))
+        assert pv.settings(s.root)["allow_blanket_unmask"] is True
+        ini.write_bytes(u16("[Privacy]\r\nMode=off\r\nAllowBlanketUnmask=1"))
+        os.utime(ini, ns=(time.time_ns(), time.time_ns() + 510_000_000))
+        assert pv.settings(s.root)["allow_blanket_unmask"] is False
+        # Whole files: a fresh install with no [Privacy] section reads as the
+        # default and is cached, whether or not its last line has a line end
+        # (Notepad's save), in every encoding, and so does an empty file with
+        # no clean read before it; so does a cut last line in a section AFTER
+        # a whole [Privacy] one, and an empty [Privacy] header with another
+        # section after it.
+        notepad = "[Studio]\r\nX=1"
+        for n, (label, raw, want) in enumerate([
+                ("fresh install, no [Privacy]", u16("[AI]\r\nKey=abc\r\n"), "paths"),
+                ("no [Privacy], no final line end, UTF-16", u16(notepad), "paths"),
+                ("no [Privacy], no final line end, UTF-8 BOM",
+                 b"\xef\xbb\xbf" + notepad.encode(), "paths"),
+                ("no [Privacy], no final line end, UTF-8", notepad.encode(), "paths"),
+                ("no [Privacy], no final line end, ANSI", notepad.encode("cp1252"), "paths"),
+                ("cut to another header", u16("[AI]\r\nKey=abc\r\n[Stu"), "paths"),
+                ("empty", b"", "paths"), ("BOM only", b"\xff\xfe", "paths"),
+                ("cut after a whole [Privacy]", u16("[Privacy]\r\nMode=off\r\n[AI]\r\nKey=ab"), "off"),
+                ("empty [Privacy], more after", u16("[Privacy]\r\n[AI]\r\nKey=abc\r\n"), "paths"),
+                ("UTF-8, LF", b"[Privacy]\nMode=off\n", "off")]):
+            pv._SETTINGS_LAST_GOOD.clear()
+            pv._SETTINGS_CACHE.clear()
+            ini.write_bytes(raw)
+            os.utime(ini, ns=(time.time_ns(), time.time_ns() + 600_000_000 + 10_000_000 * n))
+            cfg = pv.settings(s.root)
+            assert cfg["mode"] == want and "mid-save" not in cfg["note"], (label, cfg)
+            assert pv._SETTINGS_CACHE[str(ini)][1] is cfg, (label, "a whole read is cached")
+
+
+def test_suspect_settings_read_is_held_briefly():
+    """A settings.ini that reads as suspect (cut inside [Privacy]) or can't
+    be read at all is retried once per file stamp and the result held for
+    _SUSPECT_HOLD_S: every tool call reads the settings at least twice, and
+    paying the retry sleeps on each would slow every call. A new stamp, or
+    the hold running out, reads the file again; a clean read replaces it."""
+    real = Path.read_bytes
+    calls = {"n": 0, "fail": False}
+
+    def counted(self):
+        if self.name == "settings.ini":
+            calls["n"] += 1
+            if calls["fail"]:
+                raise PermissionError(32, "The process cannot access the file")
+        return real(self)
+    u16 = lambda t: b"\xff\xfe" + t.encode("utf-16-le")
+    with _privacy_sandbox() as s, _patched_attr(Path, "read_bytes", counted), \
+            _patched_attr(pv, "_READ_RETRY_S", 0.0):
+        ini = s.root / "logs" / "settings.ini"
+        for n, fail in enumerate((False, True)):
+            ini.write_bytes(u16("[Privacy]\r\nMode=strict\r\nAllowBlanketUnmask=1"))
+            os.utime(ini, ns=(time.time_ns(), time.time_ns() + 100_000_000 * (n + 1)))
+            calls["n"], calls["fail"] = 0, fail
+            first = pv.settings(s.root)
+            assert first["mode"] == "strict" and first["allow_blanket_unmask"] is False, first
+            assert calls["n"] == pv._READ_TRIES, (fail, calls)
+            for _ in range(5):
+                assert pv.settings(s.root) is first, "held against the same stamp"
+            assert calls["n"] == pv._READ_TRIES, ("no retry cycle per call", fail, calls)
+            with _patched_attr(pv, "_SUSPECT_HOLD_S", 0.0):
+                pv.settings(s.root)
+            assert calls["n"] == 2 * pv._READ_TRIES, ("read again once the hold ends", calls)
+        calls["fail"] = False
+        ini.write_bytes(u16("[Privacy]\r\nMode=off\r\n"))
+        os.utime(ini, ns=(time.time_ns(), time.time_ns() + 900_000_000))
+        cfg = pv.settings(s.root)
+        assert cfg["mode"] == "off" and cfg["note"] == "", "a new stamp reads the file again"
+        assert str(ini) not in pv._SETTINGS_SUSPECT, "a clean read drops the held one"
+    # The time the hold saves, with the real retry sleep.
+    with _privacy_sandbox() as s:
+        ini = s.root / "logs" / "settings.ini"
+        ini.write_bytes(u16("[Privacy]\r\nMode=of"))
+        pv.settings(s.root)
+        t0 = time.perf_counter()
+        for _ in range(20):
+            pv.settings(s.root)
+        per_call = (time.perf_counter() - t0) / 20
+    assert per_call < 0.01, f"a held suspect read costs {per_call * 1000:.1f} ms per call"
+
+
+def test_settings_cut_at_a_line_end_never_reads_weaker_than_the_last_read():
+    """A rewrite empties settings.ini and writes it again, so a read can
+    catch it cut exactly at a line end, where it looks whole: the setting
+    below the cut (Mode, MaskRoots) is simply gone. A read weaker than the
+    last clean read is retried and held at the stricter setting, with no
+    blanket unmask; the same bytes read again after the hold are the user's
+    real save and are used, cached and kept. A lone final CR (a CRLF cut
+    between its two characters) is a cut too, so the blanket unmask needs
+    the whole last line. Every even cut of each file, after a clean read of
+    the whole file: never weaker than that read, than the strictest value
+    written, or than GetPrivateProfileStringW's reading of the same bytes."""
+    order = pv._STRICTNESS
+    api_read, _api_write = _profile_api()
+    u16 = lambda t: b"\xff\xfe" + t.encode("utf-16-le")
+
+    def mode_of(v):
+        v = pv.unquote(v).lower()
+        return v if v in pv.MODES else ("paths" if not v else "strict")
+    files = [u16("[Privacy]\r\nAllowBlanketUnmask=0\r\nMode=strict\r\n"),
+             u16("[Studio]\r\nX=1\r\n[Privacy]\r\nMaskRoots=D:\\\r\nMode=strict\r\n"),
+             u16("[Privacy]\r\nMode=strict\r\nMaskRoots=D:\\;E:\\\r\n[AI]\r\nModel=x\r\n"),
+             u16("[Studio]\r\nX=1\r\n[Privacy]\r\nMode=strict\r\nAllowBlanketUnmask=1\r\n"),
+             u16("[Privacy]\r\nMode=off\r\nAllowBlanketUnmask=1\r\n")]
+    with _privacy_sandbox() as s, _patched_attr(pv, "_READ_RETRY_S", 0.0):
+        ini = s.root / "logs" / "settings.ini"
+        n = 0
+        for src in files:
+            for cut in range(2, len(src) + 1, 2):
+                n += 1
+                pv._SETTINGS_CACHE.clear()
+                pv._SETTINGS_LAST_GOOD.clear()
+                pv._SETTINGS_SUSPECT.clear()
+                ini.write_bytes(src)
+                os.utime(ini, ns=(time.time_ns(), time.time_ns() + 1_000_000 * n))
+                last = pv.settings(s.root)
+                raw = src[:cut]
+                ini.write_bytes(raw)
+                os.utime(ini, ns=(time.time_ns(), time.time_ns() + 1_000_000 * n + 500_000))
+                cfg = pv.settings(s.root)
+                label = (raw[2:].decode("utf-16-le", "replace"), cfg)
+                assert not pv._weaker(cfg, last), ("weaker than the last clean read", label)
+                # Missing reads as "" here, which is the default, paths.
+                assert order[cfg["mode"]] >= order[mode_of(api_read(ini, "Privacy", "Mode"))], \
+                    ("weaker than GetPrivateProfileStringW", label)
+                text, hidden, _suspect = pv._ini_text(raw)
+                every: dict = {}
+                pv.parse_ini(text, first_line_hidden=hidden, every=every)
+                for v in (every.get("privacy") or {}).get("mode", []):
+                    assert order[cfg["mode"]] >= order[mode_of(v)], ("weaker than a value", label)
+                if cut < len(src):
+                    assert cfg["allow_blanket_unmask"] is False, ("blanket from a cut", label)
+                if pv._weaker(pv._privacy_from(text, hidden), last) and \
+                        not pv._half_written(text, hidden):
+                    assert "mid-save" in cfg["note"] and pv._SETTINGS_LAST_GOOD[str(ini)] is last \
+                        and pv._SETTINGS_CACHE[str(ini)][1] is last, ("held, not kept", label)
+                    again = _settings_saved(s.root)
+                    assert pv._SETTINGS_CACHE[str(ini)][1] is again, ("the same bytes again", label)
+                    assert pv._SETTINGS_LAST_GOOD[str(ini)] is again, label
+                    assert again["mode"] == pv._privacy_from(text, hidden)["mode"], label
+        # A lone final CR: cut, so no blanket unmask, with or without a read before.
+        whole = u16("[Privacy]\r\nMode=strict\r\nAllowBlanketUnmask=1\r\n")
+        for prime in (None, whole):
+            pv._SETTINGS_CACHE.clear()
+            pv._SETTINGS_LAST_GOOD.clear()
+            pv._SETTINGS_SUSPECT.clear()
+            if prime:
+                ini.write_bytes(prime)
+                os.utime(ini, ns=(time.time_ns(), time.time_ns() + 900_000_000))
+                assert pv.settings(s.root)["allow_blanket_unmask"] is True
+            ini.write_bytes(whole[:-2])
+            os.utime(ini, ns=(time.time_ns(), time.time_ns() + 910_000_000))
+            cfg = pv.settings(s.root)
+            assert cfg["mode"] == "strict" and cfg["allow_blanket_unmask"] is False, (prime, cfg)
+            assert "mid-save" in cfg["note"], cfg
+        # The same weaker bytes written again inside the hold (a new stamp)
+        # are a new read and stay held: a rewrite loop passes through the
+        # same cut on every rewrite.
+        pv._SETTINGS_CACHE.clear()
+        pv._SETTINGS_LAST_GOOD.clear()
+        pv._SETTINGS_SUSPECT.clear()
+        ini.write_bytes(files[2])
+        os.utime(ini, ns=(time.time_ns(), time.time_ns() + 930_000_000))
+        last = pv.settings(s.root)
+        assert last["mask_roots"] == ["D:", "E:"], last
+        for k in (1, 2, 3):
+            ini.write_bytes(u16("[Privacy]\r\nMode=strict\r\n"))
+            os.utime(ini, ns=(time.time_ns(), time.time_ns() + 930_000_000 + 1_000_000 * k))
+            cfg = pv.settings(s.root)
+            assert cfg["mask_roots"] == ["D:", "E:"] and "mid-save" in cfg["note"], (k, cfg)
+            assert pv._SETTINGS_LAST_GOOD[str(ini)] is last, k
+        # A read that would grant the blanket unmask is read once more: a
+        # file that changed in between (cut at a line end the first time)
+        # does not grant it and is not cached.
+        pv._SETTINGS_CACHE.clear()
+        pv._SETTINGS_LAST_GOOD.clear()
+        pv._SETTINGS_SUSPECT.clear()
+        full = u16("[Privacy]\r\nAllowBlanketUnmask=1\r\nAllowBlanketUnmask=0\r\n")
+        ini.write_bytes(full)
+        os.utime(ini, ns=(time.time_ns(), time.time_ns() + 950_000_000))
+        reads = iter([full[:len(u16("[Privacy]\r\nAllowBlanketUnmask=1\r\n"))]])
+        real_read = Path.read_bytes
+        with _patched_attr(Path, "read_bytes", lambda self: next(reads, None) or real_read(self)):
+            cfg = pv.settings(s.root)
+        assert cfg["allow_blanket_unmask"] is False and "twice" in cfg["note"], cfg
+        assert str(ini) not in pv._SETTINGS_CACHE, "a read that changed underneath isn't cached"
+        # A fresh install reads paths and is cached.
+        pv._SETTINGS_CACHE.clear()
+        pv._SETTINGS_LAST_GOOD.clear()
+        pv._SETTINGS_SUSPECT.clear()
+        ini.write_bytes(u16("[Studio]\r\nX=1\r\n[AI]\r\nModel=abc"))
+        os.utime(ini, ns=(time.time_ns(), time.time_ns() + 920_000_000))
+        cfg = pv.settings(s.root)
+        assert cfg["mode"] == "paths" and pv._SETTINGS_CACHE[str(ini)][1] is cfg, cfg
+    # A weaker read costs one retry cycle per hold period, and a stricter one
+    # nothing: the real retry sleep, counted reads.
+    real = Path.read_bytes
+    calls = {"n": 0}
+
+    def counted(self):
+        if self.name == "settings.ini":
+            calls["n"] += 1
+        return real(self)
+    with _privacy_sandbox() as s, _patched_attr(Path, "read_bytes", counted):
+        ini = s.root / "logs" / "settings.ini"
+        ini.write_bytes(u16("[Privacy]\r\nMode=strict\r\n"))
+        assert pv.mode(s.root) == "strict"
+        ini.write_bytes(u16("[Privacy]\r\n[AI]\r\nModel=x\r\n"))
+        os.utime(ini, ns=(time.time_ns(), time.time_ns() + 100_000_000))
+        calls["n"] = 0
+        first = pv.settings(s.root)
+        assert first["mode"] == "strict" and calls["n"] == pv._READ_TRIES, (first, calls)
+        for _ in range(20):
+            assert pv.settings(s.root) is first, "held for the hold period"
+        assert calls["n"] == pv._READ_TRIES, ("one retry cycle per hold period", calls)
+        with _patched_attr(pv, "_SUSPECT_HOLD_S", 0.0):
+            cfg = pv.settings(s.root)
+        assert cfg["mode"] == "paths" and calls["n"] == pv._READ_TRIES + 1, \
+            ("the same bytes after the hold: read once and used", cfg, calls)
+        ini.write_bytes(u16("[Privacy]\r\nMode=strict\r\n"))
+        os.utime(ini, ns=(time.time_ns(), time.time_ns() + 200_000_000))
+        calls["n"] = 0
+        assert pv.mode(s.root) == "strict" and calls["n"] == 1, ("a stricter save: one read", calls)
+
+
+@contextlib.contextmanager
+def _patched_attr(obj, name, value):
+    """Temporarily replace one attribute of any object (restored on exit)."""
+    orig = getattr(obj, name)
+    setattr(obj, name, value)
+    try:
+        yield
+    finally:
+        setattr(obj, name, orig)
 
 
 def test_privacy_off_mode_writes_nothing():
@@ -8594,7 +15565,7 @@ def test_privacy_tokens_round_trip_through_tool_inputs():
         assert "<file#" in shown
         launched: list = []
 
-        def fake(cmd, launched_as, file, wait, cwd=None, tokens=()):
+        def fake(cmd, launched_as, file, wait, cwd=None, tokens=(), **_run):
             launched.append(cmd)
             return {"launched": launched_as, "file": file, "finished": False, "note": ""}
         (s.root / "macros" / "ArgsZz.ahk").write_text("; raw\n", encoding="utf-8")
@@ -8610,7 +15581,8 @@ def test_privacy_tokens_round_trip_through_tool_inputs():
             if server:
                 g = server._guard(vk.run_automation, "Args Zz", 0, [shown])
                 assert g["args"] == [shown], "the reply masks the args it echoes"
-                assert g["voicekit"]["privacy"] == "paths", g["voicekit"]
+                full = server._guard(vk.list_automations)["voicekit"]
+                assert full["privacy"] == "paths", full
         # Batch rows — exactly what read_workflow_sheet shows for a row.
         _batch_workflow(s.root)
         (s.root / "workflows" / "SendAmountZz.inputs.csv").write_text(
@@ -8919,13 +15891,15 @@ def test_privacy_exempt_fields_and_logs_through_the_server():
             f"; p\ntext|{s.inv}||\n", encoding="utf-8")
         r = server._guard(vk.read_macro_source, "Raw Zz")
         assert r["source"] == vk.read_macro_source("Raw Zz")["source"] and str(s.inv) in r["source"]
-        # A batch edit's undo_edits are the caller's own splices, sent back
-        # verbatim — a masked path there would be refused as saved code.
-        g = server._guard(vk.edit_macro, "Raw Zz", edits=[
-            {"old_string": "; hand-written", "new_string": f"; from {s.inv}"},
-            {"old_string": f"; from {s.inv}", "new_string": f"; from {s.inv} (2)"}])
-        assert g["undo_edits"][1]["old_string"] == f"; from {s.inv}", g["undo_edits"]
-        server._guard(vk.edit_macro, "Raw Zz", edits=g["undo_edits"])
+        # A part read's code and hits are the file's own text, sent back as
+        # old_string — a masked path there would be refused as saved code.
+        h = server._guard(vk.read_macro_source, "Raw Zz", part="find:Run(")
+        assert str(s.inv) in h["hits"][0]["code"], h
+        c = server._guard(vk.read_macro_source, "Raw Zz", part="2-2")
+        assert c["code"] == f'Run("{s.inv}")', c
+        g = server._guard(vk.edit_macro, "Raw Zz", c["code"], c["code"] + " ; x")
+        assert set(g) - {"voicekit"} == {"source_sha256"}, g    # health: only when wrong
+        server._guard(vk.update_macro, "Raw Zz", restore="previous")
         assert vk.read_macro_source("Raw Zz")["source"] == src
         w = server._guard(vk.read_workflow, "Raw Flow Zz")
         assert w["steps"][0]["a"] == str(s.inv), "read_workflow steps are exempt"
@@ -8941,7 +15915,8 @@ def test_privacy_exempt_fields_and_logs_through_the_server():
         ex = _raises(lambda: server._guard(vk.run_workflow_batch, "Send Amount Zz", None, 0,
                                            source=str(missing)), "No file at")
         assert "Smith" not in ex and "<dir#" in ex, ex
-        assert "voicekit" in e and e["voicekit"]["privacy"] == "paths", e.get("voicekit")
+        full = server._guard(vk.list_automations)
+        assert "voicekit" in full and full["voicekit"]["privacy"] == "paths", full.get("voicekit")
 
 
 def test_privacy_adversarial_leaks_stay_closed():
@@ -9226,7 +16201,8 @@ def test_read_workflow_sheet_hides_password_columns():
         assert s["columns"] == ["Client", "Portal password", "PIN", "Result"], s
         assert s["rows"] == [{"Client": "Smith", "Portal password": "(hidden)", "PIN": "(hidden)",
                               "Result": "ok"},
-                             {"Client": "James", "Portal password": "", "PIN": "", "Result": ""}], s
+                             {"Client": "James", "Portal password": "", "PIN": ""}], s
+        assert s["rows_total"] == 2 and "rows_note" not in s, s
         assert s["hidden_columns"] == ["Portal password", "PIN"], s
         assert r["results"]["rows"][0]["State Passcode"] == "(hidden)", r["results"]
         assert r["results"]["hidden_columns"] == ["State Passcode"], r["results"]
@@ -9235,6 +16211,34 @@ def test_read_workflow_sheet_hides_password_columns():
         (d / "workflows" / "SheetZz.inputs.csv").write_text("Client,Result\nSmith,ok\n", encoding="utf-8")
         r = vk.read_workflow_sheet("Sheet Zz")
         assert r["sheet"]["hidden_columns"] == [] and "note" not in r, r
+        assert "results" not in r, "a file that isn't there is left out"
+
+
+def test_read_workflow_sheet_is_bounded_and_says_when_it_is_not_final():
+    """read_workflow_sheet returns the most recent `rows` rows of each file
+    (rows_total counts them all, rows_note says how to see more), leaves an
+    empty cell out except in an input's column — so a row still passes back
+    to run_workflow_batch(rows=) — and, while a loop runs, says plainly that
+    the data is not final yet."""
+    with _sandbox() as d:
+        (d / "workflows" / "BigZz.steps.txt").write_text("ask|Client||\ncollect|Result||\n",
+                                                         encoding="utf-8")
+        (d / "workflows" / "BigZz.inputs.csv").write_text(
+            "Client,Result\n" + "".join(f"Smith {i},{'ok' if i % 2 else ''}\n" for i in range(120))
+            + ",\n", encoding="utf-8")
+        r = vk.read_workflow_sheet("Big Zz")
+        s = r["sheet"]
+        assert s["rows_total"] == 120 and len(s["rows"]) == 50, s["rows_total"]
+        assert s["rows"][0] == {"Client": "Smith 70"} and s["rows"][-1] == \
+            {"Client": "Smith 119", "Result": "ok"}, (s["rows"][0], s["rows"][-1])
+        assert "rows=120" in s["rows_note"], s
+        assert len(vk.read_workflow_sheet("Big Zz", rows=5)["sheet"]["rows"]) == 5
+        assert len(vk.read_workflow_sheet("Big Zz", rows=500)["sheet"]["rows"]) == 120
+        assert "loop_running" in r and r["loop_running"] is False and "not final" not in \
+            r.get("note", ""), r.get("note")
+        with _patched(_loop_running=lambda: True):
+            r = vk.read_workflow_sheet("Big Zz", rows=1)
+        assert r["loop_running"] is True and "not final" in r["note"], r
 
 
 def test_collected_password_values_stay_hidden_and_the_notes_say_so():
@@ -9449,6 +16453,36 @@ def test_run_report_says_a_hand_over_is_not_a_no():
         rec = {"outcome": "cancelled", "reason": "Cancelled at the loop input chooser.", "started": "1"}
         with _patched(read_run_record=lambda base: rec):
             assert vk._run_report("X")["what_happened"] == "Cancelled before any step ran."
+    # The reply says it once: no run.ok (the reply's top-level ok is the one)
+    # and no log path; the launch's own note ("Finished cleanly." from a
+    # stub that always exits 0) is dropped.
+    rec = {"outcome": "failed", "failed_step": "2", "step": "Click Save", "steps_total": "2",
+           "reason": "Command exited with code 3.", "started": "1"}
+    with _sandbox(), _patched(read_run_record=lambda base: rec):
+        r = vk._attach_outcome({"finished": True, "exit_code": 0, "note": "Finished cleanly."},
+                               "X", "")
+    assert r["ok"] is False and "note" not in r and "ok" not in r["run"], r
+    assert json.dumps(r).count("Command exited with code 3.") == 1, r
+    assert r["run"]["what_happened"] == vk._RUN_OUTCOMES["failed"], r
+    # Not finished yet: the pointer is a tool, not a file path.
+    with _sandbox(), _patched(read_run_record=lambda base: {}):
+        r = vk._attach_outcome({"finished": False, "note": "Running."}, "SendAmountZz", "")
+    assert "read_workflow_sheet('Send Amount Zz')" in r["note"] and ".ini" not in r["note"], r
+    # The trace is bounded: the first failure, the last steps, and a line
+    # saying how many were left out and which read_log call has them.
+    with tempfile.TemporaryDirectory() as d:
+        log = Path(d) / "workflow-runs.log"
+        lines = ["2026-11-27 09:00:00  LongZz  ---- run started: 60 steps",
+                 "2026-11-27 09:00:01  LongZz  FAILED at step 1/60: Window not found."]
+        lines += [f"2026-11-27 09:00:{i:02d}  LongZz  step {i}/60  Wait 1 s" for i in range(2, 60)]
+        lines += ["2026-11-27 09:01:00  OtherZz  step 1/1  Wait 1 s"]
+        log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        with _patched(_runs_log=lambda: log):
+            tr = vk._run_trace("LongZz")
+    assert len(tr) == vk.TRACE_LINES and tr[0] == "09:00:01  FAILED at step 1/60: Window not found."
+    assert tr[1] == ("... 40 line(s) left out; read_log('runs', filter='LongZz') has all of "
+                     "them"), tr[1]
+    assert tr[-1] == "09:00:59  step 59/60  Wait 1 s" and not any("OtherZz" in l for l in tr), tr
     # The reason is the engine's own text, word for word.
     src = (REAL_ROOT / "lib" / "Workflow.ahk").read_text(encoding="utf-8")
     m = re.search(r'WfRunRecordSimple\(wfRunName, "cancelled", "(Several files[^"]*)"\s*\n\s*\. "([^"]*)"\)',

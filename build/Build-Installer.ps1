@@ -88,7 +88,9 @@ foreach ($live in 'hotkeys\_index.ahk', 'bridge-map.txt', 'hotkeys\Snippets.ahk'
 }
 # logs\ is per-machine state and gitignored: settings.ini (the DPAPI-wrapped
 # OpenRouter key), and the MCP privacy key + token map (logs\privacy.key,
-# logs\privacy-tokens.json -- the map names client files). Same belt: never
+# logs\privacy-tokens.json -- the map names client files), and the Claude
+# connection's own logs (logs\mcp-setup.log, logs\mcp-server.log, which name
+# this PC's folders). Same belt: never
 # ship the folder even if something in it were ever force-tracked.
 $stagedLogs = Join-Path $stage 'logs'
 if (Test-Path -LiteralPath $stagedLogs) { Remove-Item -LiteralPath $stagedLogs -Recurse -Force }
@@ -129,14 +131,16 @@ foreach ($must in 'VoiceKit.ahk', 'VoiceKitLauncher.ahk', 'AutoHotkey64.exe',
                   'lib\ValidateWarnings.ahk', 'lib\BodyErrorNotice.ahk',
                   'lib\SortRules.ahk', 'lib\pdf_match.py', 'lib\split_pdf.py',
                   'lib\RecTidy.ahk', 'lib\RecReview.ahk', 'lib\RecFiles.ahk',
+                  'lib\ClaudeConnect.ahk', 'lib\Excel.ahk',
                   'macros\VoiceKitHome.ahk', 'macros\AskAI.ahk', 'macros\NewAutomation.ahk',
                   'macros\WorkflowStudio.ahk', 'macros\RecordMySteps.ahk', 'macros\SplitPages.ahk',
                   'macros\SortFiles.ahk',
                   'hotkeys\_index.default.ahk', 'bridge-map.default.txt', 'hotkeys\Snippets.default.ahk',
                   'hotkeys\RecordMySteps.hotkey.ahk',
                   'templates\ai-template.ahk', 'Install-VoiceKit.cmd', 'Uninstall.bat', 'VERSION',
-                  'mcp\server.py', 'mcp\voicekit_writer.py', 'mcp\privacy.py',
-                  'mcp\Setup-MCP.bat', 'mcp\connect_claude.py', 'mcp\requirements.txt') {
+                  'mcp\server.py', 'mcp\voicekit_writer.py', 'mcp\privacy.py', 'mcp\guides.py',
+                  'mcp\Setup-MCP.bat', 'mcp\connect_claude.py', 'mcp\requirements.txt',
+                  'mcp\constraints.txt') {
     if (-not (Test-Path -LiteralPath (Join-Path $stage $must))) {
         Remove-Item -LiteralPath $stage -Recurse -Force
         throw "Staged package is missing '$must'. Aborting so a broken installer isn't shipped."

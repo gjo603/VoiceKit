@@ -1,4 +1,4 @@
-#Requires AutoHotkey v2.0
+﻿#Requires AutoHotkey v2.0
 ; ============================================================
 ;  lib\Browser.ahk — driving a web browser through its keyboard UI
 ;  without the four ways that reliably goes wrong.
@@ -211,4 +211,97 @@ BrowserTypeVerified(hwnd, elementName, text, timeoutMs := 3000) {
     }
     got := ClipCapture(() => (BrowserSend("^a"), Sleep(80), BrowserSend("^c")), 2)
     return Trim(got, "`r`n") == text
+}
+
+; ---- a window of your own -----------------------------------------------
+;  2026-12 field report: two modules each opened a URL in a NEW browser
+;  window and then diffed window lists by hand to find it, so they could
+;  drive that window and leave the user's own windows alone.
+
+; The program's browser windows as a person sees them: visible, top-level,
+; titled, not tool windows, in z-order (front first). exeName is the
+; program's file name ("chrome.exe", "msedge.exe", "firefox.exe").
+; Returns an array of HWNDs, empty when there are none.
+BrowserWindows(exeName) {
+    out := []
+    dhw := A_DetectHiddenWindows
+    DetectHiddenWindows(false)
+    try {
+        for h in WinGetList("ahk_exe " exeName) {
+            try {                                       ; a window can close mid-list
+                if !DllCall("IsWindowVisible", "ptr", h)
+                    continue
+                if (WinGetExStyle("ahk_id " h) & 0x80)     ; WS_EX_TOOLWINDOW
+                    continue
+                if (WinGetTitle("ahk_id " h) = "")
+                    continue
+                out.Push(h)
+            }
+        }
+    }
+    DetectHiddenWindows(dhw)
+    return out
+}
+
+; Opens url in a NEW window of the browser and returns that window, so a
+; module drives its own window instead of whatever the user has in front.
+; exe: chrome.exe, msedge.exe, brave.exe, vivaldi.exe or opera.exe (started
+; with --new-window) or firefox.exe (-new-window). Refused before anything
+; starts: a url that isn't http:// or https://, or holds a quote or a line
+; break, and any other exe. The url goes to the browser as ONE quoted
+; argument (_BrowserOpenCmd): a backslash run at its end is doubled, so it
+; can't escape the closing quote, and a space, & or % inside it is plain
+; text (no shell reads the line). It notes the browser's windows, starts
+; it, and polls every 200 ms for a window that wasn't there; the first new
+; one in z-order (the front-most) is returned - not necessarily the newest.
+; Not measured on a live browser here: with session restore several windows
+; can appear at once, and a profile picker can put the page in a tab of an
+; existing window instead (then nothing new appears, and why says so).
+; Under a dry run the browser still opens (Run() is not replaced).
+; Returns the front-most new window's HWND, or 0; `why` is "" on success,
+; else why not (the url or exe refused, the start failed, or no new window
+; in time).
+BrowserOpenWindow(url, exe := "chrome.exe", timeoutMs := 10000, &why?) {
+    why := ""
+    if !RegExMatch(url, "i)^https?://\S") || RegExMatch(url, "[`"`r`n]") {
+        why := "refused: the url must start with http:// or https:// and hold no quote or line break"
+        return 0
+    }
+    flags := Map()
+    flags.CaseSense := false                         ; only while the Map is empty
+    flags.Set("chrome.exe", "--new-window", "msedge.exe", "--new-window", "brave.exe", "--new-window",
+              "vivaldi.exe", "--new-window", "opera.exe", "--new-window", "firefox.exe", "-new-window")
+    if !flags.Has(exe) {
+        why := "refused: not a browser this opens (chrome.exe, msedge.exe, brave.exe, vivaldi.exe, opera.exe, firefox.exe)"
+        return 0
+    }
+    before := Map()
+    for h in BrowserWindows(exe)
+        before[h] := true
+    try Run(_BrowserOpenCmd(exe, flags[exe], url))
+    catch as e {
+        why := "couldn't start " exe ": " e.Message
+        return 0
+    }
+    deadline := A_TickCount + timeoutMs
+    loop {
+        for h in BrowserWindows(exe)
+            if !before.Has(h)
+                return h
+        if (A_TickCount >= deadline)
+            break
+        Sleep(200)
+    }
+    why := "no new " exe " window appeared within " timeoutMs " ms (the browser may have opened a tab in an existing window instead)"
+    return 0
+}
+
+; BrowserOpenWindow's command line: "exe" flag "url", the url one argument
+; by the Windows argument rules (CommandLineToArgvW, which Chromium and
+; Firefox follow): backslashes are literal except before a quote, so a run
+; of them at the url's end is doubled to stay in front of the closing
+; quote. The url holds no quote (BrowserOpenWindow refuses one).
+_BrowserOpenCmd(exe, flag, url) {
+    tail := RegExMatch(url, "\\+$", &m) ? m[0] : ""
+    return '"' exe '" ' flag ' "' url tail '"'
 }

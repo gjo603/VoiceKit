@@ -1,4 +1,13 @@
-fastmcp>=2.9,<4
+# fastmcp 3 runs the server's plain (sync) tools on worker threads, which
+# cancelling a call and answering two calls at once depend on; fastmcp 2 runs
+# them on the event loop, so it is not admitted. fastmcp 4 is untested.
+fastmcp>=3.4,<4
+# server.py's cancel patch reaches into mcp.shared.session.RequestResponder.
+# Tested with mcp 1.28.1; 1.30 keeps the same shape. mcp 2 has no such module.
+mcp>=1.28,<1.31
 # Only for run_workflow_batch(source=<.xlsx>): imported lazily, so CSV batches
 # and every other tool work without it. Verified with 3.1.5.
 openpyxl>=3.1,<4
+# Setup-MCP.bat installs with "-c constraints.txt" (the tested versions of
+# what the server depends on), and without it when those can't be installed
+# on this Python - so these ranges must stay ones the server works with.

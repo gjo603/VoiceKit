@@ -9,6 +9,276 @@ starting points taken from CLAUDE.md — verify against current code before buil
 
 ## Open
 
+### 2026-12-23 — Feedback from three working sessions
+
+What shipped: `docs\CHANGELOG.md`, 2026-12-23. Left open:
+
+**Decisions for the owner** (each changes a default or what an automation
+is, so only the opt-in half was built, or nothing):
+
+1. **Should `delete_automation` ask first by default?** Today it deletes at
+   once, keeping a copy of the code in `logs\deleted\` for 30 days;
+   `[MCP] ConfirmDeletes=1` makes it preview and wait for `confirm=True`.
+   Making that the default changes what every existing caller gets.
+2. **Should module changes be drafts by default?** `draft=True` is opt-in;
+   live writes are still the default. Draft-by-default means every change
+   needs an `enable_module` before a key runs it.
+3. **One rule for "the name already exists" across the create tools.**
+   `create_launch_macro` refuses, `create_hotkey_module` and
+   `create_workflow` replace in place. An `on_exists='refuse'` parameter on
+   the two that replace would change no default; a shared default would.
+   Saved versions (`restore='previous'`) and `list_automations(name_contains=)`
+   now cover most of the risk.
+4. **Helper files beside an automation** (a Python worker, a JSON table)
+   that the read / edit / version tools manage: `helpers\<Base>\<file>`,
+   per-user, never shipped. Not built: it decides where existing workers
+   live. Until then a worker is edited through `run_process`, with no load
+   check, hash or history. The same question covers a user library shared by
+   several macros (functions are copied between them today).
+5. **An on-screen notice when a run starts or ends over the MCP.** Nothing
+   appears today unless the macro shows something. Anything drawn during a
+   run can sit under a click point or occlude the window being driven (both
+   were measured), so the design is a click-through, never-activated corner
+   window behind `[MCP] RunNotice` (off by default). Not built.
+6. **A second layer of bridge keys.** Every letter key is taken on a busy
+   install. A leader key plus a second key, or one launcher module that
+   takes a typed or dictated name. Not designed.
+7. **`inspect_excel` as a tool.** `lib\Excel.ahk` has `ExcelState()` (what
+   Excel is doing: workbooks, sheets, selection, saved, edit mode) for a
+   snippet to call. A tool of its own would return workbook and sheet names
+   that no path rule masks; it waits for the term list (item 12).
+8. **`VkFinish` and `finally`.** `VkFinish` ends the script with `ExitApp`,
+   which does not unwind, so a `finally` around it never runs (documented:
+   call it last, outside any `try`). Measured alternative: `SetTimer(() =>
+   ExitApp(code), -1)` then `Exit` unwinds every enclosing `finally` and
+   still ends with the right code. Open before adopting it: the notice would
+   start before the caller's cleanup, a blocking `finally` would hold the
+   mutex, a throwing one reaches the exit-3 path, other threads can run in
+   between, and both shims need the same treatment.
+
+**Confirm on a live browser or a live Excel** (no test may drive the user's
+own, so these are built from reports and reading, not measured here):
+
+9. **Browsers.** Which Document `UiaPageDocument` picks in a real Chrome /
+   Edge window with a side panel, docked DevTools or Reading Mode, and in
+   Firefox; whether the probe's 600 ms second look really brings a late page
+   in; that the default dump starts at the page; that the probe's time
+   budget ends a dump of a very large page inside its 25 s backstop (only
+   the mechanism is tested); how Chromium exposes HTML
+   table rows and cells (`templates\web-table-body.ahk`'s CONFIGURE ME block
+   holds guesses); `BrowserOpenWindow` with session restore or a profile
+   picker; the "a Hyperlink's value is its address" note in `UiaValueOnly`'s
+   comment (as reported, not measured). A click on a browser's pop-up menu
+   or list is still refused: accepting one needs a measured rule (the
+   element's visible rect inside the pop-up window, a MenuItem / ListItem
+   under a Menu / List / ComboBox, never an autofill list over the page),
+   possibly a `UiaSelect` on SelectionItemPattern with a `UiaDryRun` hook.
+10. **Excel.** `ExcelAttach` and `ExcelState()` against a running Excel;
+    `ExcelTry` against a real edit-mode refusal (tested with fakes); a synced
+    workbook's `FullName` being a web address and a COM write clearing the
+    undo history (both marked "reported" in the library's header); whether a
+    grid's cells report a value over UI Automation (`show='values'`), which
+    decides the wording of the dump's Excel note.
+11. **Runs.** That `SetThreadExecutionState` really keeps this PC from idle
+    sleep (only "the call returns nonzero" is measured); that `WM_CLOSE`
+    reaches a macro whose main window is hidden on every AutoHotkey build;
+    what `left_running` reads like for a run that opened Excel or a browser;
+    the title rules against real Chrome, Edge and Excel titles (SharePoint,
+    AutoSave and "- Saved" forms); drafts, `enable_module`, `restore` and
+    `warnings` through a reconnected Claude client.
+
+**Privacy, still open:**
+
+12. **A term list for names that never appear in a path.** Still not built.
+    What now gets masked outside a path is a file name with an extension
+    (status, log, alert and dialog text) and the document part of a window
+    title. Not masked: a client name with no extension (`Done: Smith John`),
+    figures in a dialog, sheet cells, page and UI Automation text, `VkResult`
+    values, and in strict mode an InputBox's default and returned value.
+    `dump_uia_tree(show='lengths')` keeps button, menu and header captions
+    readable, and a caption can name a record.
+13. **Dialog text in paths mode.** In strict mode a script's own message box
+    and a `VkAlert` go out as their length only. In paths mode the text is
+    sent (file names masked): `read_module_status`'s diagnostic depends on
+    it. Withholding it there, or sending length only, is the owner's call.
+14. **Known costs of the list-free rules** (in the privacy guide too): a
+    client folder typed all in lowercase leaves its Capitalised spelling in
+    prose; a one-word client name that is also an everyday word stays where
+    it stands alone; a status name holding a status verb (`Found Objects
+    Ltd.pdf`) keeps only the part after the verb masked, and words before a
+    name that are not verbs are taken into the token (`Saved 3 files to
+    Smith Jane.pdf` becomes `Saved <file#..>.pdf`); an extension starting
+    with a digit (`.7z`) is not caught; a title using another separator
+    (`Smith John | Portal`) is sent as is unless the name was masked
+    elsewhere in the reply; a dotted name ending in a program extension
+    (`smith.jane.ahk`) keeps `.jane`; and the path pass over-masks a key
+    that follows an unquoted path with a space before it
+    (`sheet=%TEMP%\x.csv out="C:\..."` takes ` out=` into the file's token).
+
+**Smaller gaps:**
+
+15. **Commit the new files before building the installer**: `lib\Excel.ahk`
+    (on the must list), `templates\web-table-body.ahk`,
+    `docs\architecture\excel.md`, and the three new suites with their
+    targets (`tests\excel-selftest.ahk`, `tests\theme-selftest.ahk`,
+    `tests\ai-selftest.ahk`), with the files item 1 of 2026-11-27 lists.
+16. **The tool list is close to its cap**: 33,868 of 34,100 characters after
+    this build (it was 31,383). The next parameter has to replace text.
+17. **Home does not know about the new store.** Home's delete (the AHK
+    `Delete*Artifacts` path) removes the saved versions and a draft but
+    keeps no copy in `logs\deleted\`; Home has no way to switch a draft in;
+    no tool restores a kept copy (by hand, from `restore.json`).
+18. **The watchdog.** The restart line does not name the last hotkey
+    dispatched (the master would have to stamp every dispatch, which changes
+    generated launchers). A hung master (still running, not heartbeating) is
+    restarted over, not ended first. The watchdog's handle on the master
+    lives in memory, so a watchdog restarted between a crash and its
+    detection says "exit code unknown". `read_log` no longer folds restart
+    lines, since each now carries its own cause.
+19. **Runs.** `press_hotkey` leaves no run record. `stop_job` on a run that
+    IS Home or New Automation (started with `run_automation`) still ends it;
+    only Workflow Studio, the master and the launcher are refused as the run
+    itself. A draft has no saved versions of its own (only the live body is
+    versioned). A change that is rolled back after its version pushed the
+    store past 10 cannot bring the dropped oldest version back. A delete of
+    a macro, workflow or AI action that fails only at its activity-log line
+    is undone with the "one of its files couldn't be moved" sentence, which
+    is not the real reason.
+    `not_run_since_edit` is on the listing and `read_module_status`, not on
+    `read_hotkey_module`. The lint works on text inside functions and hotkey
+    blocks only; top-level name clashes stay with the load check.
+20. **`lib\Excel.ahk` reads; it does not write.** Table writes that keep the
+    undo warning in view, and re-checking a row before writing it, were left
+    out of this first version.
+21. **Reading a window.** After a miss in a browser, the check for "no page
+    in the tree yet" runs at most once per window per 2 s, also for a caller
+    that asked for no reason (AutoHotkey can't tell an omitted `&why` from a
+    fresh variable, and the find signatures are pinned). When a filtered
+    dump lists nothing past `start_line`, the note can't tell "fewer than N
+    matches" from "none": the probe sends no match count.
+
+### 2026-11-27 — Claude in one click, a lighter MCP server
+
+What shipped: `docs\CHANGELOG.md`, 2026-11-27. Left open:
+
+1. **Commit the new files before building the installer.**
+   `lib\ClaudeConnect.ahk`, `mcp\guides.py` and `mcp\constraints.txt` are on
+   `build\Build-Installer.ps1`'s must list, and the build stages only files
+   git tracks, so it stops until they are added (with
+   `tests\claudeconnect-selftest.ahk` and `tests\claudeconnect-target.ahk`).
+   `test_build_must_list` prints a NOTE until then. An installed Home without
+   `lib\ClaudeConnect.ahk` would not load.
+2. **The reload lock waits without a bound** (`_RELOAD_LOCK`, the
+   `@_serialized` tools). A timeout would turn a queued change into a
+   refusal, and one normal reload (up to a 20 s load check plus
+   `LAUNCHER_WAIT_S` = 30 s) can already exceed `max_wait_s()`, so a bound
+   needs a design, not a number.
+3. **`stop_module` can run past the wait cap**: its process scans use the
+   30 s deciding bound while it keeps only 5 s for them
+   (`STOP_SCAN_RESERVE_S`). Normal scans take about 1.2 s; a hung one pushes
+   the call past `max_wait_s()`.
+4. **`settings.ini` folding leftovers** (`ClaudeConnectIniFold`). It drops
+   keys that appear only in a later `[MCP]` section (and a later-only
+   non-privacy `[Privacy]` key) instead of commenting them out; it dedupes
+   MaskRoots folders by text only (`D:\X` and `D:\X\` both stay; the server
+   dedupes them); it skips an ANSI file with non-ASCII text and big-endian
+   UTF-16; a folder list changed by a fold isn't re-checked before the save.
+   A UTF-8-with-BOM file holding bytes that aren't text masks at strict
+   until it is fixed (the note says why).
+5. **A token in a step's path field is accepted and saved as the real
+   path** (`_expand_step_paths`; `create_launch_macro(opens=)` the same), so
+   `read_workflow` / `read_macro_source` show the name in clear later. The
+   privacy guide tells Claude never to do this; refusing tokens there would
+   enforce it, but changes what `create_workflow` accepts. Belongs with the
+   2026-11-10 item "Mask path fields in `read_workflow`".
+6. **Lenient reads that feed a write.** `read_workflow` reads a steps file
+   leniently, so a damaged one shows U+FFFD and a read → `create_workflow`
+   round trip saves it: either `create_workflow` refuses U+FFFD or
+   `read_workflow` reads strictly. `update_macro` / `update_hotkey_module`
+   read the current file leniently for `expected_sha256` / `against=`, so a
+   concurrent change confined to undecodable bytes isn't noticed.
+7. **Connect Claude dialog (`lib\ClaudeConnect.ahk`):**
+   - A setup still running when the dialog or Home closes finishes, but
+     leaves `%TEMP%\vk-connect-<pid>-<n>.out` / `.err` behind.
+   - Connect is the Default button, so Enter in the wait or folders box
+     starts Connect, not Save Settings.
+   - Not tested: the real setup command's quoting, the 20-minute kill, the
+     path where a program can't start, a real Open Log (Notepad), the Add
+     Folder picker, and the save read-back mismatch. Home's seven-button row
+     (760 px) was measured, never seen on screen.
+   - The dialog is 673 of the allowed 680 logical px high: a new row needs a
+     matching cut.
+   - While the log is open the dialog finds Notepad by the title
+     `mcp-setup.log`; another editor means always-on-top comes back only
+     after 10 s.
+8. **Setup (`mcp\Setup-MCP.bat`, `build\Install-VoiceKit.cmd`):**
+    - Python from the Microsoft Store is not looked for (it can't be tested
+      on the development PC).
+    - Python 3.15 and ARM64 were only dry-run resolved; the
+      `python_version < "3.15"` pin marker is untested on a real 3.15 (the
+      retry without pins covers it if wrong).
+    - Taking the lock starts one or two PowerShell processes (the owner
+      file, the staleness check), about 0.5-1 s per setup or refresh; when
+      PowerShell fails, no owner file is written and the 25-minute age rule
+      applies.
+    - A pip failure's cause is a match on pip's English messages.
+    - `test_setup_mcp_quiet_exit_codes` now takes 75 to 165 s (was about
+      47 s), close enough to its 240 s limit to watch.
+    - No test runs the real `Setup-MCP.bat` or a real connect (a temp copy
+      with a stub `connect_claude.py` stands in).
+9. **Name lookup leftovers.** A `module` step's name (`module_step_target`
+    / `WfModuleResolve`, a mirrored pair) ignores a leading "open " on both
+    sides of the phrase compare instead of following the read/run tools'
+    rule (fall back only when the name as given is nothing). A workflow
+    named like one of VoiceKit's tools, deleted without `type`, is refused
+    as ambiguous (deliberate). The changing tools never take the "open "
+    fallback, so a caller that passes the spoken form gets a refusal naming
+    the name to pass and must call again.
+    **Files put there by hand whose names differ only by a space**
+    (`macros\Zq 2.ahk` beside `Zq2.ahk`; VoiceKit itself never saves a
+    space or punctuation in a file name): while both exist each name
+    reaches its own file, but once `Zq 2` is deleted a retried delete or
+    update of 'Zq 2' acts on `Zq2`, a create given 'Zq 2' can replace `Zq2`
+    of another kind, and `stop_module` / `read_module_status` for a running
+    body whose base holds a space can answer for the twin. A leftover body
+    file with a space or punctuation in its name is not seen by delete. The
+    punctuated case (`Zq!` beside `Zq`) is refused; after `Zq!` is gone the
+    refusal's "Call again with 'Zq'" names the twin. Two such files also
+    list under one name. The code before 2026-11-27 did the same or worse
+    in each of these.
+    Smaller: `update_macro` and the creates save under the caller's
+    letter case (`Zq2.ahk` becomes `ZQ2.ahk` for 'Z q2'); an update retried
+    with the same text overwrites the one backup of the version before;
+    `hotkeys\_index.ahk` is left without a final line end after a create,
+    so a line added by hand runs onto the last `#Include`.
+10. **Reply leftovers.** `list_automations`' snippet `expansion_preview`
+    shows the stored encoded form (there is no Python mirror of
+    `SnipDecode`). `update_ai_prompt` of a prompt over 3,000 characters
+    neither returns nor banks the old one, so there is no undo unless it was
+    read first. `read_module_status` / `list_running` carry both `name` and
+    `base`. `list_processes(name='python')` still shows long command lines
+    on VoiceKit's own rows (the server's). Small echoes and empty fields
+    remain: `read_workflow`'s `secret_inputs: []`, `read_module_status`'s `pids: []` / `status: null`,
+    `stop_job`'s `killed: []`, `run_process`'s `exe`, the batch dry run's
+    `name` / `dry_run`. `LOG_FILES`' descriptions in `mcp\voicekit_writer.py`
+    are no longer sent anywhere.
+11. **fastmcp internals to check on an upgrade.** `_drop_listed_meta` relies
+    on `Tool.to_mcp_tool` honouring a `_meta` override (true in 3.4.4;
+    `test_tool_list_stays_small` notices if the meta comes back);
+    `_NoArgValues` rewrites only fastmcp's "Invalid arguments for tool"
+    records, the only ones carrying values today; the cancel patch reaches
+    into `mcp.shared.session`.
+12. **Small test gaps.** `press_hotkey`'s "Couldn't tell whether VoiceKit is
+    running" refusal has no test. The orphan-job sweep still compares the
+    wall clock with `started_epoch` (only for jobs whose server is gone).
+13. **Left open by the final verification.**
+    - A `waitfile` pattern with no wildcard (`pdf`, blank folder) is accepted
+      silently and waits for a file named exactly that; a pattern given with
+      a folder must already hold `*` or `?`. Fix it in `WfFileStepProblem`
+      and its mirror `file_step_problem` together.
+    - A load error in a hotkey body names the line in the generated file
+      (the header comes first), not the line of the `ahk_body` sent.
+
 ### 2026-11-11 — Recording made simple, names that replay, Sort Files, the Rename card
 
 What shipped: `docs\CHANGELOG.md`, 2026-11-11. Left open on purpose, or
@@ -352,9 +622,9 @@ Priority order is the user's; WP numbers point into the roadmap.
    2026-09-30** — `run_workflow_batch(source=...)` from any CSV/xlsx range
    with column mapping, row skipping by source row, a `dry_run` preview and
    `next_cell_range` for resuming; `openpyxl` added to `mcp\requirements.txt`
-   (lazy) — an existing `mcp\.venv` needs `pip install openpyxl` once, and
-   a second PC's installed copy gets it only through a rebuilt installer
-   plus that pip step (see `docs\CHANGELOG.md`). Still open from it: rows
+   (lazy; since 2026-11-27 an update refreshes an existing `mcp\.venv`'s
+   packages, and Connect Claude installs them; see `docs\CHANGELOG.md`).
+   Still open from it: rows
    hidden by an Excel filter are not detected, and
    `run_workflow_batch(files=[...])` (one pass per file as
    `{{selected_file}}`) is not built — the engine's per-pass selection now
@@ -387,8 +657,8 @@ Priority order is the user's; WP numbers point into the roadmap.
    on input; `reveal` + `run_ahk_snippet(unmask=True)`, both audited. See
    `docs\CHANGELOG.md`. Still open, deliberately not built: a term list for
    client names that never appear inside a path (window titles, form text —
-   the design's `privacy-terms.txt` idea), and a Home / AI Settings toggle
-   for the mode (the user edits `logs\settings.ini`).
+   the design's `privacy-terms.txt` idea). (The mode, the folders to mask
+   and the wait limit are set in Home → Connect Claude since 2026-11-27.)
 8. ~~**Small MCP polish (WP10).**~~ **SHIPPED 2026-09-30** — one reload-note
    wording, build-stamped `VERSION`, `server_stale`, `server_info()`.
 

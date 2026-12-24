@@ -175,14 +175,27 @@ AIUsableTargetWin(hwnd) {
     try {
         if (WinGetPID(hwnd) = DllCall("GetCurrentProcessId"))
             return 0
-        cls := WinGetClass(hwnd)
-        if (cls ~= "^(Shell_TrayWnd|Progman|WorkerW|NotifyIconOverflowWindow|Windows\.UI\.Core\.CoreWindow|XamlExplorerHostIslandWindow|AutoHotkeyGUI)$")
-            return 0
-        if (WinGetProcessName(hwnd) ~= "i)^(VoiceAccess|TextInputHost|SearchHost|StartMenuExperienceHost|ShellExperienceHost)\.exe$")
+        if AIRefusedWindow(WinGetClass(hwnd), WinGetProcessName(hwnd))
             return 0
     } catch
         return 0
     return hwnd
+}
+
+; The window classes and process names AIUsableTargetWin refuses, as a pure
+; test (no window needed, so tests\ai-selftest.ahk checks every entry):
+; true when a window of class `cls` in process `exe` is a shell / input host
+; or another VoiceKit GUI. Shell_SecondaryTrayWnd is the taskbar on every
+; monitor but the primary one, and XamlExplorerHostIslandWindow_WASDK the
+; Windows App SDK host of the newer shell flyouts — both let a copy keystroke
+; reach the shell (field feedback 2026-12). An empty class is refused too.
+AIRefusedWindow(cls, exe) {
+    static classes := "^(Shell_TrayWnd|Shell_SecondaryTrayWnd|Progman|WorkerW|NotifyIconOverflowWindow"
+        . "|Windows\.UI\.Core\.CoreWindow|XamlExplorerHostIslandWindow|XamlExplorerHostIslandWindow_WASDK"
+        . "|AutoHotkeyGUI)$"
+    if (cls = "" || cls ~= classes)
+        return true
+    return (exe ~= "i)^(VoiceAccess|TextInputHost|SearchHost|StartMenuExperienceHost|ShellExperienceHost)\.exe$") != 0
 }
 
 ; ---- selection / clipboard input for AI text actions --------

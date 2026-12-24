@@ -172,7 +172,7 @@ NewOpenSomething(root) {
             return
         }
         EnsureVoiceShortcut(disp, newFile)
-        Log(root, "launch | " disp " | macros\" nm.fileBase ".ahk | opens " target)
+        Log(root, "macro | " disp " | macros\" nm.fileBase ".ahk | opens " target)
         d.Destroy()
         DoneDialog("open " disp, "It opens:  " target, newFile)
     }

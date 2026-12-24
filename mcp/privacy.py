@@ -14,7 +14,12 @@ phase 2, applied once, in server._guard, to every response and every error:
     (macro/workflow/module names are the user's automation names, and the agent
     needs them to work), the Voice Macros Start Menu folder, and Python /
     program folders. The same names are then masked where they appear BARE
-    elsewhere in the same response (an Out() that prints just the file name).
+    elsewhere in the same response (an Out() that prints just the file name)
+    — never an argument key before '=', never inside a readable path, a
+    one-word name only as spelled or in ALL CAPS, and never an everyday word
+    or an automation's own name. Fields that name files outside any path
+    (status lines, log lines, dialogs, window titles: protect's
+    text_fields) have their file names and a title's document part masked.
   * strict mode = paths + SSN / EIN patterns -> <ssn#..> / <ein#..>, one-way.
   * off = phase 1 only.
 
@@ -31,7 +36,9 @@ tool's unmask=[tokens] shows just those tokens in clear in its own answer
 What this is NOT: data-loss prevention. It stops INCIDENTAL leakage (paths in
 listings, errors, logs, snippet output). A snippet that deliberately Out()s a
 document's text sends that text, and a client name that never appears as part
-of a masked path is not caught (strict mode adds the ID patterns only).
+of a masked path, nor as a file name or window title in a text field, is not
+caught (strict mode adds the ID patterns, and a script's own message box as
+its length only).
 
 Deliberately free of any voicekit_writer import: the writer imports this
 module (expand_user_paths), and the server uses both.
@@ -39,7 +46,6 @@ module (expand_user_paths), and the server uses both.
 
 from __future__ import annotations
 
-import configparser
 import hashlib
 import hmac
 import io
@@ -175,15 +181,105 @@ _LOCK = threading.RLock()
 
 def _decode_any(raw: bytes) -> str:
     """AutoHotkey's IniWrite creates settings.ini as UTF-16LE with a BOM; a
-    hand edit in Notepad may leave UTF-8 or ANSI."""
+    hand edit in Notepad may leave UTF-8 or ANSI. Never raises: a bad byte
+    after a BOM, or a UTF-16 file caught mid-rewrite (odd length), decodes
+    with U+FFFD there instead."""
     if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
-        return raw.decode("utf-16")
+        return raw.decode("utf-16", "replace")
     if raw[:3] == b"\xef\xbb\xbf":
-        return raw.decode("utf-8-sig")
+        return raw.decode("utf-8-sig", "replace")
     try:
         return raw.decode("utf-8")
     except UnicodeDecodeError:
         return raw.decode("latin-1")
+
+
+def parse_ini(text: str, first_line_hidden: bool = False,
+              every: dict | None = None) -> tuple[dict, list]:
+    """logs\\settings.ini read the way AutoHotkey's IniRead (the Win32
+    GetPrivateProfileString) reads it, so the MCP never sees a different
+    setting than VoiceKit does. That file is shared by every part of VoiceKit
+    (Studio, AI, Theme, ...), so one odd line must not cost the rest. Rules,
+    each checked against the Win32 call: section names and keys are caseless
+    and trimmed; a line starting with ';' or '#' is a comment; a line that
+    isn't [Section] or Name=value, and a key above the first section, are
+    skipped; text after a header's ']' is ignored, and a header with no ']'
+    names the section with the rest of its line ('[Privacy' is Privacy); on a
+    duplicate key the FIRST value wins, and a section written a second time
+    is ignored entirely. Values are trimmed, nothing else (quotes are the
+    caller's: see unquote).
+
+    first_line_hidden: the file starts with a UTF-8 byte-order mark, which
+    the Win32 call reads as three ANSI characters, so line 1 is not a header
+    to it.
+
+    every: when a dict is passed, it is filled with EVERY value of every key
+    in every occurrence of a section, hidden line 1 included, as
+    {section_lower: {key_lower: [values in file order]}} \u2014 so a caller can
+    refuse to let a duplicate weaken a setting.
+
+    Returns ({section_lower: {key_lower: value}} as the Win32 call sees it,
+    [(section_lower, line number) of each skipped line])."""
+    sections: dict = {}
+    skipped: list = []
+    cur = None                  # the section the Win32 call puts this line in
+    cur_all = None              # the header written above this line
+    for n, line in enumerate(text.splitlines(), 1):
+        s = line.strip().lstrip("\ufeff")
+        if not s or s[0] in ";#":
+            continue
+        if s.startswith("["):
+            end = s.find("]")
+            name = (s[1:end] if end >= 0 else s[1:]).strip().lower()
+            cur_all = name
+            if every is not None:
+                every.setdefault(name, {})
+            if n == 1 and first_line_hidden:
+                cur = None
+            elif name in sections:
+                cur = ""                # a repeated section: the Win32 call skips it
+            else:
+                cur = name
+                sections[name] = {}
+            continue
+        key, eq, val = s.partition("=")
+        key = key.strip().lower()
+        if not eq or not key or cur_all is None:
+            skipped.append((cur_all or "", n))
+            continue
+        if every is not None:
+            every[cur_all].setdefault(key, []).append(val.strip())
+        if cur:
+            sections[cur].setdefault(key, val.strip())
+    return sections, skipped
+
+
+def unquote(value: str) -> str:
+    """A value the way the Win32 profile call hands it over: one matching
+    pair of ' or " around it is removed. Then trimmed, which the call does
+    not do inside the quotes \u2014 the looser reading, so Mode=" strict " is
+    strict rather than an unknown word."""
+    v = (value or "").strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
+        v = v[1:-1]
+    return v.strip()
+
+
+def _ini_text(raw: bytes) -> tuple[str, bool, bool]:
+    """(decoded text, line 1 hidden from the Win32 call, the read is suspect:
+    a BOM'd file held bytes that aren't text \u2014 a hand edit gone wrong, or
+    a UTF-16 file caught mid-save)."""
+    text = _decode_any(raw)
+    bom8 = raw[:3] == b"\xef\xbb\xbf"
+    suspect = "\ufffd" in text and (bom8 or raw[:2] in (b"\xff\xfe", b"\xfe\xff"))
+    return text, bom8, suspect
+
+
+def read_ini(path) -> tuple[dict, list]:
+    """parse_ini of a file in any encoding VoiceKit meets (UTF-16 from
+    IniWrite, UTF-8, ANSI). Raises OSError when the file can't be read."""
+    text, hidden, _suspect = _ini_text(Path(path).read_bytes())
+    return parse_ini(text, first_line_hidden=hidden)
 
 
 def _expand_env(s: str) -> str:
@@ -197,58 +293,271 @@ def _expand_env(s: str) -> str:
     return re.sub(r"%([A-Za-z_][A-Za-z0-9_]*)%", sub, s)
 
 
+_SETTINGS_LAST_GOOD: dict = {}     # str(ini) -> the settings of its last clean read
+_SETTINGS_SUSPECT: dict = {}       # str(ini) -> (cache key, settings, monotonic time)
+_SUSPECT_HOLD_S = 2.0              # a damaged file costs one retry cycle per this long
+_STRICTNESS = {"off": 0, "paths": 1, "strict": 2}
+_READ_TRIES = 3                    # a sharing violation (an AV scan, a backup) is brief
+_READ_RETRY_S = 0.05
+_YES = ("1", "true", "yes", "on")
+
+
+def _join_note(*parts) -> str:
+    return " ".join(p for p in parts if p)
+
+
+def _weaker(a: dict, b: dict) -> bool:
+    """a protects less than b: a looser mode, one of b's mask roots gone, or
+    a blanket unmask b did not grant."""
+    if _STRICTNESS[a["mode"]] < _STRICTNESS[b["mode"]]:
+        return True
+    if a["allow_blanket_unmask"] and not b["allow_blanket_unmask"]:
+        return True
+    have = {r.casefold() for r in a["mask_roots"]}
+    return any(r.casefold() not in have for r in b["mask_roots"])
+
+
+def _half_written(text: str, hidden: bool) -> str:
+    """Why one decoded settings.ini looks like a file caught mid-save, or ''
+    when it reads as whole. A rewrite empties the file and then writes it
+    again, so a read in between can see: a [Privacy] header with nothing
+    after it; Mode= with no value yet; or a last line with no line end that
+    could be a cut privacy setting (inside the [Privacy] section, or a
+    header that may be the start of '[Privacy]'). Only '\\n' ends a line
+    here: a lone final '\\r' is a CRLF cut between its two characters.
+    IniWrite (the Connect Claude dialog) always ends the file with a line
+    end and never leaves it empty; Notepad saves without a final line end.
+    So an empty file, and a last line with no line end anywhere else, are
+    whole. A file with no [Privacy] section is a fresh install: whole, and
+    read as the default. A cut that lands exactly at a line end looks whole
+    here; settings() catches the one that would weaken the last clean read."""
+    if not text.lstrip("﻿").strip():
+        return ""
+    every: dict = {}
+    parse_ini(text, first_line_hidden=hidden, every=every)
+    if any(not unquote(v) for v in (every.get("privacy") or {}).get("mode", [])):
+        return "settings.ini [Privacy] has Mode= with no value"
+    cur = None                  # the section of the line being read
+    for line in text.splitlines():
+        s = line.strip().lstrip("﻿")
+        if s.startswith("["):
+            end = s.find("]")
+            cur = (s[1:end] if end >= 0 else s[1:]).strip().lower()
+    lines = [ln.strip().lstrip("﻿") for ln in text.splitlines()]
+    while lines and (not lines[-1] or lines[-1][0] in ";#"):
+        lines.pop()
+    if cur == "privacy" and lines and lines[-1].startswith("["):
+        return "settings.ini ends right after its [Privacy] header"
+    if not text.endswith("\n"):
+        tail = re.sub(r"\s+", "", (text.splitlines() or [""])[-1].lstrip("﻿")).lower()
+        if cur == "privacy" or (tail.startswith("[") and "[privacy]".startswith(tail)):
+            return "settings.ini ends in the middle of a line"
+    return ""
+
+
+def _privacy_from(text: str, hidden: bool) -> dict:
+    """The [Privacy] settings of one decoded settings.ini. Never weaker than
+    any reading of the file: VoiceKit's own dialog reads it through the Win32
+    call (the first section, the first value), a hand edit can leave a second
+    [Privacy] section or a duplicate key, and a UTF-8 byte-order mark hides
+    the first section from the Win32 call (so the dialog's IniWrite appends a
+    second one). So: Mode is the strictest of every value written and of the
+    Win32 call's reading (missing = the default, paths); AllowBlanketUnmask
+    holds only when the Win32 call's reading and every value written allow
+    it; MaskRoots is every root of every value."""
+    every: dict = {}
+    sections, skipped = parse_ini(text, first_line_hidden=hidden, every=every)
+    seen = sections.get("privacy") or {}
+    allv = every.get("privacy") or {}
+    notes = []
+    bad = [n for s, n in skipped if s == "privacy"]
+    if bad:
+        notes.append(f"settings.ini [Privacy] line {bad[0]} isn't Name=value — ignored.")
+    first = (text.splitlines() or [""])[0].strip().lstrip("﻿").lower()
+    if hidden and first.startswith("[") and \
+            (first[1:first.find("]")] if "]" in first else first[1:]).strip() == "privacy":
+        notes.append("settings.ini starts with a UTF-8 byte-order mark, which hides its first "
+                     "[Privacy] section from VoiceKit's own settings — using the stricter reading.")
+    twice = [k for k in ("mode", "maskroots", "allowblanketunmask") if len(allv.get(k, ())) > 1]
+    if twice:
+        names = {"mode": "Mode", "maskroots": "MaskRoots", "allowblanketunmask": "AllowBlanketUnmask"}
+        notes.append(f"settings.ini sets [Privacy] {' and '.join(names[k] for k in twice)} more "
+                     f"than once — using the strictest.")
+    modes = []
+    for v in allv.get("mode", []) + ([] if "mode" in seen else [DEFAULT_MODE]):
+        m = unquote(v).lower()
+        if m in MODES:
+            modes.append(m)
+        elif not m:
+            modes.append(DEFAULT_MODE)          # Mode= with nothing: the default
+        else:
+            # Someone plainly meant to set something: the strictest reading.
+            modes.append("strict")
+            notes.append(f"settings.ini [Privacy] Mode='{m}' isn't one of off / paths / strict "
+                         f"— using strict.")
+    mode_ = max(modes, key=_STRICTNESS.get)
+    roots: list = []
+    for v in allv.get("maskroots", []):
+        for part in unquote(v).split(";"):
+            r = _clean_dir(_expand_env(part.strip().strip('"')))
+            if not r:
+                continue
+            if not (re.match(r"^[A-Za-z]:[\\/]?", r) or r.startswith("\\\\")):
+                notes.append(f"MaskRoots entry '{part.strip()}' isn't a full path — ignored.")
+                continue
+            if re.fullmatch(r"[A-Za-z]:[\\/]?", r):
+                r = r[:2]                   # a whole drive: 'D:'
+            r = r.replace("/", "\\")
+            if r.casefold() not in {x.casefold() for x in roots}:
+                roots.append(r)
+    # AllowBlanketUnmask=1 lets a tool's unmask=True return a whole response
+    # without name tokens. Anything else (absent, 0, a typo, a second value
+    # saying no) keeps it refused — only the scoped token-list form works.
+    blanket = "allowblanketunmask" in seen and all(
+        unquote(v).lower() in _YES for v in allv.get("allowblanketunmask", []))
+    return {"mode": mode_, "mask_roots": roots, "note": _join_note(*dict.fromkeys(notes)),
+            "allow_blanket_unmask": blanket}
+
+
+def _stricter(a: dict, b: dict) -> dict:
+    """The stricter of two settings: the stricter mode, every root, a blanket
+    unmask only when both allow it."""
+    roots = list(a["mask_roots"])
+    for r in b["mask_roots"]:
+        if r.casefold() not in {x.casefold() for x in roots}:
+            roots.append(r)
+    return {"mode": max(a["mode"], b["mode"], key=_STRICTNESS.get), "mask_roots": roots,
+            "note": a["note"],
+            "allow_blanket_unmask": a["allow_blanket_unmask"] and b["allow_blanket_unmask"]}
+
+
 def settings(root=None) -> dict:
     """{'mode': off|paths|strict, 'mask_roots': [real paths], 'note': str,
     'allow_blanket_unmask': bool ([Privacy] AllowBlanketUnmask=1)}.
-    A missing file / section / key means the default, paths. An unknown Mode
-    value falls back to paths (the safe side) and says so in 'note'."""
+    A missing file / section / key means the default, paths. Reading the
+    file never yields a weaker setting than the user chose: duplicates and an
+    unknown Mode word read strict-side (see _privacy_from), and a file that
+    exists but can't be read just now (a sharing violation) is retried, then
+    read as the last settings read from it, or as strict when there are none
+    — never as the default. AllowBlanketUnmask is granted only by a clean
+    read whose bytes are the same a moment later. A read weaker than the last clean one (a looser
+    mode, a mask root gone, a blanket unmask it did not grant) is suspect
+    too, whatever its last character: a rewrite cut exactly at a line end
+    looks whole. It is retried, and used only when a later call, after the
+    hold and with the file not written again since, reads the same bytes
+    (the user really saved it); until then
+    the stricter last setting holds, with no blanket unmask. Only a clean
+    read (or a missing file) is cached and kept as the last good settings;
+    a suspect or failed read is remembered for _SUSPECT_HOLD_S against the
+    same file stamp, so a damaged file costs one retry cycle, not one per
+    call."""
     ini = _logs(root) / "settings.ini"
+    missing = False
     try:
         st = ini.stat()
         stamp = (st.st_mtime_ns, st.st_size)
+    except FileNotFoundError:
+        stamp, missing = None, True
     except OSError:
-        stamp = None
+        stamp = None                # there, but not even its size can be read
     key = (str(ini), stamp, PROFILE_OVERRIDE, TEMP_OVERRIDE)
     with _LOCK:
         hit = _SETTINGS_CACHE.get(str(ini))
         if hit and hit[0] == key:
             return hit[1]
-    out = {"mode": DEFAULT_MODE, "mask_roots": [], "note": "", "allow_blanket_unmask": False}
-    if stamp is not None:
+        held = _SETTINGS_SUSPECT.get(str(ini))
+        if held and held[0] == key and time.monotonic() - held[2] < _SUSPECT_HOLD_S:
+            return held[1]
+        # The bytes of a weaker read held before, once its hold has run out
+        # with the file's stamp unchanged. A file written again in between
+        # is a new read: a rewrite loop passes through the same cut twice.
+        pending = held[3] if held and held[0] == key else None
+        last = _SETTINGS_LAST_GOOD.get(str(ini))
+    default = {"mode": DEFAULT_MODE, "mask_roots": [], "note": "", "allow_blanket_unmask": False}
+    if missing:
+        with _LOCK:
+            _SETTINGS_CACHE[str(ini)] = (key, default)
+        return default
+    text = raw = None
+    suspect = hidden = False
+
+    def weakens() -> bool:
+        # Weaker than the last clean read, and not the same bytes a held
+        # read already saw: maybe a rewrite cut exactly at a line end.
+        return bool(last) and raw != pending and _weaker(_privacy_from(text, hidden), last)
+    for attempt in range(_READ_TRIES):
+        if attempt:
+            time.sleep(_READ_RETRY_S)
         try:
-            cp = configparser.RawConfigParser(strict=False)
-            cp.read_string(_decode_any(ini.read_bytes()))
-            sect = next((s for s in cp.sections() if s.strip().lower() == "privacy"), None)
-            if sect:
-                raw_mode = (cp.get(sect, "mode", fallback="") or "").strip().strip('"').lower()
-                if raw_mode in MODES:
-                    out["mode"] = raw_mode
-                elif raw_mode:
-                    out["note"] = (f"settings.ini [Privacy] Mode='{raw_mode}' isn't one of "
-                                   f"off / paths / strict — using paths.")
-                roots = []
-                for part in (cp.get(sect, "maskroots", fallback="") or "").split(";"):
-                    r = _clean_dir(_expand_env(part.strip().strip('"')))
-                    if not r:
-                        continue
-                    if not (re.match(r"^[A-Za-z]:[\\/]?", r) or r.startswith("\\\\")):
-                        out["note"] = (out["note"] + " " if out["note"] else "") + \
-                            f"MaskRoots entry '{part.strip()}' isn't a full path — ignored."
-                        continue
-                    if re.fullmatch(r"[A-Za-z]:[\\/]?", r):
-                        r = r[:2]                   # a whole drive: 'D:'
-                    roots.append(r.replace("/", "\\"))
-                out["mask_roots"] = roots
-                # AllowBlanketUnmask=1 lets a tool's unmask=True return a whole
-                # response without name tokens. Anything else (absent, 0, a
-                # typo) keeps it refused — only the scoped token-list form works.
-                blanket = (cp.get(sect, "allowblanketunmask", fallback="") or "")
-                out["allow_blanket_unmask"] = \
-                    blanket.strip().strip('"').lower() in ("1", "true", "yes", "on")
-        except (OSError, configparser.Error, UnicodeError):
-            out["note"] = "settings.ini couldn't be read — using the default privacy mode (paths)."
+            raw = ini.read_bytes()
+        except FileNotFoundError:
+            return default          # deleted since the stat: the next call caches that
+        except OSError:
+            text = raw = None
+            continue
+        text, hidden, suspect = _ini_text(raw)
+        if not suspect and not _half_written(text, hidden) and not weakens():
+            break                   # a file cut short, or weakened, is read again too
+
+    def hold(out: dict, weak_raw: bytes | None = None) -> dict:
+        with _LOCK:
+            _SETTINGS_SUSPECT[str(ini)] = (key, out, time.monotonic(), weak_raw)
+        return out
+    # A damaged or unreadable file is never weaker than the default either:
+    # the Win32 call (VoiceKit's own dialog) reads one as having no setting.
+    floor = lambda m: max(m, DEFAULT_MODE, key=_STRICTNESS.get)
+    if text is None:
+        if last:
+            return hold(dict(last, mode=floor(last["mode"]), allow_blanket_unmask=False,
+                             note=_join_note(last["note"], "settings.ini couldn't be read just "
+                                             "now — using the privacy settings last read from "
+                                             "it.")))
+        return hold(dict(default, mode="strict", note="settings.ini couldn't be read — "
+                                                        "masking at strict until it can be."))
+    out = _privacy_from(text, hidden)
+    half = "" if suspect else _half_written(text, hidden)
+    if not suspect and not half and weakens():
+        # Weaker than the last clean read through every retry: a real save
+        # of a weaker setting, or a rewrite stalled at a line end. The
+        # stricter last setting holds for this hold period; the same bytes
+        # read on a later call are the user's choice and are used.
+        out = _stricter(out, last)
+        out["mode"] = floor(out["mode"])
+        out["allow_blanket_unmask"] = False
+        out["note"] = _join_note(out["note"], "settings.ini now reads weaker than when it was "
+                                 "last read (it may be mid-save) — using the stricter reading "
+                                 "for a moment.")
+        return hold(out, raw)
+    if suspect or half:
+        # Bytes that aren't text after a BOM, or a file cut short: maybe a
+        # file caught mid-save. Not cached, not kept as the last good
+        # settings; never weaker than the last clean read (nor than the
+        # default) or, with none, than strict. No blanket unmask: only a
+        # clean read of the whole file grants it.
+        out = _stricter(out, last) if last else dict(out, mode="strict")
+        out["mode"] = floor(out["mode"])
+        out["allow_blanket_unmask"] = False
+        why = (half + " (it may be mid-save)") if half else \
+            "settings.ini holds bytes that aren't text (it may be mid-save)"
+        out["note"] = _join_note(out["note"], why + " — using the stricter reading.")
+        return hold(out)
+    if out["allow_blanket_unmask"]:
+        # A rewrite cut exactly at a line end looks whole, and the rest of
+        # the file may take the blanket unmask back. Grant it only when the
+        # same bytes are there a moment later; a file read once per save.
+        time.sleep(_READ_RETRY_S)
+        try:
+            again = ini.read_bytes()
+        except OSError:
+            again = None
+        if again != raw:
+            return hold(dict(out, allow_blanket_unmask=False, note=_join_note(
+                out["note"], "settings.ini changed while it was being read — no blanket "
+                             "unmask until it reads the same twice.")))
     with _LOCK:
         _SETTINGS_CACHE[str(ini)] = (key, out)
+        _SETTINGS_LAST_GOOD[str(ini)] = out
+        _SETTINGS_SUSPECT.pop(str(ini), None)
     return out
 
 
@@ -723,15 +1032,191 @@ _READABLE_TREES = (
 # A job id masked as <dir#..> (and then, by the bare-name pass, in the
 # job_id field itself) made read_job / stop_job unusable over MCP. Anything
 # ELSE in a job folder (it is a background job's default cwd, so a program
-# may write client-named files there) stays masked.
-_TEMP_READABLE = re.compile(r"VoiceKit(?:\\jobs(?:\\j\d{8}-\d{6}-[0-9a-f]{4}"
-                            r"(?:\\(?:stdout\.txt|stderr\.txt|meta\.json|exit\.json))?)?)?",
-                            re.IGNORECASE)
+# may write client-named files there) stays masked. Since the run records
+# (2026-12-23) a job folder also holds a run's result / status / alerts /
+# test-log files, a finished report.json and a background snippet's files.
+#
+# Since 2026-12-23 also the other folders VoiceKit itself makes there, by
+# their exact shapes (field feedback: run_ahk_snippet's own 'snippet.ahk'
+# was masked, and the bare-name pass then turned "The snippet failed" into
+# "The <file#..> failed"): a test run's %TEMP%\VoiceKit\runs\r<stamp>-<hex>
+# and its four files, and the vk-snippet- / vk-run- / vk-pyenv- / vk-probe-
+# folders of tempfile (prefix + exactly 8 of [a-z0-9_]) with the files the
+# writer puts in them. A folder that merely starts the same ('vk-snip') and
+# anything else in these folders stays masked.
+_TEMP_READABLE = re.compile(
+    r"VoiceKit(?:\\(?:jobs(?:\\j\d{8}-\d{6}-[0-9a-f]{4}"
+    r"(?:\\(?:(?:stdout|stderr|stdin|result|status|alerts|test-log|snippet-out|snippet-err)"
+    r"\.txt|(?:meta|exit|report)\.json|snippet\.ahk))?)?"
+    r"|runs(?:\\r\d{8}-\d{6}-[0-9a-f]{6}"
+    r"(?:\\(?:result|stdout|stderr|test-log|status|alerts)\.txt)?)?))?",
+    re.IGNORECASE)
+# The tempfile folders: tempfile names them in LOWER case ([a-z0-9_]) and the
+# writer names their files in lower case, so the match is case-SENSITIVE
+# (review 2026-12-23: 'VK-SNIPPET-SMITHJAN' or a folder someone else made
+# in another case is not VoiceKit's and stays masked).
+_TEMP_READABLE_VK = re.compile(
+    r"vk-(?:snippet|run|pyenv|probe)-[a-z0-9_]{8}"
+    r"(?:\\(?:snippet\.ahk|snippet-(?:out|err)\.txt|ahk-std(?:out|err)\.txt"
+    r"|std(?:out|err|in)\.txt|(?:out|err|probe|probe-stdout|probe-stderr)\.txt))?")
 # Folder names a bare-name pass must never rewrite (they're readable above).
 _KNOWN_WORDS = {w.casefold() for w in (
     "Desktop Documents Downloads Pictures Videos Music Favorites Links Contacts Searches "
     "OneDrive AppData Local Roaming LocalLow Temp Programs Microsoft Packages Windows "
-    "Python Claude Startup").split()} | {"start menu", "saved games", "3d objects", "voice macros"}
+    "Python Startup").split()} | {"start menu", "saved games", "3d objects", "voice macros"}
+# ('Claude' is a readable folder too, but also a given name: it is no stop
+# word — review 2026-12-23. Its folder stays readable by _READABLE_TREES.)
+# VoiceKit's own file and folder names (the temp files above, its logs):
+# never rewritten by the bare-name pass, never taken for a client's file.
+_VK_OWN_WORDS = frozenset(w.casefold() for w in (
+    "snippet snippet-out snippet-err ahk-stdout ahk-stderr stdout stderr stdin probe "
+    "probe-stdout probe-stderr result test-log meta exit report status alerts runs "
+    "voicekit bridge-map "
+    "created errors activity workflow-runs privacy-tokens privacy-audit master-status "
+    "settings").split())
+# Everyday English and generic file/data words. A ONE-WORD name in this list
+# ('out', 'index', 'Final' as a fixture folder) is masked in paths but never
+# replaced where it stands bare in prose (field feedback 2026-12-23: a folder
+# called 'out' turned "2 out of 3" into "2 <dir#..> of 3"). Deliberately no
+# word that is also a surname or a given name (Brown, Green, Price, Young;
+# since the review of 2026-12-23 also not Page, Pages, Book, List, Sample,
+# Sheets, Job, Jobs - test_privacy_stop_words_hold_no_names lists the
+# names checked) and no 'client' / 'clients'.
+_COMMON_WORDS = frozenset((
+    "the a an and or of to in on at by for from with into out up as is it be not no yes "
+    "all any new old my our this that here there then than data input inputs output "
+    "outputs temp tmp test tests samples fixture fixtures sheet "
+    "workbook report reports result results file files folder folders doc docs index "
+    "lists table tables log logs backup backups archive export exports import imports "
+    "scan scans inbox draft drafts final done work misc other notes source target copy "
+    "copies tax taxes run runs script scripts module modules macro "
+    "macros workflow workflows step steps config settings cache build lib").split())
+# Wraps text the path pass left readable ON PURPOSE (a VoiceKit path, a
+# readable tree outside the profile) so the bare-name pass can't rewrite a
+# name inside it; stripped from every reply before it leaves protect().
+_KEEP_A, _KEEP_B = "\ue000", "\ue001"
+_KEEP_RE = re.compile("\ue000([^\ue001]*)\ue001")
+_BARE_SKIP_RE = re.compile("\ue000[^\ue001]*\ue001|" + _PROTECT_RE.pattern, re.IGNORECASE)
+# A path placeholder (collect()'s '\0kind\0folded\0' + the extension it kept).
+_PLACEHOLDER = r"\0(?:dir|file)\0[^\0]*\0(?:%s)?" % _EXT_OK.pattern
+_FIELD_SKIP_RE = re.compile(_PLACEHOLDER + "|\ue000[^\ue001]*\ue001|" + _PROTECT_RE.pattern,
+                            re.IGNORECASE)
+# A ONE-WORD name: letters only (no space, digit, '_', '-', '&', '.', ...).
+_ONE_WORD_RE = re.compile(r"[^\W\d_]+")
+# The 'status' text-field pass (protect(text_fields=)): a file extension —
+# 1-5 characters starting with a letter, at a word's end: all lower or all
+# upper case ('.pdf', '.XLSX'), or in any case when it is a document
+# extension (_STATUS_DOC_EXTS: '.Xlsx', '.Pdf'), so '.Next' in 'Done.Next'
+# and '.3' in 'v1.3' are none. Program, config and web endings are not
+# documents. A one-letter one before a '.' is an abbreviation ('e.g.').
+# It ends at anything but a letter, digit, '_', a path separator or '@'
+# (review 2026-12-23: a closing curly quote, '|', '-' and '}' after it
+# left the name in clear).
+_STATUS_EXT_RE = re.compile(r"\.([A-Za-z][A-Za-z0-9]{0,4})(?![\w\\/@])")
+_STATUS_EXT_SKIP = frozenset(
+    "ahk exe dll sys py pyw bat cmd ps1 vbs lnk ini log md com org net io gov edu uk us "
+    "app dev ai".split())
+_STATUS_DOC_EXTS = frozenset(
+    "pdf doc docx docm dot dotx rtf odt txt csv tsv xls xlsx xlsm xlsb xltx ods ppt pptx "
+    "odp jpg jpeg png gif bmp tif tiff heic webp msg eml zip rar xml json html htm "
+    "qbw qbb qbm qbo iif ofx qfx tax pages numbers key".split())
+# How far back a status file name may reach: the Windows name limit. A stem
+# that would run further is cut there (masking from the cut): every pass
+# over one name is bounded, so a long line costs linear time (review
+# 2026-12-23: a 40,000-character word took 5 s).
+_STATUS_NAME_MAX = 255
+# What ends a status file name on its left (scanning back from the
+# extension): a field delimiter, a path separator, an opening double quote,
+# an opening single quote (one that starts a word), ': '. NOT ', ', '; ',
+# '. ', '(' or '[' — 'Smith, Jane.pdf', 'Smith Jane (2025).xlsx' and 'Smith
+# J. 2025.pdf' are whole client names (review 2026-12-23).
+_STATUS_HARD_LEFT = frozenset("|<=>\u2192\t\n\r\"\u201c\u2018\\/")
+_STATUS_OPENERS = {"(": ")", "[": "]", "{": "}"}
+# Words a status line puts before a file name ('Wrote ', 'written to '):
+# the name starts after the LAST verb, then past any leading lead word. A
+# name that itself holds one of the verbs ('Found Objects Ltd.pdf') keeps
+# only the part after it masked — the documented cost of a list-free rule.
+_STATUS_VERBS = frozenset(w.casefold() for w in (
+    "Wrote Written Writing Saved Saving Pasted Opened Opening Read Reading Created Moved "
+    "Copied Exported Printed Skipped Loaded Processing Processed Updated Checked Found Sent "
+    "Uploaded Downloaded Renamed Deleted Attached Matched Filed").split())
+_STATUS_LEAD_WORDS = _STATUS_VERBS | frozenset(
+    "file to into from as the a an of in on for with and".split())
+# (A relative folder in a status line - 'logs\\x.txt' - is VoiceKit's own
+# only when that file exists under the install root: _readable_dir_before.)
+# Window titles that name no document.
+_TITLE_PLAIN = frozenset(("untitled", "new tab", "book1", "document1", "home", "this pc",
+                          "quick access", "gallery", "network", "recycle bin", "file explorer",
+                          "program manager", "start", "search"))
+# Dialog kinds a SCRIPT showed (read_module_status' 'message', a test run's
+# MsgBox / InputBox / TrayTip / ToolTip): strict mode sends only their length.
+_MESSAGE_KINDS = frozenset(("message", "MsgBox", "InputBox", "TrayTip", "ToolTip"))
+
+
+def _status_ext_ok(ext: str) -> bool:
+    """A status extension that names a document: not a program/config/web
+    ending, and all lower, all upper or a document extension in any case."""
+    return ext.lower() not in _STATUS_EXT_SKIP and (
+        ext.islower() or ext.isupper() or ext.lower() in _STATUS_DOC_EXTS)
+
+
+def _keep(text: str) -> str:
+    return _KEEP_A + text + _KEEP_B if text else text
+
+
+def _defang(s: str) -> str:
+    """Incoming U+E000 / U+E001 become U+FFFD (protect()'s first step)."""
+    if _KEEP_A in s or _KEEP_B in s:
+        return s.replace(_KEEP_A, "\ufffd").replace(_KEEP_B, "\ufffd")
+    return s
+
+
+def _unkeep(s):
+    return _KEEP_RE.sub(r"\1", s) if isinstance(s, str) and _KEEP_A in s else s
+
+
+_OWN_NAMES: dict = {}
+
+
+def _vk_own_names(root) -> frozenset:
+    """The casefolded names of this install's own automations: the stems of
+    macros\\*.ahk, workflows\\*.steps.txt, hotkeys\\*.ahk,
+    hotkeys\\bodies\\*.body.ahk and prompts\\*.prompt.txt, each CamelCase one
+    also split into words ('ReconcileOrders' -> 'reconcile orders'). The
+    bare-name pass never rewrites one of them: an automation's name is shown
+    by list_automations anyway, and masking it shredded the automation's own
+    path in a reply (field feedback 2026-12-23). Cached on the folders' mtimes."""
+    base = Path(root or DEFAULT_ROOT)
+    dirs = [(base / "macros", ".ahk"), (base / "workflows", ".steps.txt"),
+            (base / "hotkeys", ".ahk"), (base / "hotkeys" / "bodies", ".body.ahk"),
+            (base / "prompts", ".prompt.txt")]
+    stamp = []
+    for d, _suf in dirs:
+        try:
+            stamp.append(d.stat().st_mtime_ns)
+        except OSError:
+            stamp.append(None)
+    key = str(base)
+    hit = _OWN_NAMES.get(key)
+    if hit and hit[0] == stamp:
+        return hit[1]
+    names = set()
+    for d, suf in dirs:
+        try:
+            files = os.listdir(d)
+        except OSError:
+            continue
+        for fn in files:
+            if not fn.lower().endswith(suf) or len(fn) <= len(suf):
+                continue
+            stem = fn[:-len(suf)]
+            names.add(stem.casefold())
+            words = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", stem)
+            if words != stem:
+                names.add(words.casefold())
+    out = frozenset(names)
+    _OWN_NAMES[key] = (stamp, out)
+    return out
 
 
 class _Ctx:
@@ -801,6 +1286,24 @@ class _Ctx:
         anchor += r"""|(?<![^\s"'(=,\[])~(?=[\\/])"""
         self.rx = re.compile(r"(?P<anchor>%s)(?P<tail>(?:%s%s*)+)" % (anchor, _SEP, _SEGCH),
                              re.IGNORECASE)
+        # The readable trees the anchors above never see (the install root on
+        # a PC where it isn't under the profile, a Python or AutoHotkey
+        # folder elsewhere): a path in one is kept whole (_keep), so the
+        # bare-name pass can't rewrite a segment of it.
+        outside = []
+        for t in trees:
+            if _under(t, pn) or _under(t, tn) or len(t) <= 3:
+                continue
+            for spelled in {t, t.replace("\\", "/"), t.replace("\\", "\\\\")}:
+                outside.append(re.escape(spelled))
+        outside.sort(key=len, reverse=True)
+        self.tree_rx = re.compile(
+            r"(?<![A-Za-z0-9])(?P<root>%s)(?![A-Za-z0-9_.\-])(?P<tail>(?:%s[^\\/:*?\"<>|\r\n\t%%\0]*)*)"
+            % ("|".join(outside), _SEP), re.IGNORECASE) if outside else None
+        # Names the bare-name pass leaves alone: well-known folders, VoiceKit's
+        # own words and automation names, everyday words.
+        self.skip = _KNOWN_WORDS | _VK_OWN_WORDS | _COMMON_WORDS | _vk_own_names(self.root)
+        self.spell: dict = {}          # lower bare text -> the spellings it was found in
 
     # -- disk ---------------------------------------------------------------
     def _entries(self, d: str):
@@ -816,10 +1319,11 @@ class _Ctx:
 
     # -- policy -------------------------------------------------------------
     def readable(self, full: str) -> bool:
-        f = _norm(full)
-        hit = self._readable.get(f)
+        # Cached on the exact spelling: the tempfile shapes are matched
+        # case-sensitively, so 'VK-SNIPPET-X' must not answer for 'vk-snippet-x'.
+        hit = self._readable.get(full)
         if hit is None:
-            hit = self._readable[f] = self._readable_uncached(full, f)
+            hit = self._readable[full] = self._readable_uncached(full, _norm(full))
         return hit
 
     def _readable_uncached(self, full: str, f: str) -> bool:
@@ -832,7 +1336,7 @@ class _Ctx:
         tn = _norm(self.temp)
         if _under(f, tn) and f != tn:
             rel = full.replace("/", "\\")[len(self.temp):].strip("\\")
-            if _TEMP_READABLE.fullmatch(rel):
+            if _TEMP_READABLE.fullmatch(rel) or _TEMP_READABLE_VK.fullmatch(rel):
                 return True
         if _under(f, self.pn) and f != self.pn:
             rel = full.replace("/", "\\")[len(self.profile):].strip("\\")
@@ -878,7 +1382,11 @@ class _Ctx:
                 real = full if name else None
                 continue
             if last and self.inside_tree(full):
-                out.append(seg)             # everything in a readable tree is readable
+                # Everything in a readable tree is readable — and kept from
+                # the bare-name pass, but only the part that is surely the
+                # name (name_part): prose after it is not.
+                n = self.name_part(seg, real, closed)
+                out.append(_keep(seg[:n]) + seg[n:])
                 continue
             if last:
                 name, rest, kind = self._resolve_last(seg, real, closed)
@@ -887,6 +1395,8 @@ class _Ctx:
             path = os.path.join(full, name) if name else full
             if name and not self.readable(path):
                 out.append(token_for(kind, name, full) + rest)
+            elif name:
+                out.append(_keep(name) + rest)  # readable: no later pass rewrites it
             else:
                 out.append(seg)
             full = path
@@ -926,7 +1436,7 @@ class _Ctx:
         if closed and not fb[1].strip(" \t.,;:)]!?"):
             return fb
         if closed:
-            s2 = re.sub(r"[\s.,;:)\]!?]+$", "", seg)
+            s2 = seg.rstrip(" \t\r\n\f\v.,;:)]!?")     # no regex: linear on any input
             return s2, seg[len(s2):], fb[2]
         return fb
 
@@ -941,10 +1451,289 @@ class _Ctx:
         if exts:
             e = exts[-1].end()
             return s[:e], s[e:] + seg[cut:], "file"
-        m2 = re.search(r"[\s.,;:)\]!?(]+$", s)
-        if m2:
-            return s[:m2.start()], s[m2.start():] + seg[cut:], "dir"
+        s2 = s.rstrip(" \t\r\n\f\v.,;:)]!?(")          # no regex: linear on any input
+        if len(s2) < len(s):
+            return s2, s[len(s2):] + seg[cut:], "dir"
         return s, seg[cut:], "dir"
+
+    def _listed(self, seg: str, real) -> int:
+        """The longest entry of folder `real` that `seg` starts with (ending
+        at a boundary), as a length; 0 when none or no listing."""
+        ents = self._entries(real) if real else None
+        best = 0
+        if ents:
+            low = seg.casefold()
+            for e in ents:
+                el = e.casefold()
+                if low.startswith(el) and (len(el) == len(low) or seg[len(el)] in _BOUNDARY):
+                    best = max(best, len(e))
+        return best
+
+    def name_part(self, seg: str, real, closed: bool = False) -> int:
+        """How much of a READABLE last segment is surely the name (the rest
+        may be prose that followed the path): the longest entry the folder
+        lists; else, when a closing delimiter ended the path, the segment
+        without trailing punctuation; else a name that runs, without a space,
+        to its FIRST extension ('notes.txt was read'); else nothing. Used only
+        to keep a readable name from the bare-name pass, so when unsure it
+        keeps nothing (review 2026-12-23: '...\\Python312 crashed reading
+        <a client>' had the client's name kept whole)."""
+        best = self._listed(seg, real)
+        if best:
+            return best
+        if closed:
+            return len(seg.rstrip(" \t\r\n\f\v.,;:)]!?"))
+        m = _EXT_OK.search(seg)
+        if m and not any(ch.isspace() for ch in seg[:m.end()]):
+            # an extension ends the name only where a boundary follows it
+            e = m.end()
+            if e == len(seg) or seg[e] in _BOUNDARY or seg[e].isspace():
+                return e
+        return 0
+
+    def keep_trees(self, s: str) -> str:
+        """Every path in a readable tree outside the profile, kept — the
+        root, each folder segment and the part of the last segment that is
+        surely the name (name_part); the rest still gets the bare-name pass."""
+        if self.tree_rx is None:
+            return s
+
+        def one(m):
+            real = m.group("root")
+            parts = re.split(r"(\\\\|\\|/)", m.group("tail"))
+            closed = m.end() < len(m.string) and m.string[m.end()] in '"<>|'
+            out, kept = [], [real]          # kept: the run of text to keep
+            i = 1
+            while i < len(parts):
+                sep, seg = parts[i], parts[i + 1] if i + 1 < len(parts) else ""
+                last = i + 2 >= len(parts)
+                i += 2
+                kept.append(sep)
+                if seg in ("", ".", ".."):
+                    kept.append(seg)
+                    real = os.path.dirname(real) if seg == ".." else real
+                    continue
+                # A folder segment ends at a separator: it is a name. Only the
+                # last segment can run into prose.
+                n = self.name_part(seg, real, closed) if last else len(seg)
+                kept.append(seg[:n])
+                if n < len(seg):
+                    out.append(_keep("".join(kept)))
+                    out.append(seg[n:])
+                    kept = []
+                real = os.path.join(real, seg)
+            out.append(_keep("".join(kept)))
+            return "".join(out)
+        return self.tree_rx.sub(one, s)
+
+    # -- names in status, log and dialog text, and window titles -------------
+    def bare_ok(self, text: str) -> bool:
+        return _bare_ok(text) and text.strip().casefold() not in self.skip
+
+    def own_stem(self, stem: str) -> bool:
+        """A VoiceKit file name's stem: its own words, an automation's name,
+        or one of those with VoiceKit's inner suffix ('X.steps', 'X.body')."""
+        f = stem.strip().casefold()
+        if f in self.skip or f.startswith("body-status-"):
+            return True
+        base = re.sub(r"\.(?:steps|inputs|results|body|prompt)$", "", f)
+        return base in self.skip
+
+    def mask_status(self, s: str) -> str:
+        """kind 'status': every FILE NAME WITH AN EXTENSION in a status line,
+        a log line or a dialog's text ('Pasted Smith Jane.xlsx') becomes a
+        placeholder (a token after finish()), so the bare-name pass masks the
+        same name wherever else the reply shows it. Program/config/web
+        extensions, VoiceKit's own files and automations, everyday words and
+        a name inside a readable tree are left alone."""
+        if not isinstance(s, str) or "." not in s:
+            return s
+        return _protected(s, self._status_chunk, _FIELD_SKIP_RE)
+
+    def _status_chunk(self, t: str) -> str:
+        """One chunk of a status field (no placeholder, marker or token in
+        it). Every step is bounded by _STATUS_NAME_MAX, so a line costs
+        linear time whatever it holds."""
+        out, pos, lo = [], 0, 0
+        n = len(t)
+        for m in _STATUS_EXT_RE.finditer(t):
+            e = m.start()
+            ext = m.group(1)
+            if e <= lo or t[e - 1].isspace():
+                continue
+            if ext.lower() in _STATUS_EXT_SKIP:
+                lo = m.end()                    # a program file: the next name starts after it
+                continue
+            if not _status_ext_ok(ext):
+                continue                        # 'Done.Next': no extension
+            if len(ext) == 1 and m.end() < n and t[m.end()] == ".":
+                continue                        # 'e.g.', 'i.e.'
+            if m.end() < n and t[m.end()] == ".":
+                nx = _STATUS_EXT_RE.match(t, m.end())
+                if nx and _status_ext_ok(nx.group(1)):
+                    continue                    # 'smith.jane.pdf': the name runs to '.pdf'
+            # Back to the name's left end: a hard delimiter, a path
+            # separator, an opening quote that starts a word, or ': '.
+            floor = max(lo, e - _STATUS_NAME_MAX)
+            i = e
+            capped = False
+            while True:
+                if i <= floor:
+                    capped = floor > lo
+                    break
+                c = t[i - 1]
+                if c in _STATUS_HARD_LEFT:
+                    break
+                if c in "'\u2018" and (i - 1 == lo or t[i - 2].isspace() or t[i - 2] in "([{"):
+                    break
+                if c == " " and i - 2 >= lo and t[i - 2] == ":":
+                    break
+                i -= 1
+            if capped:
+                # Longer than any file name: it starts within the last
+                # _STATUS_NAME_MAX characters — at a word if there is one.
+                sp = next((k for k in range(i, e) if t[k].isspace()), -1)
+                if sp >= 0:
+                    i = sp + 1
+            if i > lo and t[i - 1] in "\\/" and self._readable_dir_before(
+                    t, i - 1, lo, t[i:m.end()]):
+                lo = m.end()
+                continue
+            # 'Wrote ', 'written to ' are not the name: start after the last
+            # verb a status line puts before a file name, then past any
+            # leading 'to ' / 'the '. (\S+ alone, no lookahead: linear.)
+            seg = t[i:e]
+            start = i
+            words = [(w.start(), w.end(), w.group(0)) for w in re.finditer(r"\S+", seg)]
+            for ws, we, w in words:
+                if we < len(seg) and w.casefold() in _STATUS_VERBS:
+                    start = i + we
+            for ws, we, w in words:
+                if i + ws < start:
+                    continue
+                if we < len(seg) and w.casefold() in _STATUS_LEAD_WORDS:
+                    start = i + we
+                    continue
+                start = i + ws
+                break
+            stem = t[start:e]
+            if not any(ch.isalpha() for ch in stem):
+                # 'Smith Jane wrote 2025.pdf': a stem with no letter is no
+                # name on its own — the name runs back to the boundary.
+                start, stem = i, seg
+            # An opening bracket the stem never closes is not part of it.
+            while stem[:1] in _STATUS_OPENERS and _STATUS_OPENERS[stem[0]] not in stem:
+                start += 1
+                stem = t[start:e]
+                while stem[:1].isspace():
+                    start += 1
+                    stem = t[start:e]
+            if (len(stem.strip()) < 2 or not any(ch.isalpha() for ch in stem)
+                    or self.own_stem(stem) or stem.strip().casefold() in _KNOWN_WORDS):
+                lo = m.end()
+                continue
+            out.append(t[pos:start])
+            out.append(self.collect("file", stem + m.group(0), ""))
+            pos = lo = m.end()
+        if not out:
+            return t
+        out.append(t[pos:])
+        return "".join(out)
+
+    def _readable_dir_before(self, t: str, sep_at: int, lo: int, fname: str) -> bool:
+        """The folder text before a file name ends at sep_at: a full path in a
+        readable tree, or a path relative to the install root that names a
+        file that EXISTS there ('logs\\created.log'). A relative folder is
+        never VoiceKit's by its name alone (review 2026-12-23: 'Saved
+        docs\\<a client>.pdf' was left in clear)."""
+        k = sep_at
+        floor = max(lo, sep_at - 1024)
+        while k > floor and not t[k - 1].isspace() and t[k - 1] not in "\"'([|=><":
+            k -= 1
+        if k == floor and floor > lo:
+            return False                        # longer than a path: not one
+        d = t[k:sep_at]
+        if re.match(r"[A-Za-z]:[\\/]|\\\\", d):
+            return self.inside_tree(d)
+        if not d or d[0] in "\\/" or ".." in re.split(r"[\\/]", d):
+            return False
+        p = os.path.join(str(self.root), d, fname)
+        try:
+            return _under(_norm(p), _norm(str(self.root))) and os.path.isfile(p)
+        except (OSError, ValueError):
+            return False
+
+    def mask_title(self, s: str, parent) -> str:
+        """kind 'title': the DOCUMENT part of a window title ('2026 Plan -
+        Smith 1222 - Excel' -> '<file#..> - Excel'): everything before the
+        last ' - ' / em / en dash (a left-to-right or right-to-left mark
+        beside it counts as a space), when what follows is a short app name.
+        A title with no app part is masked whole only for File Explorer (it
+        is the folder's name); for any other program, and for every
+        AutoHotkey window (a body's MsgBox or GUI), the status rule runs over
+        it instead, so a file name with an extension in it is still masked
+        (review 2026-12-23) — a name with no extension there is not."""
+        if not isinstance(s, str) or not s.strip():
+            return s
+        exe = str(parent.get("window_exe", "") if isinstance(parent, dict) else "").casefold()
+        if exe.startswith("autohotkey") or _FIELD_SKIP_RE.search(s):
+            # (a title the path pass already rewrote: only the status rule)
+            return self.mask_status(s)
+        s2 = s.replace("\u200e", " ").replace("\u200f", " ")   # same length: indexes agree
+        cut = max(s2.rfind(sep) for sep in (" - ", " \u2014 ", " \u2013 "))
+        doc, kind = s, "file"
+        if cut > 0:
+            app = s[cut + 3:]
+            if len(app) <= 40 and len(app.split()) <= 4:
+                doc = s[:cut]
+        elif exe == "explorer.exe":
+            kind = "dir"
+        else:
+            return self.mask_status(s)
+        return self._mask_doc(s, doc, kind)
+
+    def _mask_doc(self, s: str, doc: str, kind: str) -> str:
+        """s with its document part doc (a prefix of s) masked, past a
+        leading '*' and spaces; a plain or VoiceKit name is left as it is."""
+        lead = re.match(r"[*\s]*", doc).end()
+        name = doc[lead:].rstrip(" \t\r\n\f\v\u200e\u200f")
+        f = name.casefold()
+        if (len(name) < 2 or not any(ch.isalpha() for ch in name) or f in self.skip
+                or f in _TITLE_PLAIN or self.own_stem(os.path.splitext(name)[0])):
+            return s
+        # A file name inside the document part ('Smith Jane.xlsx - Saved' in
+        # Excel's title) is found too, so the bare-name pass masks it where
+        # the reply repeats it alone (inspect_focus' ancestry).
+        self.mask_status(name)
+        return doc[:lead] + self.collect(kind, name, "") + s[lead + len(name):]
+
+    def mask_uia_root(self, s: str, parent) -> str:
+        """kind 'uia_root': a dump line naming a page's Document (dump_uia_tree's
+        'root' in page mode: 'Document "<page title>" <id=..> @x,y wxh'). Its
+        name IS the page title, with no app part after it, so it is masked
+        WHOLE (review 2026-12-23: the title rule's app-part split kept a
+        title's ' - Smith Jane' end in clear) — the type, the <id=..>, a
+        value and the position stay. Any other element's line is page
+        content and is left as it is (lengths mode prints no name)."""
+        if not isinstance(s, str) or not s.startswith('Document "'):
+            return s
+        a = len('Document "')
+        b = s.find('" <id=', a)
+        if b < 0:
+            b = s.find('" = ', a)
+        if b < 0:
+            b = s.find('" @', a)
+        if b < 0:
+            b = s.rfind('"')
+        if b < a:
+            return s
+        name = s[a:b]
+        if not name.strip():
+            return s
+        if _FIELD_SKIP_RE.search(name):
+            # (a title the path pass already rewrote: only the status rule)
+            return s[:a] + self.mask_status(name) + s[b:]
+        return s[:a] + self._mask_doc(name, name, "file") + s[b:]
 
     # -- tokens -------------------------------------------------------------
     def collect(self, kind: str, name: str, parent: str) -> str:
@@ -954,15 +1743,22 @@ class _Ctx:
         f = text.casefold()
         if f not in self.found:
             self.found[f] = (text, self.normalize_parent(parent), kind)
-        if _bare_ok(text):
-            self.bare.setdefault(f, (f, "", text))
-            if ext:
-                self.bare.setdefault((text + ext).casefold(), (f, ext, text + ext))
+        self.add_bare(f, text, ext)
         if "%" in text:                     # a file:/// URL's name: its decoded form too
             dec = unquote(text)
-            if dec != text and _bare_ok(dec):
-                self.bare.setdefault(dec.casefold(), (f, "", dec))
+            if dec != text:
+                self.add_bare(f, dec, "")
         return "\0" + kind + "\0" + f + "\0" + ext
+
+    def add_bare(self, f: str, text: str, ext: str = "") -> None:
+        """One name for the bare-name pass (and the spelling it was seen in —
+        a one-word name is matched only in that case or in ALL CAPS)."""
+        if not self.bare_ok(text):
+            return
+        self.bare.setdefault(text.casefold(), (f, "", text))
+        self.spell.setdefault(text.lower(), set()).add(text)
+        if ext:
+            self.bare.setdefault((text + ext).casefold(), (f, ext, text + ext))
 
     def normalize_parent(self, parent: str) -> str:
         p = parent
@@ -989,23 +1785,52 @@ def _bare_ok(text: str) -> bool:
             and t.casefold() not in _KNOWN_WORDS)
 
 
-def _bare_matcher(entries, token_for):
+_KEY_BEFORE = set("\"'([{,;/-")
+# An argument key is one identifier-shaped word...
+_KEY_WORD_RE = re.compile(r"[\w-]+")
+# ...and what follows its '=', quoted or not, is a path or a token: a drive
+# or UNC root, %VAR%, a token, a kept-readable path, '~\'. A quote alone is
+# no path (review 2026-12-23: 'Zebraholdings="1,234.56"' went out in clear).
+_KEY_VALUE_RE = re.compile(r"""["']?(?:[A-Za-z]:[\\/]|\\\\|%[A-Za-z_][\w()]*%|<(?:dir|file)#|\ue000|~[\\/])""")
+
+
+def _bare_matcher(entries, token_for, spell=None):
     """chunk -> chunk with every whole-word occurrence of an entry's text
-    (caseless, longest first, not inside a longer ASCII word) replaced by
-    its token. Built from dicts, not one big regex alternation: Python's re
+    (longest first, not inside a longer ASCII word) replaced by its token.
+    Built from dicts, not one big regex alternation: Python's re
     tries an N-name alternation at every position, which made a log with
     thousands of distinct masked names take seconds. Per candidate start: the
     3-char prefix picks the (few) distinct name LENGTHS to try, and each is
     one dict lookup — so names sharing a prefix ('2025 Invoice ...', 'Client
-    0001', ...) cost no more than names that don't."""
+    0001', ...) cost no more than names that don't.
+
+    Since 2026-12-23 (field feedback, then its review): a MULTI-PART name (a
+    space, digit, '_', '-', '&', '.', an extension...) is matched caseless,
+    as before. A ONE-WORD name found ALL LOWERCASE (a technical folder:
+    'zephyr', 'out') is matched only in that spelling or in ALL CAPS, so
+    'Zephyr rows' stays prose; one found in any other spelling (Capitalised,
+    ALL CAPS, MixedCase - how people name client folders) is matched
+    caseless. And a hit that is an argument KEY is skipped: one
+    identifier-shaped word (no space) followed by '=' (not '==') and then a
+    path or a token, quoted or not (_KEY_VALUE_RE), at the chunk's
+    start or after a space or one of " ' ( [ { , ; / - — 'sheet=%TEMP%\\...'
+    is a name=value argument, 'Smith=1,234.56' and 'Smith="1"' are names. sub(chunk, after)
+    takes the text that follows the chunk in the string, since a token or
+    %TEMP% after the '=' is outside the chunk."""
     table: dict = {}
     lens: dict = {}
     firsts = set()
+    spell = spell or {}
     for f, ext, text in entries:
         if len(text) < 3:
             continue
         low = text.lower()
-        table.setdefault(low, (f, ext))
+        cases = None
+        if not ext and _ONE_WORD_RE.fullmatch(text):
+            seen = spell.get(low) or (text,)
+            if all(sp == sp.lower() for sp in seen):
+                cases = frozenset(seen)
+        table.setdefault(low, (f, ext, cases))
         lens.setdefault(text[:3].lower(), set()).add(len(text))
         firsts.add(text[0])
     if not table:
@@ -1014,7 +1839,7 @@ def _bare_matcher(entries, token_for):
     starts = re.compile(r"(?<![A-Za-z0-9])[%s]" % "".join(re.escape(c) for c in sorted(firsts)),
                         re.IGNORECASE)
 
-    def sub(chunk: str) -> str:
+    def sub(chunk: str, after: str = "") -> str:
         out, pos, n = [], 0, len(chunk)
         for m in starts.finditer(chunk):
             i = m.start()
@@ -1025,11 +1850,22 @@ def _bare_matcher(entries, token_for):
                 if j > n or (j < n and chunk[j].isascii() and chunk[j].isalnum()):
                     continue
                 hit = table.get(chunk[i:j].lower())
-                if hit is not None:
-                    out.append(chunk[pos:i])
-                    out.append(token_for(*hit))
-                    pos = j
-                    break
+                if hit is None:
+                    continue
+                f, ext, cases = hit
+                if cases is not None:
+                    cand = chunk[i:j]
+                    if cand not in cases and not cand.isupper():
+                        continue
+                if (j < n and chunk[j] == "=" and chunk[j + 1:j + 2] != "="
+                        and (i == 0 or chunk[i - 1].isspace() or chunk[i - 1] in _KEY_BEFORE)
+                        and _KEY_WORD_RE.fullmatch(chunk[i:j])
+                        and _KEY_VALUE_RE.match((chunk[j + 1:j + 25] + after)[:24])):
+                    continue
+                out.append(chunk[pos:i])
+                out.append(token_for(f, ext))
+                pos = j
+                break
         if not out:
             return chunk
         out.append(chunk[pos:])
@@ -1107,10 +1943,11 @@ def _mask_ids(s: str, key: bytes) -> str:
     return _protected(s, one)
 
 
-def _protected(s: str, fn) -> str:
-    """Apply fn to the parts of s that aren't tokens / %VAR% prefixes."""
+def _protected(s: str, fn, rx=_PROTECT_RE) -> str:
+    """Apply fn to the parts of s that aren't tokens / %VAR% prefixes (or
+    whatever else `rx` matches)."""
     out, pos = [], 0
-    for m in _PROTECT_RE.finditer(s):
+    for m in rx.finditer(s):
         out.append(fn(s[pos:m.start()]))
         out.append(m.group(0))
         pos = m.end()
@@ -1225,7 +2062,7 @@ def _unmask_tokens(obj, toks, root, exempt, report: dict | None):
 
 def protect(obj, root=None, normalize=None, exempt=(), unmask=False,
             known: dict | None = None, report: dict | None = None, path_fields=(),
-            segment_fields=()):
+            segment_fields=(), text_fields=()):
     """The whole outbound pipeline for one response (dict/list/str):
     phase-1 normalization, then (paths/strict) path-segment tokens and the
     bare-name pass, then the scoped unmask, then (strict) ID masks. `exempt`
@@ -1242,6 +2079,21 @@ def protect(obj, root=None, normalize=None, exempt=(), unmask=False,
     '40017788'), so check_path's missing_part showed exactly the name its
     missing_path masked (found in review, 2026-10-01).
 
+    `text_fields` ((key_path, kind) pairs, voicekit_writer.TEXT_FIELDS) are
+    fields whose text names files OUTSIDE any path. key_path is a tuple of
+    dict keys from the top of the reply, '*' standing for every item of a
+    list ('hotkey_modules', '*', 'status', 'text'). kind 'status': every file
+    name with an extension in it is masked ('Pasted <file#..>.xlsx'); kind
+    'title' (a window title; reads the sibling 'window_exe'): the document
+    part before the last ' - ' when an app name follows ('<file#..> -
+    Excel'; no app part, or an AutoHotkey window: the status rule); kind
+    'uia_root' (a dump line): a Document's name, the page title, through the
+    title rule; kind 'dialog' (the path ends at a dialog's dict): in strict mode
+    only, a dialog the script itself showed (_MESSAGE_KINDS) keeps
+    'text_chars' (its length) instead of 'text'; kind 'alert' (a VkAlert
+    record's dict) the same, always. A name found this way is
+    then masked wherever else the reply shows it (the bare-name pass).
+
     unmask: False/None = mask everything. A tuple/list of token strings (from
     unmask_spec) = mask as usual, then show ONLY those exact tokens in clear;
     `report` (a dict) gets 'unmasked' (shown) and 'unused' (requested but not
@@ -1255,23 +2107,39 @@ def protect(obj, root=None, normalize=None, exempt=(), unmask=False,
     if report is not None:
         report["unmasked"], report["unused"] = [], list(scoped)
     norm = (lambda s: normalize(_override_norm(s))) if normalize else _override_norm
-    obj = _walk(obj, lambda s: norm(s), exempt)
+    # FIRST, before any pass: the kept-readable markers can come only from
+    # protect() itself. A page, a file name or program output that carries
+    # U+E000 / U+E001 would otherwise shield a name from the bare pass, and
+    # the markers were then stripped without a trace (review 2026-12-23).
+    obj = _walk(obj, lambda s: norm(_defang(s)), exempt)
     md = cfg["mode"]
     if md == "off":
         return _derive_segments(obj, segment_fields)
+    if md == "strict":
+        for path, kind in text_fields:
+            if kind == "dialog":
+                _apply_field(obj, path, exempt, _message_length_only)
+            elif kind == "alert":
+                _apply_field(obj, path, exempt, _alert_length_only)
     if unmask is not True:
         ctx = _Ctx(root, cfg, norm)
 
         def scan(s, whole=False):
-            if not isinstance(s, str) or not ctx.rx.search(s):
+            if not isinstance(s, str):
+                return s
+            hit = ctx.rx.search(s)
+            tree = ctx.tree_rx is not None and ctx.tree_rx.search(s)
+            if not (hit or tree):
                 return s
             # whole: the value IS one path (a path_fields entry), so a path
             # running to the end of it ends exactly at the end of its name —
             # no prose can follow, and the last segment is masked entire.
-            return ctx.rx.sub(lambda m: m.group("anchor") + ctx.rewrite_tail(
-                ctx.anchor_base[m.group("anchor").casefold()], m.group("tail"), ctx.collect,
-                closed=(m.end() < len(m.string) and m.string[m.end()] in '"<>|')
-                or (whole and m.start() == 0 and m.end() == len(m.string))), s)
+            if hit:
+                s = ctx.rx.sub(lambda m: m.group("anchor") + ctx.rewrite_tail(
+                    ctx.anchor_base[m.group("anchor").casefold()], m.group("tail"), ctx.collect,
+                    closed=(m.end() < len(m.string) and m.string[m.end()] in '"<>|')
+                    or (whole and m.start() == 0 and m.end() == len(m.string))), s)
+            return ctx.keep_trees(s) if tree else s
         if path_fields and isinstance(obj, dict):
             # _walk's top level, with the path fields scanned as whole paths.
             marked = {(scan(k) if isinstance(k, str) else k):
@@ -1280,15 +2148,25 @@ def protect(obj, root=None, normalize=None, exempt=(), unmask=False,
                        _walk(v, scan)) for k, v in obj.items()}
         else:
             marked = _walk(obj, scan, exempt)
+        # Names outside any path, in the fields that carry them (A2,
+        # 2026-12-23): file names in status / log / dialog text, the document
+        # part of a window title. Placeholders now, tokens after finish().
+        for path, kind in text_fields:
+            if kind == "status":
+                _apply_field(marked, path, exempt, lambda s, _p: ctx.mask_status(s))
+            elif kind == "title":
+                _apply_field(marked, path, exempt, ctx.mask_title)
+            elif kind == "uia_root":
+                _apply_field(marked, path, exempt, ctx.mask_uia_root)
         for f, (name, kind) in (known or {}).items():
             ctx.found.setdefault(f, (name, "", kind))
-            if _bare_ok(name):
-                ctx.bare.setdefault(f, (f, "", name))
+            ctx.add_bare(f, name)
         if ctx.found:
             ctx.tokens = _assign(root, ctx.found)
             bare_sub = _bare_matcher(
                 ctx.bare.values(),
-                lambda f, ext: f"<{ctx.found[f][2]}#{ctx.tokens[f]}>{ext}") if ctx.bare else None
+                lambda f, ext: f"<{ctx.found[f][2]}#{ctx.tokens[f]}>{ext}",
+                ctx.spell) if ctx.bare else None
 
             def finish(s):
                 if not isinstance(s, str):
@@ -1301,11 +2179,22 @@ def protect(obj, root=None, normalize=None, exempt=(), unmask=False,
             def bare(s):
                 if not isinstance(s, str) or bare_sub is None:
                     return s
-                return _protected(s, bare_sub)
+                # _protected, but each chunk sees what follows it (a key's
+                # '=' may be followed by a token or %TEMP%: _bare_matcher).
+                out, pos = [], 0
+                for m in _BARE_SKIP_RE.finditer(s):
+                    out.append(bare_sub(s[pos:m.start()], m.group(0)[:24]))
+                    out.append(m.group(0))
+                    pos = m.end()
+                out.append(bare_sub(s[pos:]))
+                return "".join(out)
             obj = _walk(marked, finish, exempt)
             obj = _walk(obj, bare, exempt, keys=False)
         else:
             obj = marked
+        # The kept-readable markers go on EVERY branch, before the unmask
+        # and the ID pass (an ID inside a readable path is still masked).
+        obj = _walk(obj, _unkeep, exempt)
         if scoped:
             obj = _unmask_tokens(obj, scoped, root, exempt, report)
     if md == "strict":
@@ -1316,6 +2205,49 @@ def protect(obj, root=None, normalize=None, exempt=(), unmask=False,
             return _mask_ids(s, key) if key else s
         obj = _walk(obj, ids, exempt)
     return _derive_segments(obj, segment_fields)
+
+
+def _apply_field(obj, path, exempt, fn) -> None:
+    """fn(value, parent dict) on every value at key_path `path` ('*' = each
+    list item), in place. Only the containers protect() itself built are
+    touched (_walk copies them); an exempt top-level key is never entered."""
+    if not path:
+        return
+    head, rest = path[0], tuple(path[1:])
+    if head == "*":
+        if not isinstance(obj, list):
+            return
+        keys = range(len(obj))
+    else:
+        if not isinstance(obj, dict) or head not in obj or head in exempt:
+            return
+        keys = (head,)
+    for k in keys:
+        if rest:
+            _apply_field(obj[k], rest, (), fn)
+        else:
+            obj[k] = fn(obj[k], obj)
+
+
+def _message_length_only(d, _parent):
+    """kind 'dialog' (strict mode): a message the SCRIPT showed is sent as its
+    length only — it may quote a client's figures; AutoHotkey's error dialog
+    (kind 'error' / 'warning') keeps its text, which is the script's source."""
+    if isinstance(d, dict) and d.get("kind") in _MESSAGE_KINDS and isinstance(d.get("text"), str):
+        d = dict(d)
+        d["text_chars"] = len(d.pop("text"))
+    return d
+
+
+def _alert_length_only(d, _parent):
+    """kind 'alert' (strict mode): a VkAlert / VkFinish record is a message
+    the script showed (a MsgBox on a voice run), so it goes out as
+    _message_length_only sends one: its title (masked by the status rule)
+    and 'text_chars'."""
+    if isinstance(d, dict) and isinstance(d.get("text"), str):
+        d = dict(d)
+        d["text_chars"] = len(d.pop("text"))
+    return d
 
 
 def _derive_segments(obj, segment_fields):

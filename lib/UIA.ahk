@@ -128,19 +128,28 @@ UIA_PROP_NAME()         => 30005
 UIA_PROP_AUTOMATIONID() => 30011
 UIA_PROP_CONTROLTYPE()  => 30003
 
-; ControlType ids (UIA_*ControlTypeId) — the few worth naming. Any other id
-; can be passed to UiaFindOfType directly.
-UIA_TYPE_BUTTON()   => 50000
-UIA_TYPE_CHECKBOX() => 50002
-UIA_TYPE_COMBOBOX() => 50003
-UIA_TYPE_EDIT()     => 50004
-UIA_TYPE_LINK()     => 50005
-UIA_TYPE_LISTITEM() => 50007
-UIA_TYPE_MENUITEM() => 50011
-UIA_TYPE_RADIO()    => 50013
-UIA_TYPE_SPINNER()  => 50016
-UIA_TYPE_TEXT()     => 50020
-UIA_TYPE_DOCUMENT() => 50030
+; ControlType ids (UIA_*ControlTypeId) — the ones worth naming. Any other id
+; can be passed to UiaFindOfType directly, and UiaControlTypeId("Slider")
+; turns any name the dump prints into its id.
+UIA_TYPE_BUTTON()     => 50000
+UIA_TYPE_CHECKBOX()   => 50002
+UIA_TYPE_COMBOBOX()   => 50003
+UIA_TYPE_EDIT()       => 50004
+UIA_TYPE_LINK()       => 50005
+UIA_TYPE_HYPERLINK()  => 50005   ; the same id: "Hyperlink" is what the dump prints
+UIA_TYPE_LISTITEM()   => 50007
+UIA_TYPE_LIST()       => 50008
+UIA_TYPE_MENUITEM()   => 50011
+UIA_TYPE_RADIO()      => 50013
+UIA_TYPE_SPINNER()    => 50016
+UIA_TYPE_TABITEM()    => 50019
+UIA_TYPE_TEXT()       => 50020
+UIA_TYPE_GROUP()      => 50026
+UIA_TYPE_DATAITEM()   => 50029
+UIA_TYPE_DOCUMENT()   => 50030
+UIA_TYPE_PANE()       => 50033
+UIA_TYPE_HEADERITEM() => 50035
+UIA_TYPE_TABLE()      => 50036
 
 ; TreeScope: 4 = descendants, 7 = the element and its whole subtree.
 UIA_SCOPE_DESCENDANTS() => 4
@@ -779,7 +788,7 @@ UiaRect(el) {
     return ""
 }
 
-; ---- dry run (2026-10-12) ----------------------------------------------
+; ---- dry run: actions that act through COM ----------------------------
 ;  run_automation(dry_run=True) loads lib\DryRunShim.ahk ahead of the
 ;  script, which replaces Send / Click / Control* -- but the three actions
 ;  below act through COM, not a built-in, so each asks here first. True =
@@ -820,6 +829,8 @@ UiaFocus(el) {
     }
     return false
 }
+
+; ---- finding elements: the scoped search under every find -------------
 
 ; First element matching `cond` within `scope` of `el`, or "".
 ;
@@ -944,12 +955,34 @@ UiaMatchesSelf(node, cond) {
 ; not (no match, an empty argument, or the node budget or time limit cut the
 ; walk).
 UiaFindFirstWalk(el, cond, scope := 4, &why?, timeMs := 0) {
-    why := ""
-    if (!el || !cond) {
-        why := !el ? "no start element" : "no search condition (building it failed)"
+    if (el && !cond) {
+        why := "no search condition (building it failed)"
         return ""
     }
-    if ((scope & 1) && UiaMatchesSelf(el, cond))
+    return UiaFindFirstWalkBy(el, (n) => UiaMatchesSelf(n, cond), scope, &why, timeMs)
+}
+
+; UiaFindFirstWalk with a test of your own: the first node, in the same
+; walk (raw view, pre-order, the same node budget and time limit), for which
+; pred(node) is true. Use it when the provider's own condition matching is
+; what you can't trust — 2026-12 field report: an AutomationId the raw dump
+; printed was not found by FindFirst — and compare what you read yourself:
+;     UiaFindFirstWalkBy(root, (n) => UiaAutomationId(n) == "view_1037")
+; pred must not throw; one that does counts as false for that node.
+; Returns the first element pred accepts, or ""; `why` is "" on a hit, else
+; why not (no match, no start element or test, or the node budget or time
+; limit cut the walk).
+UiaFindFirstWalkBy(el, pred, scope := 4, &why?, timeMs := 0) {
+    why := ""
+    if (!el || !IsObject(pred)) {
+        why := !el ? "no start element" : "no test function"
+        return ""
+    }
+    test(n) {
+        try return pred(n) ? true : false
+        return false
+    }
+    if ((scope & 1) && test(el))
         return el
     if !(scope & 6) {
         why := "no match"
@@ -978,7 +1011,7 @@ UiaFindFirstWalk(el, cond, scope := 4, &why?, timeMs := 0) {
             return ""
         }
         walked += 1
-        if UiaMatchesSelf(node, cond)
+        if test(node)
             return node
         stack.Push(UiaNextSibling(node))
         if deep
@@ -1033,10 +1066,13 @@ UiaFindElements(el, cond, scope := 4, maxItems := 0, &why?) {
 ; The bare FindAll (Element slot 6) + reading the array (ElementArray slots
 ; 3 get_Length, 4 GetElement). No scope check; a failure goes to `err`.
 ; Returns an array of elements (at most maxItems; 0 = the node budget), empty
-; on no match, an empty argument or a failure; `err` is "" or the failure's
-; text.
-UiaFindAllRaw(el, cond, scope, maxItems := 0, &err?) {
+; on no match, an empty argument or a failed FindAll, and holding the ones
+; read before a failed GetElement; `err` is "" or the failure's text, and
+; `len` how many the provider matched (more than the array holds when the cap
+; cut it or a GetElement failed; 0 when FindAll itself failed).
+UiaFindAllRaw(el, cond, scope, maxItems := 0, &err?, &len?) {
     err := ""
+    len := 0
     out := []
     if (!el || !cond)
         return out
@@ -1085,7 +1121,7 @@ UiaScopedHits(hits, start, &dropped?) {
     return kept
 }
 
-; ---- what a module actually calls -------------------------------------
+; ---- finding by name, id or type (what a module calls) ---------------
 ;  Every one of these takes a trailing optional &why — "" on success, else
 ;  the reason for the empty answer with how long it tried, e.g.
 ;      no match after 3012 ms (19 attempts)
@@ -1196,6 +1232,7 @@ UiaFindCond(hwnd, cond, timeoutMs := 3000, occurrence := 1, &why?) {
         }
         if (A_TickCount >= deadline) {
             why := UiaMissText(err, failed, firstErr, occurrence, got) UiaTookText(t0, attempts)
+                 . (err = "" ? _UiaNoPageNote(hwnd) : "")
             return ""
         }
         Sleep(150)
@@ -1235,6 +1272,7 @@ UiaFindAllCond(hwnd, cond, timeoutMs := 3000, maxItems := 0, &why?) {
         }
         if (A_TickCount >= deadline) {
             why := UiaMissText(err, failed, firstErr, 1, 0) UiaTookText(t0, attempts)
+                 . (err = "" ? _UiaNoPageNote(hwnd) : "")
             return all
         }
         Sleep(150)
@@ -1263,6 +1301,254 @@ UiaWaitFor(hwnd, name, timeoutMs := 10000, &why?) {
     return UiaFind(hwnd, name, timeoutMs, 1, &why)
 }
 
+; Find by Name with a regular expression — a prefix ("^Page "), a choice
+; ("^(Next|Next page)$"), case ignored ("i)^total"). AutoHotkey's RegExMatch
+; syntax, matched against each element's raw Name. controlType (a
+; UIA_*ControlTypeId, 0 = any) narrows the search BEFORE any name is read:
+; the search is one FindAll from the window root, so on a big page a type
+; makes it much cheaper (0 reads every element's name, up to
+; UIA_NODE_BUDGET()). Retried until timeoutMs while too few match. Inside
+; an element you already hold, use UiaFindElements(el, UiaIntCondition(
+; UIA_PROP_CONTROLTYPE(), type)) and test the names yourself.
+; A look reads at most the first UIA_NODE_BUDGET() elements, and names
+; only until timeoutMs (at least 500 ms per look).
+; Returns the occurrence-th match in tree order, or ""; `why` is "" on a
+; hit, else why not (an invalid pattern, no match in time, the window or
+; the search failing), and on a miss it says when the last look checked
+; only the first N of M elements (the node budget, or the time limit).
+UiaFindRegex(hwnd, regex, controlType := 0, timeoutMs := 3000, occurrence := 1, &why?) {
+    all := _UiaRegexSearch(hwnd, regex, controlType, timeoutMs, Max(1, occurrence), &why)
+    if (all.Length >= Max(1, occurrence))
+        return all[Max(1, occurrence)]
+    return ""
+}
+
+; Every element whose Name matches the regular expression (UiaFindRegex's
+; rules), in tree order, at most maxItems (0 = no limit beyond the node
+; budget). Retried until timeoutMs while nothing matches. The same bounds
+; as UiaFindRegex: the first UIA_NODE_BUDGET() elements, names read until
+; timeoutMs (at least 500 ms per look).
+; Returns an array of elements, empty when nothing matched in time or the
+; pattern is invalid (`why` says which); `why` is also set beside matches
+; when the look checked only the first N of M elements and stopped short
+; of maxItems, since more may match.
+UiaFindAllRegex(hwnd, regex, controlType := 0, timeoutMs := 3000, maxItems := 0, &why?) {
+    return _UiaRegexSearch(hwnd, regex, controlType, timeoutMs, 0, &why, maxItems)
+}
+
+; The loop under UiaFindRegex / UiaFindAllRegex: want = how many matches
+; end the retry (0 = any at all), maxItems caps the answer.
+; Returns an array of matching elements (possibly fewer than want); `why`
+; is "" when enough matched, else the reason with how long it tried.
+_UiaRegexSearch(hwnd, regex, controlType, timeoutMs, want, &why?, maxItems := 0) {
+    why := ""
+    try RegExMatch("", regex)
+    catch as e {
+        why := "the pattern is not a valid regular expression: " UiaErrText(e)
+        return []
+    }
+    t0 := A_TickCount
+    root := UiaFromWindow(hwnd, &why)
+    if !root
+        return []
+    cond := controlType ? UiaIntCondition(UIA_PROP_CONTROLTYPE(), controlType) : UiaTrueCondition()
+    if !cond {
+        why := "couldn't build the search condition (UIA refused it)"
+        return []
+    }
+    deadline := t0 + timeoutMs
+    attempts := 0, failed := 0, firstErr := ""
+    loop {
+        attempts += 1
+        out := []
+        ; One look reads names until the deadline, but always for at least
+        ; 500 ms, so a short timeout still checks something; what it left
+        ; unread (the time, or past the node budget) goes into `why`.
+        scanEnd := Max(deadline, A_TickCount + 500)
+        all := UiaFindAllRaw(root, cond, UIA_SCOPE_SUBTREE(), 0, &err, &total)
+        checked := 0, byTime := false, full := false
+        for el in all {
+            if (A_Index > 1 && Mod(A_Index, 25) = 1 && A_TickCount >= scanEnd) {
+                byTime := true
+                break
+            }
+            checked := A_Index
+            ok := false
+            try ok := RegExMatch(UiaName(el), regex)
+            if ok {
+                out.Push(el)
+                if ((want && out.Length >= want) || (maxItems > 0 && out.Length >= maxItems)) {
+                    full := true
+                    break
+                }
+            }
+        }
+        cut := (!full && (byTime || total > all.Length))
+            ? "only the first " checked " of the " total " elements were checked ("
+              . (byTime ? "the time limit ran out" : "the node budget, " UIA_NODE_BUDGET()) ")"
+            : ""
+        if (out.Length && out.Length >= want) {
+            if (cut != "")
+                why := cut ", so more may match" UiaTookText(t0, attempts)
+            return out
+        }
+        if (err != "") {
+            failed += 1
+            if (firstErr = "")
+                firstErr := err
+            if !(fresh := UiaFromWindow(hwnd, &rwhy)) {
+                why := rwhy UiaTookText(t0, attempts)
+                return out
+            }
+            root := fresh
+        }
+        if (A_TickCount >= deadline) {
+            if (err != "")
+                why := "the search failed: " err
+            else if (want > 1 && out.Length)
+                why := "only " out.Length " element" (out.Length = 1 ? "" : "s") " whose name matches the pattern, wanted occurrence " want
+            else
+                why := "no element whose name matches the pattern"
+                     . (controlType ? " among the " UiaControlTypeName(controlType) " elements" : "")
+            if (err = "" && failed)
+                why .= " (" failed " earlier attempt" (failed = 1 ? "" : "s") " failed: " firstErr ")"
+            if (err = "" && cut != "")
+                why .= "; " cut
+            why .= UiaTookText(t0, attempts) (err = "" ? _UiaNoPageNote(hwnd) : "")
+            return out
+        }
+        Sleep(150)
+    }
+}
+
+; ---- web pages: is the page in the tree yet? ---------------------------
+;  2026-12 field report (Chrome): a tree dump came back COMPLETE — 278
+;  nodes, nothing cut — and held only Chrome's own toolbar: the web area was
+;  a Document holding one empty "Chrome Legacy Window" pane. A later dump
+;  had the page under a Document <id=RootWebArea>. Nothing said the page
+;  was missing, so "complete" read as "the element isn't there". These say
+;  so: UiaPageDocument finds the page, and a window-level find that misses
+;  in a browser window with no page adds UiaNoPageText to its &why.
+;  Which Document a real Chrome, Edge or Firefox window lists first (side
+;  panels, docked DevTools) is not measured here.
+
+; True for a real web browser's window: the top-level window's class is
+; Chromium's (Chrome_WidgetWin_1) or Firefox's (MozillaWindowClass) AND its
+; program is chrome.exe, msedge.exe, brave.exe, vivaldi.exe, opera.exe or
+; firefox.exe — so an Electron app (Teams, VS Code), which shares
+; Chromium's class, is not one. Stricter than lib\Workflow.ahk's
+; WfIsBrowserWindow, which paces lookups and counts Electron on purpose.
+; Returns true for a web browser's window (or any child window of one);
+; false otherwise, and for no window.
+UiaIsWebBrowser(hwnd) {
+    top := 0
+    try top := DllCall("GetAncestor", "ptr", hwnd, "uint", 2, "ptr")       ; GA_ROOT
+    if !top
+        return false
+    buf := Buffer(512, 0)
+    if !DllCall("GetClassName", "ptr", top, "ptr", buf, "int", 256)
+        return false
+    cls := StrGet(buf)
+    if (cls != "Chrome_WidgetWin_1" && cls != "MozillaWindowClass")
+        return false
+    exe := ""
+    try exe := ProcessGetName(UiaWindowPid(top))
+    return InStr("|chrome.exe|msedge.exe|brave.exe|vivaldi.exe|opera.exe|firefox.exe|", "|" exe "|") > 0
+}
+
+; The web page inside a browser window: its Document element. One FindAll
+; for Documents from the window root; the first whose AutomationId is
+; RootWebArea (Chromium's page) and that has content wins, else the first
+; Document with content — anything but nothing, or a lone, empty "Chrome
+; Legacy Window" pane (the report's placeholder). No browser check inside:
+; any window can be asked (a Win32 RichEdit is a childless Document,
+; measured 2026-12-23). Use it to dump or search only the page
+; (UiaDumpSubtree(doc, ...), UiaFindFirst(doc, cond, UIA_SCOPE_SUBTREE())).
+; Returns the Document element, or ""; `why` is "" on success, else "no
+; Document in the window", "N Documents, none with content yet", or why the
+; window or the search failed.
+UiaPageDocument(hwnd, &why?) {
+    why := ""
+    root := UiaFromWindow(hwnd, &why)
+    if !root
+        return ""
+    cond := UiaIntCondition(UIA_PROP_CONTROLTYPE(), UIA_TYPE_DOCUMENT())
+    docs := UiaFindAllRaw(root, cond, UIA_SCOPE_SUBTREE(), 32, &err)
+    if (err != "") {
+        why := "the search for a Document failed: " err
+        return ""
+    }
+    return _UiaPickPage(docs, &why)
+}
+
+; UiaPageDocument's choice among the Documents found, on its own so a test
+; can hand it elements (a Win32 window has no RootWebArea).
+_UiaPickPage(docs, &why?) {
+    why := ""
+    if !docs.Length {
+        why := "no Document in the window"
+        return ""
+    }
+    for d in docs
+        if (UiaAutomationId(d) == "RootWebArea" && _UiaDocHasContent(d))
+            return d
+    for d in docs
+        if _UiaDocHasContent(d)
+            return d
+    why := docs.Length " Document" (docs.Length = 1 ? "" : "s") ", none with content yet"
+    return ""
+}
+
+; True when a Document holds something: a first child that isn't a lone,
+; childless Pane named "Chrome Legacy Window".
+_UiaDocHasContent(d) {
+    c := UiaFirstChild(d)
+    if (c = "")
+        return false
+    if (UiaNextSibling(c) != "")
+        return true
+    return !(UiaControlType(c) = UIA_TYPE_PANE() && UiaName(c) == "Chrome Legacy Window"
+             && UiaFirstChild(c) = "")
+}
+
+; The sentence for a browser window whose tree has no web page yet — fixed
+; text, no names, safe for a run record. Window-level finds append it to a
+; miss's &why (after "; ") in a browser window with no page, and the MCP's
+; tree probe reports it. The two causes come from the field report and
+; Chromium's documented behaviour; which one applied is not something the
+; tree can tell.
+; Returns the sentence (lower-case first letter, no final full stop).
+UiaNoPageText() {
+    return "no web page in this browser window's UI Automation tree yet. Two known causes: "
+         . "Chromium publishes a page's accessibility tree only after a UI Automation client asks, "
+         . "so a first look can come before it (try again in a moment); and a covered, minimised "
+         . "or locked-screen window is treated like a background tab (bring it to the front, then retry)"
+}
+
+; "; " UiaNoPageText() for a web browser's window with no page, else "".
+; Only called after a find has missed. A caller that passes no &why can't
+; be told apart from one passing a fresh variable (IsSet is false for both,
+; measured 2026-12-23), so the cost is bounded instead: the page check (one
+; FindAll for Documents) runs at most once per window per 2 s and its answer
+; is reused meanwhile - a polling loop of misses (lib\Workflow.ahk's waits)
+; pays for one check per 2 s, not one per miss. The two Fn parameters are
+; the test seam (a Win32 window is never a browser).
+_UiaNoPageNote(hwnd, isBrowserFn := UiaIsWebBrowser, pageFn := UiaPageDocument) {
+    static memo := Map()
+    if !isBrowserFn(hwnd)
+        return ""
+    now := A_TickCount
+    if (memo.Has(hwnd) && now - memo[hwnd].t < 2000)
+        return memo[hwnd].note
+    if (memo.Count > 64)
+        memo := Map()
+    note := !pageFn(hwnd) ? "; " UiaNoPageText() : ""
+    memo[hwnd] := {t: A_TickCount, note: note}
+    return note
+}
+
+; ---- reading and setting values --------------------------------------
+
 ; The element's ValuePattern text ONLY — "" when it has no ValuePattern or
 ; the value is empty, never the Name. Use this to VERIFY what a control
 ; holds (lib\Browser.ahk's type-and-read-back): a check that can be
@@ -1274,6 +1560,8 @@ UiaWaitFor(hwnd, name, timeoutMs := 10000, &why?) {
 ; none. A verifier must tell those apart — an empty target box is exactly
 ; what a missed click leaves behind, and treating it as "can't tell" sent
 ; BrowserTypeVerified off to check whatever control had focus instead.
+; On a Chrome Hyperlink it returns the link's address (href), as reported
+; by 2026-12 field sessions (not measured here).
 ; Returns the ValuePattern text, or "" (no element, no ValuePattern, an empty
 ; value, or a failed read); `has` is true when the element has a ValuePattern,
 ; else false.
@@ -1356,16 +1644,19 @@ UiaScrollIntoView(el) {
     return false
 }
 
+; ---- pressing an element ---------------------------------------------
+
 ; Press it. Uses InvokePattern where the control offers one (which works even
 ; when the control is scrolled out of the way or the pointer is elsewhere);
 ; otherwise clicks its centre via UiaClickEl (which inherits the scroll-into-
 ; view rescue and the no-rectangle refusal). True when pressed; on false,
 ; `why` says which precondition failed. A dry run logs the Invoke (UiaDryRun)
 ; and returns true; the click fallback is logged by the shim's MouseClick.
+; retryMs (default 0) is passed to the click fallback (UiaClickEl's).
 ; Returns true when pressed (or a dry run logged it), false otherwise; `why`
 ; is "" on success, else what failed (no names or titles); `detail` is the
 ; same with them (UiaClickEl's).
-UiaInvoke(el, &why?, &detail?) {
+UiaInvoke(el, &why?, &detail?, retryMs := 0) {
     why := "", detail := ""
     if !el {
         why := detail := "no element — the find returned nothing"
@@ -1381,24 +1672,25 @@ UiaInvoke(el, &why?, &detail?) {
             return true
         }
     }
-    return UiaClickEl(el, 0, "Left", 1, &why, &detail)
+    return UiaClickEl(el, 0, "Left", 1, &why, &detail, retryMs)
 }
 
 ; Convenience: find by name in a window and press it. The one-liner most
 ; modules want — but see UiaClickCenter when the target is a form field.
 ; True when pressed; on false, `why` names what went wrong (nothing found /
-; nowhere to click).
+; nowhere to click). retryMs (default 0) is UiaClickEl's, for the click
+; fallback.
 ; Returns true when pressed, false otherwise; `why` is "" on success, else
 ; what went wrong (nothing found / nowhere to click); `detail` adds the names
 ; a click refusal leaves out of `why` (UiaClickEl's).
-UiaClickName(hwnd, name, timeoutMs := 3000, &why?, &detail?) {
+UiaClickName(hwnd, name, timeoutMs := 3000, &why?, &detail?, retryMs := 0) {
     why := "", detail := ""
     el := UiaFind(hwnd, name, timeoutMs, 1, &fwhy)
     if !el {
         why := detail := UiaNotFoundText(name, fwhy)
         return false
     }
-    return UiaInvoke(el, &why, &detail)
+    return UiaInvoke(el, &why, &detail, retryMs)
 }
 
 ; The click helpers' &why for a find that came back empty: a plain miss
@@ -1412,7 +1704,7 @@ UiaNotFoundText(name, findWhy) {
     return "couldn't search the window for '" name "': " findWhy
 }
 
-; ---- what is actually visible (2026-10-14) ---------------------------
+; ---- what is actually visible ----------------------------------------
 ;  A rectangle says where an element IS, not whether you can see it. From a
 ;  real build (a browser module driving a triage view in Chrome): Chrome
 ;  reports rectangles for elements scrolled outside an inner scroll panel
@@ -1562,9 +1854,11 @@ UiaWaitVisible(el, timeoutMs := 1200, &why?, &detail?, chain := "") {
 ; Anything else is in the way — a header pinned over a scroll panel, an
 ; overlay, another program's window. A window of THIS script at the point
 ; is reported as in the way without asking UIA about it (the own-process
-; rule). Read-only. x and y may be Floats (rounded). `chain` is
-; UiaClipChain(el) when the caller already has it; otherwise it is walked
-; only when the hit is not el or inside it.
+; rule); for one of its ToolTips `what` says so and how to clear it, and a
+; point on another window of el's own program (a browser's pop-up menu)
+; says that too (_UiaHitVerdict). Read-only. x and y may be Floats
+; (rounded). `chain` is UiaClipChain(el) when the caller already has it;
+; otherwise it is walked only when the hit is not el or inside it.
 ; Returns 1 when the click would reach el, 0 when something else is there,
 ; -1 when the hit test itself is unavailable; `what` says what is there (its
 ; control type, and "in another program" — no names or titles) or why
@@ -1586,7 +1880,13 @@ UiaHitTest(el, x, y, &what?, &detail?, chain := "") {
     if top
         try title := WinGetTitle("ahk_id " top)
     if (hwnd && !UiaOtherProcess(hwnd)) {
-        what := "a window of this script's own process"
+        buf := Buffer(512, 0)
+        DllCall("GetClassName", "ptr", top ? top : hwnd, "ptr", buf, "int", 256)
+        if (StrGet(buf) = "tooltips_class32")
+            what := "a ToolTip of this script's own process (UiaClickEl hides it while it clicks; "
+                  . "before your own click, clear it with ToolTip())"
+        else
+            what := "a window of this script's own process"
         detail := what (title != "" ? ' ("' title '")' : "")
         return 0
     }
@@ -1595,6 +1895,25 @@ UiaHitTest(el, x, y, &what?, &detail?, chain := "") {
         what := detail := hwhy
         return -1
     }
+    return _UiaHitVerdict(el, hit, top, title, &what, &detail, chain)
+}
+
+; UiaHitTest's decision once it has the element at the point (`hit`) and
+; the top-level window there (`top`, with its `title`), on its own so a
+; test can hand it a hit a Win32 window never produces — the Chrome pop-up
+; case below. Same returns and texts as UiaHitTest.
+;
+; The pop-up diagnosis (2026-12 field report, from the code; Chrome itself
+; not measured here): a web menu or list opens in a separate pop-up window
+; of the browser, while UIA lists its items under the page, and the hit
+; test there answers with the page element UNDER the pop-up. So when the
+; window at the point is another window of el's own program, neither el's
+; window nor the hit's, the refusal says so — and that the keyboard or
+; UiaInvoke is the way in. The click is still refused: accepting it needs
+; a rule measured on a live browser (an autofill dropdown over a page list
+; would pass a naive one).
+_UiaHitVerdict(el, hit, top, title, &what?, &detail?, chain := "") {
+    what := "", detail := ""
     if (UiaSameElement(hit, el) || UiaIsWithin(hit, el))
         return 1
     if !IsObject(chain)
@@ -1623,7 +1942,25 @@ UiaHitTest(el, x, y, &what?, &detail?, chain := "") {
         what .= " in another program"
         detail .= " — another program" (exe != "" ? " (" exe ")" : "")
     }
+    elW := 0, hitW := 0
+    if (top && ep && UiaWindowPid(top) = ep)
+        elW := _UiaWindowOf(el, chain), hitW := elW && elW != top ? _UiaWindowOf(hit) : 0
+    if (elW && hitW && elW != top && hitW != top) {
+        pop := " - the point is on a pop-up window of the same program, which UI Automation "
+             . "can't hit-test (a web menu or list: use the keyboard, or UiaInvoke)"
+        what .= pop, detail .= pop
+    }
     return 0
+}
+
+; The HWND of the top-level window an element sits in (UiaClipChain's
+; last element, or el itself when it is a window root); 0 when unknown.
+_UiaWindowOf(el, chain := "") {
+    if UiaIsWindowRoot(el)
+        return UiaNativeHwnd(el)
+    if !IsObject(chain)
+        chain := UiaClipChain(el)
+    return (IsObject(chain) && chain.Length) ? UiaNativeHwnd(chain[chain.Length]) : 0
 }
 
 ; Does a hit test that answered `anc` (an ancestor of el) count as a hit
@@ -1662,7 +1999,7 @@ UiaHitCountsFor(el, anc, chain := "") {
     return false
 }
 
-; ---- DPI: one coordinate space for the whole click (2026-10-14) ---------
+; ---- DPI: one coordinate space for the whole click --------------------
 ;  Measured here (one 2560x1600 monitor at 150%): a UIA rectangle,
 ;  MonitorGet, WinGetPos, WindowFromPoint and MouseMove ALL follow the
 ;  calling thread's DPI awareness — a DPI-unaware thread got 247,270
@@ -1823,21 +2160,84 @@ UiaClickablePoint(el, jitterPx := 0, &why?, &detail?) {
 ; (logged, not sent); the checks before it read the target and may scroll
 ; it (ScrollIntoView stays live), and a hidden or covered target is
 ; refused exactly as on a real run.
+;
+; retryMs (default 0: decide once). A refusal that starts "something else
+; is in the way" or "nowhere visible to click" — never "no element" — is
+; asked again every 250 ms until retryMs has passed (at most 30000): an
+; overlay that is fading out, a page still laying itself out (2026-12 field
+; report: three automations carried their own retry around this call). The
+; final refusal keeps the last attempt's why and detail, fixed phrase
+; first, and adds " (tried N times over T ms)".
+;
+; The calling script's own ToolTips (tooltips_class32 windows of this
+; process) are hidden while it decides and clicks, then shown again: a
+; progress ToolTip over the point is "our own window in the way" to the hit
+; test (which never asks UIA about our own windows), and would catch the
+; click. Any other window of this script still refuses, as before.
 ; Returns true once the click is sent; false when nothing was clicked (no
 ; element, nothing visible, or something else in the way); `why` is "" on
 ; success, else the reason; `detail` is the reason with names.
-UiaClickEl(el, jitterPx := 0, button := "Left", count := 1, &why?, &detail?) {
+UiaClickEl(el, jitterPx := 0, button := "Left", count := 1, &why?, &detail?, retryMs := 0) {
+    why := "", detail := ""
+    try retryMs := Min(30000, Max(0, Integer(retryMs)))
+    catch
+        retryMs := 0
     prev := UiaDpiPhysical()
+    tips := []
     try {
-        p := UiaClickablePoint(el, jitterPx, &why, &detail)
-        if !IsObject(p)
-            return false
+        t0 := A_TickCount, tries := 0
+        loop {
+            tries += 1
+            for h in _UiaOwnTipsHide()
+                tips.Push(h)
+            p := UiaClickablePoint(el, jitterPx, &why, &detail)
+            if IsObject(p)
+                break
+            if (retryMs <= 0 || InStr(why, "no element") = 1)
+                return false
+            if (A_TickCount - t0 >= retryMs) {
+                tail := " (tried " tries " times over " (A_TickCount - t0) " ms)"
+                why .= tail, detail .= tail
+                return false
+            }
+            UiaSleep(250)
+        }
+        why := "", detail := ""
         cm := A_CoordModeMouse
         CoordMode("Mouse", "Screen")
         try MouseClick(button, p.x, p.y, count)
         finally CoordMode("Mouse", cm)
         return true
-    } finally UiaDpiRestore(prev)
+    } finally {
+        _UiaOwnTipsShow(tips)
+        UiaDpiRestore(prev)
+    }
+}
+
+; Hides this process's visible ToolTip windows (tooltips_class32) and
+; returns their handles for _UiaOwnTipsShow. Never asks UIA about them.
+_UiaOwnTipsHide() {
+    hidden := []
+    pid := DllCall("GetCurrentProcessId", "uint")
+    dhw := A_DetectHiddenWindows
+    DetectHiddenWindows(false)
+    try {
+        for h in WinGetList("ahk_class tooltips_class32 ahk_pid " pid)
+            if DllCall("IsWindowVisible", "ptr", h) {
+                DllCall("ShowWindow", "ptr", h, "int", 0)          ; SW_HIDE
+                hidden.Push(h)
+            }
+    }
+    DetectHiddenWindows(dhw)
+    return hidden
+}
+
+; Shows again (without activating) the ToolTips _UiaOwnTipsHide hid, those
+; that still exist and are still hidden.
+_UiaOwnTipsShow(list) {
+    for h in list
+        if (DllCall("IsWindow", "ptr", h) && !DllCall("IsWindowVisible", "ptr", h))
+            DllCall("ShowWindow", "ptr", h, "int", 4)              ; SW_SHOWNOACTIVATE
 }
 
 ; Where a click on rect r ({x, y, w, h} — UiaRect's shape, and Acc.ahk's)
@@ -1860,15 +2260,16 @@ UiaJitteredCenter(r, jitterPx := 0) {
 ; on false, `why` names what went wrong (nothing found / nowhere to click).
 ; Returns true once clicked, false otherwise; `why` is "" on success, else
 ; what went wrong (nothing found / nowhere to click); `detail` adds the
-; names a click refusal leaves out of `why` (UiaClickEl's).
-UiaClickCenter(hwnd, name, timeoutMs := 3000, jitterPx := 0, &why?, &detail?) {
+; names a click refusal leaves out of `why` (UiaClickEl's). retryMs
+; (default 0) is UiaClickEl's.
+UiaClickCenter(hwnd, name, timeoutMs := 3000, jitterPx := 0, &why?, &detail?, retryMs := 0) {
     why := "", detail := ""
     el := UiaFind(hwnd, name, timeoutMs, 1, &fwhy)
     if !el {
         why := detail := UiaNotFoundText(name, fwhy)
         return false
     }
-    return UiaClickEl(el, jitterPx, "Left", 1, &why, &detail)
+    return UiaClickEl(el, jitterPx, "Left", 1, &why, &detail, retryMs)
 }
 
 ; A random offset in [-maxPx, +maxPx], never more than a third of the extent
@@ -2047,6 +2448,17 @@ UiaFindAncestorByName(el, name, controlType := 0, maxHops := 64, &why?) {
         "named '" name "'" (controlType ? " of type " UiaControlTypeName(controlType) : ""), maxHops, &why)
 }
 
+; The nearest ANCESTOR of el (el itself excluded) of this UIA_*ControlTypeId
+; — the Table around a cell, the DataItem row around a cell's text, the
+; List around an item: UiaFindAncestorOfType(cell, UIA_TYPE_TABLE()). Same
+; walk and bounds as UiaFindAncestorById.
+; Returns the ancestor, or ""; `why` is "" on a hit, else why not (no
+; element, reached the top of its window, or maxHops spent).
+UiaFindAncestorOfType(el, controlType, maxHops := 64, &why?) {
+    return UiaFindAncestorWhere(el, (a) => UiaControlType(a) = controlType,
+        "of type " UiaControlTypeName(controlType), maxHops, &why)
+}
+
 ; Shared upward walk: the first ancestor for which pred(ancestor) is true,
 ; never the desktop root (an element with no parent) and never el itself.
 ; what describes the target for the &why ("with AutomationId 'x'").
@@ -2075,12 +2487,37 @@ UiaFindAncestorWhere(el, pred, what, maxHops := 64, &why?) {
     return ""
 }
 
+; ---- naming and dumping the tree -------------------------------------
+
 ; Readable name for a UIA_*ControlTypeId — "Button", "Edit", ... An unknown
 ; id comes back as its bare number, still greppable. Ids verified against
 ; UIAutomationClient.h (Windows SDK 10.0.26100.0).
 ; Returns the type's name ("Button", "Edit" and so on), or the id as a string
 ; for an unknown id.
 UiaControlTypeName(typeId) {
+    names := _UiaControlTypeNames()
+    return names.Has(typeId) ? names[typeId] : String(typeId)
+}
+
+; The reverse of UiaControlTypeName: "Table" -> 50036, case ignored, for
+; any name the dump prints ("Hyperlink", "DataItem", "HeaderItem" ...). A
+; known id given as digits ("50036") comes back as the number.
+; Returns the UIA_*ControlTypeId, or 0 for an unknown name or id.
+UiaControlTypeId(name) {
+    static ids := ""
+    if !IsObject(ids) {
+        ids := Map(), ids.CaseSense := false
+        for id, n in _UiaControlTypeNames()
+            ids[n] := id
+    }
+    name := Trim(String(name))
+    if RegExMatch(name, "^\d{5}$")
+        return _UiaControlTypeNames().Has(Integer(name)) ? Integer(name) : 0
+    return ids.Has(name) ? ids[name] : 0
+}
+
+; The id -> name table behind UiaControlTypeName / UiaControlTypeId.
+_UiaControlTypeNames() {
     static names := Map(
         50000, "Button", 50001, "Calendar", 50002, "CheckBox", 50003, "ComboBox",
         50004, "Edit", 50005, "Hyperlink", 50006, "Image", 50007, "ListItem",
@@ -2093,7 +2530,7 @@ UiaControlTypeName(typeId) {
         50031, "SplitButton", 50032, "Window", 50033, "Pane", 50034, "Header",
         50035, "HeaderItem", 50036, "Table", 50037, "TitleBar", 50038, "Separator",
         50039, "SemanticZoom", 50040, "AppBar")
-    return names.Has(typeId) ? names[typeId] : String(typeId)
+    return names
 }
 
 ; The window's tree as an indented text outline, one element per line:
@@ -2129,6 +2566,43 @@ UiaControlTypeName(typeId) {
 ; enough to hit UIA_DUMP_TIME_MS() where a plain dump finished (timeHit,
 ; and then no fingerprint) — compare fingerprints between plain dumps.
 ;
+; opts (2026-12, from field sessions that hand-rolled each of these): an
+; object with any of
+;   namedOnly  true drops the layout wrappers: a Pane, Group or Custom with
+;              no name (icon characters don't count) and no AutomationId.
+;              The indent stays the true depth, so a kept line can sit two
+;              levels under the line printed above it.
+;   types      only these control types: a comma list of names or ids
+;              ("Button, Edit", "50036") or an Array; ANDed with nameFilter.
+;              An unknown entry refuses the dump (stats.why names its
+;              position, not its text).
+;   startLine  N >= 1: the first N-1 lines that pass every filter are
+;              skipped, then up to maxLines are printed — how a cut dump is
+;              continued (startLine := the old startLine + lines printed).
+;              Meaningful only while the page is unchanged: compare the
+;              fingerprints of the two calls.
+;   show       "names" (default, the format above); "values" appends
+;              ' = "<ValuePattern text>"' (one line, cut at 200 characters
+;              with "...") where there is one; "lengths" prints a name only
+;              for the program's own captions (buttons, menus, toolbars,
+;              check boxes, radio buttons, headers, scroll bars:
+;              _UiaDumpKeepsName) and every other non-empty name - tabs and
+;              inputs included - as [N chars] (unquoted, so it can't pass
+;              for a name), a value as ' = [N chars]'. Types and
+;              AutomationIds are kept: an id can still carry data. A
+;              nameFilter is refused with "lengths" (it would match the
+;              hidden names). A password box (UiaIsPassword) shows
+;              " = (password)" in both, never its value. The value comes
+;              before " @x,y wxh".
+; All four are LINE options like nameFilter: the walk, the counts and the
+; fingerprint are the same with them on or off. "values" and "lengths" add
+; one ValuePattern read (and an IsPassword read) per printed line.
+;   timeMs     the walk's time limit in ms instead of UIA_DUMP_TIME_MS()
+;              (0 or missing = that; never more). Not a line option: a
+;              shorter limit can cut the walk (timeHit). For a caller with a
+;              deadline of its own - the MCP's probe gives the dump the time
+;              its root lookup left.
+;
 ; An outline that is cut short must SAY so (2026-10-12 feedback: a dump
 ; capped at depth 25 showed a form's fields as empty groups, a filter for a
 ; field's label returned nothing, and "nothing there" was nearly concluded).
@@ -2137,15 +2611,16 @@ UiaControlTypeName(typeId) {
 ;   cutAtDepth   nodes at maxDepth that HAVE children — subtrees not shown;
 ;                > 0 means a match may be deeper than the dump went
 ;   budgetHit    the node budget ran out with nodes left to visit
-;   timeHit      UIA_DUMP_TIME_MS() ran out first
+;   timeHit      UIA_DUMP_TIME_MS() (or opts.timeMs) ran out first
 ;   linesHit     a matching line was dropped at maxLines (never set when
-;                maxLines <= 0, which means "no outline, just the stats")
+;                maxLines <= 0, which means "no outline, just the stats");
+;                with opts.startLine, more lines exist after those printed
 ;   fingerprint  8 hex digits over every visited node's depth, control type,
 ;                name and automation id. Compare across calls: a different
 ;                value means the content changed even when the window title
 ;                did not. The same for a filtered and an unfiltered dump of
 ;                one unchanged page at one maxDepth — the walk never depends
-;                on nameFilter, maxLines, positions or visibleOnly (it keeps
+;                on nameFilter, maxLines, positions, visibleOnly or opts (it keeps
 ;                going past maxLines, so the counts above are true for the
 ;                whole walk). It hashes the RAW name (icon characters as
 ;                themselves, not their <U+...> form).
@@ -2160,37 +2635,49 @@ UiaControlTypeName(typeId) {
 ; big tree walks until the node budget or the time cap (about five
 ; cross-process calls a node — up to UIA_DUMP_TIME_MS() on a browser page),
 ; not just the first maxLines nodes. Lower maxDepth for a quick look.
-; Returns the outline text, or "" when UIA can't read the window (stats.why
-; says why), nothing matched the filters, or maxLines <= 0; `stats` is always
+; Returns the outline text, or "" when UIA can't read the window or opts is
+; refused (stats.why says why), nothing matched the filters, or maxLines <= 0; `stats` is always
 ; filled in (fields above).
-UiaDumpTree(hwnd, maxDepth := 8, nameFilter := "", maxLines := 300, &stats?, positions := false, visibleOnly := false) {
+UiaDumpTree(hwnd, maxDepth := 8, nameFilter := "", maxLines := 300, &stats?, positions := false, visibleOnly := false, opts := "") {
     root := UiaFromWindow(hwnd, &w)
     if !root {
         UiaDumpSubtree("", maxDepth, nameFilter, maxLines, &stats)
         stats.why := w
         return ""
     }
-    return UiaDumpSubtree(root, maxDepth, nameFilter, maxLines, &stats, positions, visibleOnly)
+    return UiaDumpSubtree(root, maxDepth, nameFilter, maxLines, &stats, positions, visibleOnly, opts)
 }
 
 ; UiaDumpTree from any element: el is depth 0 and only its subtree is
 ; walked — one panel of a big page instead of the whole window, with the
 ; same filters, bounds and stats (fingerprint included: a subtree dump
 ; started at a window's root element gives the window dump's fingerprint).
-; Get el from a find (UiaFindById, UiaFind, UiaFindAncestorById ...).
-; Returns the outline text, or "" when there is no start element
-; (stats.why says so), nothing matched the filters, or maxLines <= 0;
-; `stats` is always filled in (UiaDumpTree's fields).
-UiaDumpSubtree(el, maxDepth := 8, nameFilter := "", maxLines := 300, &stats?, positions := false, visibleOnly := false) {
+; Get el from a find (UiaFindById, UiaFind, UiaFindAncestorById,
+; UiaPageDocument ...). opts as UiaDumpTree's.
+; Returns the outline text, or "" when there is no start element or opts
+; is refused, a nameFilter with show "lengths" included (stats.why says
+; so), nothing matched the filters, or maxLines
+; <= 0; `stats` is always filled in (UiaDumpTree's fields).
+UiaDumpSubtree(el, maxDepth := 8, nameFilter := "", maxLines := 300, &stats?, positions := false, visibleOnly := false, opts := "") {
     stats := {visited: 0, cutAtDepth: 0, budgetHit: false, timeHit: false,
               linesHit: false, fingerprint: "", why: ""}
     if !el {
         stats.why := "no start element (the find that should have produced it returned nothing)"
         return ""
     }
-    st := {budget: UIA_NODE_BUDGET(), deadline: A_TickCount + UIA_DUMP_TIME_MS(),
+    o := _UiaDumpOpts(opts, &owhy)
+    if !IsObject(o) {
+        stats.why := owhy
+        return ""
+    }
+    if (o.show = "lengths" && nameFilter != "") {
+        stats.why := "a nameFilter can't be used with show 'lengths' (it would match the names that mode hides)"
+        return ""
+    }
+    st := {budget: UIA_NODE_BUDGET(), deadline: A_TickCount + o.timeMs,
            crc: 0, lines: [], maxDepth: maxDepth, nameFilter: nameFilter,
-           maxLines: maxLines, stats: stats, positions: positions, visibleOnly: visibleOnly}
+           maxLines: maxLines, stats: stats, positions: positions, visibleOnly: visibleOnly,
+           namedOnly: o.namedOnly, types: o.types, skip: o.startLine - 1, show: o.show}
     ; What the start element's own ancestors let through — only needed when
     ; visibility decides lines. A top-level start (a window root) is its
     ; own window: its box clips its children (UiaDumpChildClip).
@@ -2203,6 +2690,100 @@ UiaDumpSubtree(el, maxDepth := 8, nameFilter := "", maxLines := 300, &stats?, po
     for line in st.lines
         out .= (out = "" ? "" : "`n") line
     return out
+}
+
+; The dump's opts, read and checked: {namedOnly, types (a Map of ids, or ""),
+; startLine, show}, or "" with `why` for a refused one (an unknown type's
+; position, an unknown show mode — never the text given).
+_UiaDumpOpts(opts, &why?) {
+    why := ""
+    get(key, dflt) {
+        if (opts is Map)
+            return opts.Has(key) ? opts[key] : dflt
+        return (IsObject(opts) && opts.HasOwnProp(key)) ? opts.%key% : dflt
+    }
+    o := {namedOnly: false, types: "", startLine: 1, show: "names", timeMs: UIA_DUMP_TIME_MS()}
+    if !IsObject(opts)
+        return o
+    try {
+        tm := Integer(get("timeMs", 0))
+        if (tm > 0)
+            o.timeMs := Min(tm, UIA_DUMP_TIME_MS())
+    }
+    o.namedOnly := get("namedOnly", false) ? true : false
+    t := get("types", "")
+    try items := (t is Array) ? t : (t = "" ? [] : StrSplit(String(t), ","))
+    catch {
+        why := "types must be a comma list or an Array"
+        return ""
+    }
+    if items.Length {
+        o.types := Map()
+        for i, item in items {
+            item := Trim(String(item))
+            if (item = "")
+                continue
+            id := IsInteger(item) ? UiaControlTypeId(Format("{:05d}", Integer(item))) : UiaControlTypeId(item)
+            if !id {
+                why := "unknown control type (entry " i " of types)"
+                return ""
+            }
+            o.types[id] := true
+        }
+        if !o.types.Count
+            o.types := ""
+    }
+    try o.startLine := Max(1, Integer(get("startLine", 1)))
+    catch
+        o.startLine := 1
+    show := StrLower(Trim(String(get("show", "names"))))
+    if (show = "")
+        show := "names"
+    if !(show = "names" || show = "values" || show = "lengths") {
+        why := "unknown show mode (names, values or lengths)"
+        return ""
+    }
+    o.show := show
+    return o
+}
+
+; True for the control types whose names "lengths" mode keeps: the
+; program's own captions - Button, SplitButton, MenuItem, Menu, MenuBar,
+; ToolBar, CheckBox, RadioButton, Header, HeaderItem (a column's caption),
+; ScrollBar. Not TabItem / Tab (a browser's tab titles are page titles, an
+; Excel sheet tab a sheet's name), nor the inputs - Edit, ComboBox,
+; Spinner, Slider: their name is a label taken from content (a Win32 Edit
+; takes the Text before it, which lengths mode hides; a web input's
+; aria-label, title or placeholder - review 2026-12-23).
+_UiaDumpKeepsName(tid) {
+    static keep := Map(50000, 1, 50031, 1, 50011, 1, 50009, 1, 50010, 1, 50021, 1,
+                       50002, 1, 50013, 1, 50034, 1, 50035, 1, 50014, 1)
+    return keep.Has(tid)
+}
+
+; One dump line without its indent or position: Type "name" <id=..>, plus
+; the value in "values" / "lengths" mode. name is the folded raw name,
+; shown its icon-visible form.
+_UiaDumpLineText(el, tid, name, shown, aid, show) {
+    line := UiaControlTypeName(tid)
+    if (show = "lengths" && name != "" && !_UiaDumpKeepsName(tid))
+        line .= " [" StrLen(name) " chars]"
+    else
+        line .= ' "' shown '"'
+    if (aid != "")
+        line .= " <id=" aid ">"
+    if (show = "names")
+        return line
+    if UiaIsPassword(el)
+        return line " = (password)"
+    v := UiaValueOnly(el)
+    if (v = "")
+        return line
+    v := StrReplace(StrReplace(v, "`r", " "), "`n", " ")
+    if (show = "lengths")
+        return line " = [" StrLen(v) " chars]"
+    v := UiaShowIcons(v)
+    return line ' = "' (StrLen(v) > 200 ? SubStr(v, 1, 200) "..." : v) '"'
 }
 
 ; Just the fingerprint of a window's tree to maxDepth (UiaDumpTree's, so the
@@ -2285,19 +2866,22 @@ UiaDumpTreeWalk(el, depth, st, clip := "", isTop := false) {
     ; ran for every node of the walk, which on a big page roughly doubled
     ; its cost and could push it into the time cap).
     if (st.maxLines > 0 && !s.linesHit
-        && (st.nameFilter = "" || InStr(name, st.nameFilter) || InStr(shown, st.nameFilter))) {
+        && (st.nameFilter = "" || InStr(name, st.nameFilter) || InStr(shown, st.nameFilter))
+        && (!IsObject(st.types) || st.types.Has(tid))
+        && !(st.namedOnly && aid = "" && (tid = 50033 || tid = 50026 || tid = 50025)
+             && UiaStripIcons(name) = "")) {
         r := (st.positions || st.visibleOnly) ? UiaRect(el) : ""
         keep := true
         if st.visibleOnly
             keep := IsObject(r) && clip != "none" && !UiaIsOffscreen(el)
                  && IsObject(UiaOnMonitors(clip = "" ? r : UiaIntersect(r, clip)))
-        if (keep && st.lines.Length < st.maxLines) {
+        if (keep && st.skip > 0) {          ; before opts.startLine: counted, not printed
+            st.skip -= 1
+        } else if (keep && st.lines.Length < st.maxLines) {
             line := ""
             Loop depth
                 line .= "  "
-            line .= UiaControlTypeName(tid) ' "' shown '"'
-            if (aid != "")
-                line .= " <id=" aid ">"
+            line .= _UiaDumpLineText(el, tid, name, shown, aid, st.show)
             if st.positions
                 line .= IsObject(r) ? " @" r.x "," r.y " " r.w "x" r.h : " @none"
             st.lines.Push(line)

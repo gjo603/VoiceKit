@@ -120,5 +120,10 @@ Put("invoke", UiaInvoke(b) ? 1 : 0)
 
 ; TestShim came along: a MsgBox answers without showing.
 Put("msgbox", MsgBox("dry hello", "Dry", "YesNo"))
+
+; A script's own description of what it skipped (a COM write): one record;
+; VkDryRun() with no text or with an object logs nothing.
+Put("dryrunwhat", VkDryRun("Summary rows 33-42, 10 lines") ? 1 : 0)
+Put("dryrunobj", VkDryRun({rows: 10}) ? 1 : 0)
 Put("done", 1)
 ExitApp(0)

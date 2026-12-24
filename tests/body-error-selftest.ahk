@@ -14,6 +14,12 @@
 ;  and the notice redirected to a file (%VOICEKIT_BODY_NOTICE_OUT%, scoped
 ;  to the body by %VOICEKIT_BODY_NOTICE_SCRIPT%), so nothing reaches the
 ;  screen. Every launch is bounded and its tree killed on a timeout.
+;
+;  Also (2026-12-23) a body's final message, VkFinish (it ends the run and
+;  hands the box to the notice process), the next press closing that box
+;  (VkNoticeClose: section 6 shows two REAL notices for about a second each,
+;  closed by the suite), and the last-run file a real press leaves
+;  (BodyLastRunFile; none under a test run or for a draft body).
 ;  ASCII only.
 ; ============================================================
 #Include "%A_ScriptDir%\..\lib\_Common.ahk"
@@ -106,6 +112,16 @@ MakeBody("ZzTimerCrash", 'SetTimer(Boom, -10)`n'
     . 'Sleep(4000)`n'
     . 'FileAppend("continued", ' mk("timer.after") ', "UTF-8")`nExitApp(0)')
 MakeBody("ZzScope", 'FileAppend("out=[" VkBodyNoticeOut() "] env=[" EnvGet("VOICEKIT_BODY_NOTICE_OUT") "|" EnvGet("VOICEKIT_BODY_NOTICE_SCRIPT") "]", ' mk("scope.marker") ', "UTF-8")`nExitApp(0)')
+; A body that ends with a final message (VkFinish, 2026-12-23): the run must
+; end at once -- mutex free, exit code kept -- and the box go to the notice.
+MakeBody("ZzFinish", 'VkStatus("Page 3 of 7")`n'
+    . 'VkFinish("Smith totals: 3 rows", "Zz Finished", "Iconi T30", 4)`n'
+    . 'FileAppend("continued", ' mk("finish.after") ', "UTF-8")')
+MakeBody("ZzFinishPlain", 'VkFinish("All done")`nFileAppend("continued", ' mk("finish.after") ', "UTF-8")')
+MakeBody("ZzFinishQuiet", 'VkFinish()`nFileAppend("continued", ' mk("finish.after") ', "UTF-8")')
+MakeBody("ZzNoticeProbe", 'ExitApp(0)')
+MakeBody("ZzTestRun", 'ExitApp(0)')
+FileAppend(head 'BodySingleInstance("ZzDraft")`nExitApp(0)`n', sbox "\hotkeys\bodies\ZzDraft.draft.ahk", "UTF-8")
 
 ; Launch a body the way the launcher does (a plain Run), with the notice
 ; redirect scoped to it (or to `scopeTo`), bounded. -> {code, ms, pid}
@@ -253,7 +269,91 @@ FileDelete(sbox "\scope.marker")
 r := LaunchBody("ZzScope", sbox "\hotkeys\bodies\SomeOther.body.ahk")
 Check("...and not to any other script", ReadSbox("scope.marker") = "out=[] env=[|]", ReadSbox("scope.marker"))
 
-; ---------- 5. outside a body nothing changes --------------------------------
+; ---------- 5. a final message: VkFinish (2026-12-23) -----------------------
+; A MsgBox at a body's end held its mutex and #SingleInstance until clicked
+; (278 s in the field feedback: every press meanwhile ignored, a dry run
+; refused). VkFinish ends the run and hands the box to the notice process.
+try FileDelete(sbox "\finish.after")
+r := LaunchBody("ZzFinish")
+Check("VkFinish ends the body at once with its exit code, no dialog in the body", r.code = 4, "code=" r.code)
+Check("...nothing after it ran", ReadSbox("finish.after") = "")
+Check("...its mutex is free", !BodyMutexHeld("ZzFinish"))
+st := BodyStatusRead("ZzFinish", sbox)
+Check("...the status line became the title, never the text", IsObject(st) && st.text == "Zz Finished",
+    IsObject(st) ? st.text : "no status")
+nt := ReadNotice()
+Check("...and the notice got the title, the text and the options (always on top added)",
+    nt == "Zz Finished`nSmith totals: 3 rows`noptions: Iconi T30 262144`n", nt)
+r := LaunchBody("ZzFinishPlain")
+nt := ReadNotice()
+st := BodyStatusRead("ZzFinishPlain", sbox)
+Check("VkFinish with no title: exit 0, the body's spaced-out name as the title, Iconi by default",
+    r.code = 0 && nt == "Zz Finish Plain`nAll done`noptions: Iconi 262144`n", r.code " / " nt)
+Check("...status 'Finished'", IsObject(st) && st.text == "Finished", IsObject(st) ? st.text : "no status")
+r := LaunchBody("ZzFinishQuiet")
+Check("VkFinish() with no text: exit 0, no notice, nothing after it",
+    r.code = 0 && ReadNotice(1500) = "" && ReadSbox("finish.after") = "", r.code)
+Check("...no notice process was left behind", NoticeProcs() = 0)
+
+; ---------- 6. the next press closes the old box ------------------------------
+; A REAL notice (the redirect is off for it), so a box shows briefly. Its pid
+; file names it; a new press of the same body closes it -- and only a box
+; whose title is the stored one.
+NoticeShow(title, base, &npid) {
+    global sbox
+    f := sbox "\probe-notice-" A_TickCount ".txt"
+    FileAppend(title "`nA real box, closed by the next press.", f, "UTF-8")
+    try FileDelete(VkNoticePidFile(base))
+    Run('"' A_AhkPath '" "' sbox '\lib\BodyErrorNotice.ahk" "' f '" "" "Iconi 262144 T15" "' base '"', , , &npid)
+    hw := WinWait(title " ahk_class #32770 ahk_pid " npid, , 5)
+    pf := ""
+    loop 30 {
+        try pf := FileRead(VkNoticePidFile(base), "UTF-8")
+        if (pf != "")
+            break
+        Sleep(100)
+    }
+    return {hw: hw, pid: pf}
+}
+ns := NoticeShow("Zz notice probe 4471", "ZzNoticeProbe", &npid)
+Check("a finish notice shows its box and leaves a pid file naming it",
+    ns.hw && ns.pid == npid "|Zz notice probe 4471", ns.hw " / " ns.pid)
+r := LaunchBody("ZzNoticeProbe")
+gone := (ProcessWaitClose(npid, 3) = 0)
+Check("a new press of the same body closes it", r.code = 0 && gone, r.code " gone=" gone)
+Check("...and the pid file is gone", !FileExist(VkNoticePidFile("ZzNoticeProbe")))
+if !gone
+    try ProcessClose(npid)
+ns := NoticeShow("Zz notice probe 4472", "ZzNoticeProbe", &npid)
+try FileDelete(VkNoticePidFile("ZzNoticeProbe"))
+try FileAppend(npid "|Zz some other title", VkNoticePidFile("ZzNoticeProbe"), "UTF-8")
+r := LaunchBody("ZzNoticeProbe")
+Sleep(300)
+Check("a pid file whose title doesn't match the box closes nothing", ns.hw && r.code = 0 && ProcessExist(npid),
+    ns.hw " " r.code)
+try WinClose("ahk_id " ns.hw)
+if ProcessWaitClose(npid, 3)
+    try ProcessClose(npid)
+
+; ---------- 7. the last real run (C4) ---------------------------------------
+lr := ReadSbox("logs\body-lastrun-ZzCrash.txt")
+Check("a press leaves the last-run line: when | the body's mtime | press",
+    RegExMatch(lr, "^\d{14}\|(\d{14})\|press$", &lm)
+        && lm[1] = FileGetTime(sbox "\hotkeys\bodies\ZzCrash.body.ahk", "M"), lr)
+Check("...at BodyLastRunFile's name", BodyLastRunFile("ZzCrash", sbox) = sbox "\logs\body-lastrun-ZzCrash.txt")
+EnvSet("VOICEKIT_TEST", "1")
+EnvSet("VOICEKIT_RUN_SCRIPT", sbox "\hotkeys\bodies\ZzTestRun.body.ahk")
+r := LaunchBody("ZzTestRun")
+EnvSet("VOICEKIT_TEST")
+EnvSet("VOICEKIT_RUN_SCRIPT")
+Check("a test run of a body leaves no last-run line", r.code = 0 && !FileExist(BodyLastRunFile("ZzTestRun", sbox)), r.code)
+LaunchBody("ZzTestRun")
+Check("...a real one of the same body does", RegExMatch(ReadSbox("logs\body-lastrun-ZzTestRun.txt"), "\|press$"))
+dpid := 0
+RunWait('"' A_AhkPath '" "' sbox '\hotkeys\bodies\ZzDraft.draft.ahk"', sbox, , &dpid)
+Check("a draft body never counts as a real run", !FileExist(BodyLastRunFile("ZzDraft", sbox)))
+
+; ---------- 8. outside a body nothing changes --------------------------------
 Check("a script that never called BodySingleInstance is no body", VkBodyBase() = "")
 
 try DirDelete(sbox, true)

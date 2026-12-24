@@ -72,6 +72,9 @@ BuildTrayMenu() {
     m.Delete()
     m.Add("Open VoiceKit", (*) => RunAhk(A_ScriptDir "\macros\VoiceKitHome.ahk"))
     m.Add("New Automation", (*) => RunAhk(A_ScriptDir "\macros\NewAutomation.ahk"))
+    ; The home window with "connect" opens its Connect Claude dialog. RunAhk
+    ; takes no arguments, so this is its command line plus the one word.
+    m.Add("Connect Claude", (*) => Run('"' A_AhkPath '" "' A_ScriptDir '\macros\VoiceKitHome.ahk" connect'))
     m.Add()
     m.Add("Open VoiceKit Folder", (*) => Run('explorer.exe "' A_ScriptDir '"'))
     m.Add("Window Spy", TrayWindowSpy)

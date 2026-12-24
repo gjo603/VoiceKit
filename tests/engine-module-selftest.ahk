@@ -151,12 +151,21 @@ Check("...and dropped the variables from its own environment at load (its childr
     InStr(mk, "env=[]"), mk)
 Check("the engine's environment is restored afterwards",
     EnvGet("VOICEKIT_MODULE_SCRIPT") = "" && EnvGet("VOICEKIT_MODULE_ERROR") = "")
+LastRun(base) {
+    global sbox
+    t := ""
+    try t := FileRead(BodyLastRunFile(base, sbox), "UTF-8")
+    return t
+}
+Check("a module step is a real run: the last-run line says 'workflow'",
+    RegExMatch(LastRun("ModOk"), "^\d{14}\|\d{14}\|workflow$"), LastRun("ModOk"))
 ; a voice/hotkey press of the same body sets nothing: run it the launcher's way
 try FileDelete(sbox "\ok.marker")
 RunWait('"' A_AhkPath '" "' sbox '\hotkeys\bodies\ModOk.body.ahk"')
 mk := ""
 try mk := Trim(FileRead(sbox "\ok.marker", "UTF-8"), "`r`n ")
 Check("a plain launch of the body is NOT scoped", InStr(mk, "scoped=0 ") = 1, mk)
+Check("...and its last-run line says 'press'", RegExMatch(LastRun("ModOk"), "^\d{14}\|\d{14}\|press$"), LastRun("ModOk"))
 
 ok := RunWorkflowSteps([["module", "mod ok", "", ""], ["set", "after", "yes", ""]], Map())
 Check("a workflow with a module step finishes ok", ok && wfRun["outcome"] = "ok", wfRun.Get("reason", ""))
@@ -360,6 +369,8 @@ Check("...the module step still succeeds", hp.Length >= 1 && hp[1] = "1", hout)
 Check("...a crashing body ends with exit 3", hp.Length >= 2 && hp[2] = "3", hout)
 Check("...and stays out of the user's errors.log", !InStr(elog, "NoSuchMethodZz"), elog)
 Check("...and gets no key-press notice or status (TestShim reports it)", BodyStatusRead("ModTestCrash", sbox) = "")
+Check("...and a body run under a test leaves no last-run line",
+    !FileExist(BodyLastRunFile("ModTestMode", sbox)) && !FileExist(BodyLastRunFile("ModTestCrash", sbox)))
 Check("...its error lands in the shared test log, tagged with the BODY's script",
     InStr(tl, '"kind":"error"') && InStr(tl, "NoSuchMethodZz") && InStr(tl, "ModTestCrash.body.ahk"), tl)
 Check("...and the host's own run variables are restored",

@@ -8,6 +8,434 @@ names).
 
 ---
 
+### 2026-12-23 — Feedback from three working sessions (unreleased)
+
+Three long sessions built and ran automations over the MCP (two launch
+macros against a web page and a workbook, one hotkey module that writes a
+workbook, and a platform review) and wrote down what got in the way. This is
+what was built from those notes; what was held back is in `docs\backlog.md`,
+2026-12-23.
+
+**What you notice first:**
+
+- **A run Claude starts can be followed and stopped.** Every run started
+  over the MCP leaves a record. A run that has not finished when the call
+  returns gives a `job_id`; `read_job(job_id)` shows how far it got (the
+  script's `VkStatus` line), the messages it raised with `VkAlert`, and any
+  dialog it is waiting on (a workflow's popup text stays on this PC).
+  A finished run's reply carries its last status line too.
+  `stop_job(job_id)` asks the run to close, then ends it and the AutoHotkey
+  scripts that belong to it. Everything else the run started is left running
+  and listed with the reason: any other program, Workflow Studio, the
+  resident VoiceKit with its launcher and watchdog, VoiceKit's own windows
+  (Home, New Automation, Sort Files, Split Pages), another run's script, and
+  any script it can't identify for certain from its command line. What
+  those started is not touched either, and a stop never says `stopped`
+  while the run's process is alive. `list_running` lists these runs. `read_job()` with no id is a short
+  list, newest first: name, kind, state and start time only.
+- **Test runs and snippets in the background.**
+  `run_automation(test=True or dry_run=True, background=True)` and
+  `run_ahk_snippet(background=True)` return a `job_id` at once and
+  `read_job` gives the usual report when they end, so a long suite no longer
+  has to be cut into calls that fit the wait cap. The PC is kept from going
+  to sleep on its own while a background job's main process runs. A job
+  read in the instant it ends says `exiting` rather than guessing its
+  result.
+- **Three helpers for a script's messages** (`lib\_Common.ahk`):
+  `VkStatus("Page 3 of 7")` reports progress; `VkAlert(text)` shows a box on
+  a voice run and, on a run Claude started, records the message and answers
+  the box's default button instead (a box there would take the focus and the
+  next keystroke); `VkFinish(text)` ends a run with a final message and
+  frees a hotkey at once — a `MsgBox` at the end of a body used to hold the
+  key until someone clicked it. `VkFinish` ends the script on the spot, so
+  call it last, outside any `try`: a `finally` around it does not run. New
+  hotkey bodies end their placeholder this way.
+- **Changes keep what they replace.** Every change to a macro or hotkey
+  module saves the replaced file as a version before the new one goes live
+  (if that save fails, nothing changes); the last 10 are kept, each content
+  once, under `logs\macro-backups\<Base>\` and `logs\module-backups\<Base>\`.
+  `read_macro_source` / `read_hotkey_module(version='list')` lists them,
+  `version='previous'` or an id reads one, and `update_macro` /
+  `update_hotkey_module(restore=...)` puts one back (keeping what that
+  replaces). An edit's reply no longer carries an undo block: the undo is
+  `restore='previous'`. A module's version remembers whether it was the
+  isolated body or the in-process module file, and is restored only into
+  that kind of file. Reading a version changes no file.
+- **Try a module change before a key runs it.** `draft=True` on the module
+  create / edit / update tools writes `hotkeys\bodies\<Base>.draft.ahk`
+  after the usual load check. No key press runs a draft; test runs, dry runs
+  and `run_ahk_snippet(include_module=)` do. `enable_module(name)` switches
+  it in (load-checked, the old body kept as a version); `discard=True`
+  throws it away. A module created as a draft gets its key at once with a
+  placeholder that says it isn't switched on yet, and a workflow's `module`
+  step fails on that placeholder (exit code 4) rather than carrying on.
+  Replacing a module as in-process while it has a draft is refused: switch
+  the draft in or discard it first.
+- **Deletes keep a copy.** `delete_automation` moves the code files into
+  `logs\deleted\<stamp>-<Base>\` with a `restore.json` (original paths, the
+  index and bridge-map lines) for 30 days, and removes everything it says or
+  nothing: a file another program holds open refuses the delete with
+  everything put back. Data files (input and results sheets, journals) are
+  deleted as before. `[MCP] ConfirmDeletes=1` in `logs\settings.ini` makes
+  it say what would go and delete only with `confirm=True`; the default is
+  unchanged. The setting is read like the privacy settings: a file that
+  can't be read, or says yes anywhere, counts as on.
+- **Privacy masking is less clumsy and covers more.** It no longer rewrites
+  ordinary text: an argument key in front of a path (`sheet=%TEMP%\...`)
+  stays, VoiceKit's own temp files and your automations' own names stay
+  readable, and everyday words used as folder names (`out`, `index`) are not
+  masked on their own. And it now masks file names that appear outside a
+  path: in a hotkey body's status line, in log lines, in dialog and alert
+  text (whatever punctuation follows the name), the document part of a
+  window title (`<file#..> - Excel`; the masked title still finds the window
+  when passed back) and the page title at the top of a page dump. In strict mode a
+  script's message box or `VkAlert` goes out as its length only.
+  `server_info` says what the current mode does not mask.
+- **The watchdog says why.** A restart line in `logs\errors.log` now carries
+  the heartbeat's age, the master's uptime, its exit code in plain words
+  (`0xC0000005 = an access violation`, `still running but not
+  heartbeating`), whether a reload had just been started, and what became of
+  the previous restart. It no longer restarts VoiceKit a second time while
+  the first restart's launcher is still load-checking (the "second restart
+  21 seconds later"), and it enters safe mode after three restarts in a row
+  with no master that stayed up 60 s, however slow the launcher is.
+- **Dark mode reads properly.** Check box and option button captions are
+  light on dark windows (they could be black), and a drop-down's text box
+  and list are dark instead of white.
+
+**Reading a window (UI Automation):**
+
+- **A browser dump starts at the page.** `dump_uia_tree` leaves the
+  browser's own tabs, toolbars and bookmarks out unless
+  `include_browser_ui=True`, and when the page is not in the tree yet it
+  says so with the two known causes (Chromium publishes a page's tree only
+  after something asks; a covered or minimised window is treated like a
+  background tab) instead of returning a complete-looking walk of the
+  toolbar. A window-level find that times out in a browser says the same.
+- **Dump options**: `named_only` drops nameless layout panes,
+  `control_types` lists chosen types, `start_line` continues a dump cut at
+  `max_lines` (the reply's `next_line` says where), `show='values'` adds
+  each element's value and `show='lengths'` shows the structure with content
+  replaced by its length: only a program's own captions stay readable
+  (buttons, menus, check boxes, headers), while the window title, tab
+  titles, input labels and every value print as `[N chars]`, and
+  `name_filter` / `root_name` are refused with it. A password box never
+  shows its value; none of them changes the walk or its fingerprint. A dump
+  of an Excel grid says that cells are named by address and points at
+  reading the workbook over COM. The probe now budgets its own time, so a
+  slow page gives a cut dump that says so instead of a timeout.
+- **New library helpers**: `UiaFindAncestorOfType`, `UiaFindRegex` /
+  `UiaFindAllRegex` (they say when a look checked only the first N of M
+  elements, at its node budget or its time limit, rather than report a
+  plain miss), `UiaPageDocument` / `UiaIsWebBrowser`, more
+  control-type constants, `retryMs` on `UiaClickEl` and the helpers built on
+  it (the fixed reason prefixes stay first), and `BrowserOpenWindow` /
+  `BrowserWindows`. A script's own progress ToolTip no longer blocks its own
+  click. A click on a browser's pop-up menu is still refused, but the reason
+  now says why and points at the keyboard or `UiaInvoke`.
+- **`templates\web-table-body.ahk`** (`read_reference('web-table')`): a
+  worked body that reads a paginated table in place, resumes after a stop
+  without saving a row twice, and keeps two identical rows as two rows. Its
+  guesses about how a browser exposes rows and cells are in one block marked
+  to confirm with `dump_uia_tree` first.
+
+**Writing automations:**
+
+- **`lib\Excel.ahk`** (`read_reference('excel')`), for scripts that work with
+  Excel: attach to the running Excel and pick a workbook by file name (a
+  synced workbook's full name is a web address), retry while Excel is busy
+  and explain its error codes in plain words, read a range or table into
+  rows in one call (an error cell reads as Excel's own text), find columns by
+  header, and — for tests — start a hidden Excel of its own on a made-up
+  workbook under `%TEMP%` and always quit it. It never touches an Excel it
+  cannot prove it started: it holds the process it started by a handle, not
+  by its id.
+- **Big files in parts.** `part='outline'`, `'N-M'`, `'find:<text>'`, a
+  function's name or `'fn:<name>'` on the two read tools (a part is capped
+  at 20,000 characters and says what it cut); the hash is still the whole
+  file's, so `expected_sha256` works on the edit that follows.
+- **`list_automations(kind=, name_contains=)`** (a name typed as its file
+  stem, `InvoiceScrape`, finds `Invoice Scrape`), and a miss names the
+  closest existing names. A body changed since its last real press is marked
+  `not_run_since_edit`; `read_module_status` shows the last real run.
+- **`read_reference`**: `brief=True` (one line per function: signature and
+  what it returns; the UIA reference is about 17 K characters that way
+  instead of 79 K), `'common'` (the `lib\_Common.ahk` helpers meant for
+  automations), `'excel'`, `'web-table'`, and `'instructions'` (the session
+  instructions, for a client whose bridge dropped them). Library references
+  no longer list private helpers. `brief=True` with `find=` on a guide gives
+  each matching heading with its first matching line.
+- **Warnings for traps a reading can spot.** The create / update / edit
+  tools return `warnings` — advice, never a refusal — for a variable that
+  hides a function its own function calls (`gui := Gui()`), one variable
+  written in two casings, and `base:` given a variable, inside functions and
+  hotkey blocks. A load error from
+  `m["a"] ?? 0` now explains itself.
+- **`run_ahk_snippet(include_module=)` takes a macro too**, its report is
+  shorter, and `Out(e)` on a caught error prints its type, message, line and
+  stack. An uncaught error raised inside the included file also names the
+  snippet line that called it.
+- **`VkDryRun("what would happen")`** puts that sentence into a dry run's
+  list of actions; **`VkFixtureDir()`** makes a fresh test folder under
+  `%TEMP%\VoiceKit-fixtures` in long-path form.
+- **The activity log reads as what happened**: `macro |` (was `launch |`,
+  which read as "it was launched"), `deleted macro |`, `hotkey edited |`,
+  and old -> new hashes on every code change. A reload Claude starts is
+  stamped the way a local one is.
+- **AI capture and the recorder** no longer take the taskbar on a second
+  monitor, or the newer Windows shell pop-ups, for the app to act on.
+
+**Checked before it was called done:** every area was reviewed by a second,
+independent pass that tried to break it, and what that found was fixed —
+among others, a stop that would have ended Workflow Studio when the stopped
+run had started it, names that the new masking rules let through
+(`Smith, Jane.pdf`, a name before `=`, a one-word name in another case), a
+previous version saved after the swap instead of before, a delete that
+could stop halfway, a `lengths` dump that still printed the window title,
+and a watchdog that could have restarted forever behind a slow launcher.
+A last pass re-checked those fixes one by one and found fourteen smaller
+gaps, fixed as well — among them a stop that could not identify Workflow
+Studio when it had been started with an unquoted program path, four more
+shapes of file name the masking let through (`smith.jane.pdf`, a name
+inside curly quotes), and an `ExcelQuit` that went by process id alone.
+
+**Not confirmed on a live browser or a live Excel** (no test may drive the
+user's own): which Document a real Chrome, Edge or Firefox window exposes as
+the page; how Chromium exposes table rows and cells; real window-title
+shapes; `ExcelAttach` and `ExcelState` against a running Excel. These are
+listed in the backlog.
+
+---
+
+### 2026-11-27 — Claude in one click, a lighter MCP server (unreleased)
+
+Connecting Claude to VoiceKit no longer means running a batch file and
+editing a JSON config, and the MCP server costs Claude far less of its
+context: a smaller tool list, the detail in guides it reads when it needs
+them, and replies that carry each fact once.
+
+**What you notice first:**
+
+- **Connect Claude.** A new **Connect Claude** button in the home window
+  (and a **Connect Claude** item in the tray menu, which opens the home
+  window with the dialog up) connects Claude Desktop and Claude Code with no
+  file to edit. Three status lines say where things stand (*VoiceKit server:
+  Ready / Not ready / Not set up yet / Couldn't be checked*; *Claude
+  Desktop* and *Claude Code: Connected / Not connected / Connected to another
+  copy of VoiceKit / Not installed*), and a note under them always ends with
+  what to click next. **Connect** sets the server up first when it isn't
+  (Python environment, packages, a self-check) and then connects;
+  **Disconnect** asks first and removes only the entries that point at this
+  copy; **Test Connection** starts the server the way Claude does and says
+  *Working — N tools ready.* Every program runs hidden, so the window keeps
+  answering voice and clicks; a click made while a step runs is kept and
+  runs next (*One moment — the last step is still running. Connecting
+  next…*). When Claude Desktop must restart to see the change, it says to
+  quit it from its tray icon, because closing the window is not enough.
+- **The server's settings in the same dialog**, no `settings.ini` editing:
+  *Hide file and folder names from Claude* (**Yes (recommended)** = paths,
+  **Yes, and ID numbers too** = strict, **No** = off), *Also hide names
+  inside these folders* (with **Add Folder**), and *Longest wait for one
+  request (seconds)* (5 to 230, normally 50). **Save Settings** writes only
+  what you changed, reads it back, and says so if the file reads back
+  differently. Changes apply to Claude's next request. A `settings.ini`
+  saved as UTF-8 is converted to the UTF-16 file Windows' own settings calls
+  edit in place, crash-safely and with every other line kept, so a save never
+  adds a second `[Privacy]` section.
+- **Setup explains itself.** `mcp\Setup-MCP.bat quiet` (what the dialog
+  runs) writes everything to `logs\mcp-setup.log` and ends with one exit
+  code the dialog turns into a sentence and, where it helps, an **Install
+  Python** or **Open Log** button: 0 connected, 10 no Python 3.10 or newer,
+  11 the Python environment couldn't be made, 12 the packages couldn't be
+  installed (the log's *Likely cause:* line says locked by Claude Desktop,
+  network, this Python, or other), 13 the server failed its self-check, 14
+  no Claude app found, 15 a Claude app was found but connecting failed, 16
+  another setup is already running. A broken `.venv` is rebuilt; a working
+  one is used without hunting for Python; Python is also looked for where
+  the per-user installers and the py launcher put it. After **Install
+  Python** the dialog waits for that window to close, checks again by itself
+  and says what changed; programs it starts get the PATH Windows has now, so
+  a Python or `claude` installed after VoiceKit started is found.
+- **`mcp\connect_claude.py`** does the connecting for both apps:
+  `--status`, `--connect`, `--remove`, `--check`, each with `--json` (exactly
+  one JSON line on every path, `--help` and a wrong argument included).
+  Claude Code is registered with `--scope user`. Another copy's `voicekit`
+  entry is replaced and the message says where it pointed; a Claude Desktop
+  installed but never opened gets its config; the config is re-read just
+  before it is replaced, so a change Claude made meanwhile is kept; backups
+  are one per distinct content, the newest three kept. `--status` reads the
+  environment from disk: about 0.2 s, was about 2.7 s.
+- **Install, update and uninstall.** The installer's last lines say to open
+  VoiceKit and click Connect Claude. An update refreshes an existing
+  `mcp\.venv`'s packages and says to restart Claude Desktop only when Claude
+  Desktop is running this copy's server and something changed. Uninstall
+  disconnects Claude before it deletes the folder (with any Python 3 when the
+  folder's own can't run), and says how to remove the entry by hand when
+  nothing can.
+- **Package versions.** `mcp\requirements.txt` now needs fastmcp 3.4 or newer
+  below 4 (fastmcp 3 runs the server's tools on worker threads, which
+  cancelling a call and answering two calls at once need; fastmcp 2 doesn't)
+  and mcp 1.28 up to 1.30. The new `mcp\constraints.txt` pins the tested fastmcp,
+  mcp, pydantic and openpyxl; when those can't be installed on a Python,
+  setup tries once more without the pins.
+
+**What Claude notices:**
+
+- **A tool list about a third the size**: 95,109 → 36,432 characters
+  (about 24K → 9K tokens, measured the same way for both) for the 37 tools. Descriptions keep the first-call
+  safety facts (test runs aren't a sandbox, loops only when asked, passwords
+  never in a batch, never delete-and-recreate a hotkey module) and point at
+  guides for the rest. No output schemas, no empty `_meta`, every tool
+  annotated (read-only, destructive, idempotent); `reveal` is deliberately
+  not marked read-only, so a client keeps asking before it runs. The session
+  instructions went from 3,987 to 2,702 characters.
+- **Guides on demand.** `read_reference` serves six guides —
+  `workflow-steps`, `testing`, `batch`, `modules`, `privacy`, `processes`
+  (`mcp\guides.py`) — next to the examples and library references, and takes
+  `find=`: the matching functions of a library (`find='UiaClickEl'` is 2,439
+  characters of the 69,070-character `uia` reference, without repeating the
+  rules preamble) or the matching sections of a guide. Every catalogue entry
+  and reply carries `kind` and `chars`.
+- **Replies that say each thing once**: text only (no second structured
+  copy), no echoed input, no empty fields, and VoiceKit's health only on
+  `server_info` and `list_automations` or when something is wrong. Measured:
+  `list_automations` on a real install 5,782 → 2,215 characters;
+  `list_processes()` 78,708 → 3,445 (only VoiceKit's own processes listed,
+  the rest counted); `get_bridge_map` 1,400 → 530; `create_workflow` 488 →
+  53; `read_log('errors')` 5,682 → 1,963; a failing workflow test run 1,442
+  → 832.
+- **Workflows round-trip.** `read_workflow` returns steps in
+  `create_workflow`'s own fields, so Claude can change one step and send them
+  all back; `create_workflow` returns the workflow's `inputs`.
+- **Names that resolve, and never to the wrong automation.** The read and
+  run tools take "open X" (or "open loop X" for a workflow's loop) as X when
+  nothing of any kind is named "open X", and the reply names what they
+  found. A tool that changes or deletes something takes only the name as
+  `list_automations` shows it: given "open X" when only X exists, it changes
+  nothing and says to call again with "X", so a retried or stale name can
+  never land on another automation. A create given a lowercase "open X"
+  makes X only when X is new (and says so in `name_note`, which also appears
+  whenever the saved name differs from the one asked for); when X exists it
+  says to pass "X" to replace it. Of two files whose names differ only by
+  punctuation (Web-Scrape and WebScrape), the one named exactly wins. A name
+  that isn't found gets up to three close names of the same kind (*Did you
+  mean 'Write Email'?*); nothing acts on a guess. `delete_automation` no
+  longer needs `type`: it deletes the one automation the name can mean and
+  refuses, listing them, when more than one could be meant;
+  `type='ai_action'` refuses a macro that isn't an AI action.
+- **A batch preview.** `run_workflow_batch(rows=..., dry_run=True)` checks
+  the rows as a launch would (every input answered, no password) and
+  launches nothing; `run_automation(dry_run=True)` on a workflow with inputs
+  points there instead of at a real batch.
+- **Plainer errors.** A bad argument gets one sentence built from the tool's
+  own parameters (*read_reference was given an unknown parameter. It takes:
+  name, find.*), naming the closest parameter when one is close (*Did you
+  mean preview_rows?*), never the value or key sent; a list given as a string shows the
+  list form; an unknown step type lists all 26. A step type, condition or
+  position in the wrong case is accepted. Each step type refuses the fields
+  it doesn't use, by name. Only a missing AutoHotkey mentions AutoHotkey; a
+  file error names the file. Other refusals made plain: an empty snippet
+  expansion and an `ensure_python_env` name it would have had to change. An
+  edit whose load check fails after it dropped an `#Include` while still
+  calling a function from it gets one more sentence naming the line to put
+  back.
+- **The server starts quiet and offline**: no update check, no banner, and
+  its own log at `logs\mcp-server.log` (start line, startup problems,
+  uncaught tool errors; it may hold unmasked paths and never ships).
+
+**Safety and robustness:**
+
+- **The privacy setting can't read weaker than you chose.** Mode is the
+  strictest value written anywhere in `[Privacy]`; an unknown word reads as
+  strict; values in quotes are read as the Windows settings calls read them;
+  a file that can't be read just now is retried, then read as the last good
+  settings or as strict, and never kept as a good read; a damaged,
+  half-written or unreadable file never grants the blanket unmask, even when
+  the last good read did, and costs one retry cycle, not one per call. A
+  settings.ini saved by Notepad (no final line end) with no `[Privacy]`
+  section reads as the default. Until now one junk line could
+  turn `strict` into `paths`.
+- **A process scan that fails is never read as "not running."** Pressing a
+  hotkey, starting a loop or batch, stopping a module, opening Workflow
+  Studio and test-running a module body refuse with a plain sentence
+  instead; `health()`'s `master_running` reads null.
+- **Argument values are never logged**: fastmcp's "Invalid arguments" log
+  line keeps only the tool name.
+- **Setup retries** once without the version pins, refuses to run twice at
+  once (`logs\mcp-setup.lock`), and quotes every path, so a folder with a
+  space or an `&` works.
+- Also: a create whose Start Menu shortcut fails is undone and says so;
+  PowerShell calls are bounded at 30 s with no window; a file VoiceKit reads
+  and writes back (the index, the bridge map, Snippets, an edited macro or
+  module) is refused, unchanged, when it holds bytes that aren't text;
+  reading never fails on a bad byte elsewhere; a background job's lifetime
+  holds after the server restarts, and only its own processes are ended;
+  `server_info` tells servers that belong to a running Claude from orphaned
+  ones, reports `ahk_found` and install `problems`, names the hotkey modules
+  VoiceKit doesn't load, and says each field once.
+
+**Removed, renamed or changed — for anyone scripting against the server:**
+
+- Every reply: no `structuredContent`; the health block only on `server_info`
+  / `list_automations`, else a slim block when something is wrong.
+- Arguments: null for an optional, non-true/false parameter means left out;
+  null for a true/false parameter is refused.
+- `read_workflow`: steps in `create_workflow`'s fields, not `type/a/b/c` (a
+  line that can't be expressed comes back with `raw: true` and `steps_note`);
+  a password ask's stored suggestion is left out.
+- Reads report names as spelled on disk (`AskAI`, not `AskAi`); `base` only
+  when it differs from the name without spaces.
+- `list_automations`: no `file`; `base` / `voice_phrase` only when they
+  differ; the loop phrase once, in a top-level note; hotkey modules may carry
+  `not_loaded` / `unregistered` (so does `read_hotkey_module`).
+- Creates: no `type`, `phrase`, `file`, `shortcut`, paths or fixed notes;
+  `create_workflow` also loses `steps_file`, `stub`, `loop_shortcut`,
+  `step_count`, `loop_voice_phrase` and gains `inputs` (+ `secret_inputs`);
+  `create_hotkey_module` loses `body_file`, `isolated`, and has `replaced`
+  only on a replace and `voice_pairing` (four steps) only when new.
+- Edits and updates: only the new hash plus the previous one (updates) or an
+  undo — `undo_edits` for a small batch, else `undo` pointing at
+  `read_*(previous=True)`; gone are `updated`, `edited`, `edits_applied`,
+  the lengths, first lines and backup paths. `read_macro_source` loses
+  `description`; `read_ai_prompt` loses `phrase` and `prompt_file`;
+  `update_ai_prompt` returns `previous_prompt_length` instead of the old
+  prompt above 3,000 characters.
+- Reloads: `reload_status` only (its sentence in `note` when it is news); no
+  `reloaded` / `reload_note`.
+- `delete_automation`: `type` optional; `removed` lists relative names
+  (`Start Menu: X.lnk`).
+- `read_log`: `tail` 20 (was 50, max 500, at least 1), repeated lines
+  folded; no `file` / `description`.
+- `dump_uia_tree`: `max_lines` 150 (was 300); one space of indent per level.
+- `list_processes`: without `name=` only VoiceKit's own processes, the rest
+  counted in `others_not_listed`; `max_rows` 50 (was 200); command lines only
+  on VoiceKit's rows unless `include_command_line` is given; `truncated`
+  became a sentence in `note`.
+- `read_workflow_sheet`: `rows` (50 newest, max 1,000) with `rows_total` /
+  `rows_note`; absent `sheet` / `results` left out, not null; empty cells
+  left out except in input and password columns.
+- Runs: `last_run` loses `run.ok` / `run.log`; trace lines are `HH:MM:SS
+  text`, at most 20. Quiet runs lose the `test` echo, empty `killed` /
+  `dialogs` / `actions` / `result`, `timed_out: false`, `file` for a
+  workflow, and a dialog's `options` / `default`.
+- `run_workflow_batch`: a rows dry run is new; a rows launch may carry
+  `ignored_keys`; a source launch folds `results_land` into `results_note`.
+- `run_process`: empty `stderr` / `killed` left out; a background reply's
+  `cwd` left out when it is the job folder. `read_job`'s list loses `folder`
+  and its fixed note. `run_ahk_snippet` leaves out an empty `errors`.
+  `list_running` has a note only when nothing runs or a body sits on a
+  dialog. `ensure_python_env` returns `how_to_use` only when it changed
+  something, and refuses an env name instead of cleaning it.
+- New: `name_note` (creates), `server_info.ahk_found`, `problems` (health
+  and `server_info`), `client` / `client_alive` per running server.
+
+Not done (in `docs\backlog.md`, 2026-11-27): the new files must be added to
+git before the installer builds, the server descriptions that still name
+removed reply fields, the reload lock's unbounded wait, Microsoft Store
+Python, and the smaller items listed there.
+
+---
+
 ### 2026-11-11 — Recording made simple, names that replay, Sort Files and the Rename card (unreleased)
 
 The second half of the recording redesign, for people who work by voice: Stop now ends in one review window instead of a raw step list,

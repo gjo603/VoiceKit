@@ -130,14 +130,32 @@ Put(root "\hotkeys\Mod.ahk", "modProbe := 1`n")
 Put(root "\hotkeys\ModExtra.ahk", "modExtra := 1`n")
 Put(HotkeyBodyFile(root, "Mod"), "x := 1`n")
 Put(ModuleBackupFile(root, "Mod"), "old := 1`n")
+DirCreate(ModuleBackupDir(root, "Mod"))
+Put(ModuleBackupDir(root, "Mod") "\20261223-101500-123_0123456789ab.ahk", "older := 1`n")
+Put(HotkeyDraftFile(root, "Mod"), "draft := 1`n")
+Put(BodyLastRunFile("Mod", root), "20261223101500|20261223100000|press")
+Put(root "\logs\module-backups\ModExtra.prev.ahk", "keep := 1`n")     ; a sibling's: must stay
 BodyStatus("Mod", "3 / 766", root)
 Put(BodyStopFile("Mod", root), "")
 BridgeRegisterModule(root, "K", "mod", "hotkeys\Mod.ahk")
 BridgeRegisterModule(root, "L", "mod extra", "hotkeys\ModExtra.ahk")
+Check("the version folder, draft and last-run names", ModuleBackupDir(root, "Mod") = root "\logs\module-backups\Mod"
+    && MacroBackupDir(root, "Mod") = root "\logs\macro-backups\Mod"
+    && HotkeyDraftFile(root, "Mod") = root "\hotkeys\bodies\Mod.draft.ahk"
+    && BodyLastRunFile("M o/d!", root) = root "\logs\body-lastrun-Mod.txt", BodyLastRunFile("M o/d!", root))
 Check("DeleteHotkeyModuleArtifacts reports it deleted", DeleteHotkeyModuleArtifacts(root, "mod"))
 Check("...the module, body, backup, status and stop flag are gone", !FileExist(root "\hotkeys\Mod.ahk")
     && !FileExist(HotkeyBodyFile(root, "Mod")) && !FileExist(ModuleBackupFile(root, "Mod"))
     && !IsObject(BodyStatusRead("Mod", root)) && !FileExist(BodyStopFile("Mod", root)))
+Check("...and so are its version folder, draft body and last-run file", !DirExist(ModuleBackupDir(root, "Mod"))
+    && !FileExist(HotkeyDraftFile(root, "Mod")) && !FileExist(BodyLastRunFile("Mod", root)))
+Check("...while the backups folder and another module's backup stay", DirExist(root "\logs\module-backups")
+    && FileExist(root "\logs\module-backups\ModExtra.prev.ahk"))
+; An empty base, '..' or a slash must never reach a DirDelete: the first would
+; name the whole backups folder, the others a folder outside it.
+for b in ["", "..", " . ", "a\b", "a/b"]
+    Check("DeleteBackupDir refuses the base [" b "]",
+        !DeleteBackupDir(root "\logs\module-backups" (b != "" ? "\" b : ""), b) && DirExist(root "\logs\module-backups"))
 Check("...its lines went (caselessly), a longer name's stayed",
     !Count(root "\hotkeys\_index.ahk", "\Mod.ahk") && !Count(root "\bridge-map.txt", "|hotkeys\Mod.ahk|")
     && Count(root "\hotkeys\_index.ahk", "ModExtra.ahk") = 1 && Count(root "\bridge-map.txt", "ModExtra.ahk") = 1)
@@ -348,10 +366,14 @@ Check("ClaimNewMacroName refuses nothing when the name is free", ClaimNewMacroNa
 Put(root "\prompts\ZzMac.prompt.txt", "prompt`n")
 DirCreate(box "\logs\macro-backups")
 Put(MacroBackupFile(root, "ZzMac"), "old`n")
+DirCreate(MacroBackupDir(root, "ZzMac"))
+Put(MacroBackupDir(root, "ZzMac") "\20261223-101500-123_0123456789ab.ahk", "older`n")
 Check("DeleteMacroArtifacts reports it deleted", DeleteMacroArtifacts(root, "ZzMac", "Zz Mac", true))
 Check("...the script, prompt, Start Menu entry and undo backup are gone",
     !FileExist(root "\macros\ZzMac.ahk") && !FileExist(root "\prompts\ZzMac.prompt.txt")
     && !FileExist(lnk) && !FileExist(MacroBackupFile(root, "ZzMac")))
+Check("...and so is its version folder, the backups folder stays",
+    !DirExist(MacroBackupDir(root, "ZzMac")) && DirExist(root "\logs\macro-backups"))
 
 ; ---------- 13b. per-user files: seed from defaults, merge shipped lines -----
 ; A root of its own (box\seed) so nothing above can colour the result.
@@ -595,6 +617,119 @@ EnvSet("VOICEKIT_RESULT_FILE")
 EnvSet("VOICEKIT_TEST")
 EnvSet("VOICEKIT_RUN_SCRIPT")
 
+; ---------- 15b. VkStatus / VkAlert: the run folder (2026-12-23) -----------
+; On a run the MCP launched (the run variables name THIS script and the
+; result file's folder exists) the progress line and the alerts go to that
+; folder and NOTHING is shown; on a voice run VkAlert is a plain MsgBox.
+; A box this process shows is closed and counted by a timer, so a bug reads
+; as a failure, never a hang.
+runBox := box "\run"
+DirCreate(runBox)
+boxSeen := 0
+CloseOwnBoxes() {
+    global boxSeen
+    try for hw in WinGetList("ahk_class #32770 ahk_pid " DllCall("GetCurrentProcessId", "UInt")) {
+        boxSeen += 1
+        WinClose("ahk_id " hw)
+    }
+}
+SetTimer(CloseOwnBoxes, 50)
+Check("a voice run: no run folder", VkRunDir() = "")
+Check("...VkStatus returns its text and writes nothing", VkStatus("Page 1 of 7") = "Page 1 of 7"
+    && !FileExist(runBox "\status.txt"))
+got := VkAlert("vk common selftest alert", "vk common selftest")
+Check("...VkAlert is a MsgBox there (shown, then closed by the suite)", boxSeen = 1 && got = "OK",
+    "boxes=" boxSeen " got=" got)
+boxSeen := 0
+EnvSet("VOICEKIT_RESULT_FILE", runBox "\result.txt")
+EnvSet("VOICEKIT_RUN_SCRIPT", A_ScriptFullPath)
+Check("an MCP run of this script: the run folder is the result file's", VkRunDir() = runBox, VkRunDir())
+Check("VkStatus returns its text", VkStatus("Page 3`nof 7") = "Page 3`nof 7")
+stRaw := FileExist(runBox "\status.txt") ? FileRead(runBox "\status.txt", "RAW") : Buffer(0)
+stTxt := FileExist(runBox "\status.txt") ? FileRead(runBox "\status.txt", "UTF-8") : ""
+Check("...status.txt: one stamped line, newlines flattened, UTF-8 with BOM",
+    RegExMatch(stTxt, "^\d{14}\|Page 3 of 7$") && stRaw.Size >= 3 && NumGet(stRaw, 0, "UChar") = 0xEF
+        && NumGet(stRaw, 1, "UChar") = 0xBB && NumGet(stRaw, 2, "UChar") = 0xBF, stTxt)
+VkStatus("Page 4 of 7")
+Check("...and overwritten: the latest line only",
+    RegExMatch(FileRead(runBox "\status.txt", "UTF-8"), "^\d{14}\|Page 4 of 7$"), FileRead(runBox "\status.txt", "UTF-8"))
+got1 := VkAlert("Smith totals: 3 rows", "Zz Probe", "YesNo")
+got2 := VkAlert('two`n"q"')
+Check("VkAlert shows nothing on an MCP run and answers the default button", boxSeen = 0 && got1 = "Yes" && got2 = "OK",
+    "boxes=" boxSeen " got=" got1 "/" got2)
+alRaw := FileExist(runBox "\alerts.txt") ? FileRead(runBox "\alerts.txt", "RAW") : Buffer(0)
+alLines := FileExist(runBox "\alerts.txt") ? StrSplit(Trim(FileRead(runBox "\alerts.txt", "UTF-8"), "`n"), "`n") : []
+Check("...it records each alert as a JSON line in alerts.txt (no BOM)",
+    alLines.Length = 2 && alLines[1] == '{"title":"Zz Probe","text":"Smith totals: 3 rows"}'
+        && alLines[2] == '{"title":"","text":"two\n\"q\""}' && alRaw.Size && NumGet(alRaw, 0, "UChar") = 0x7B,
+    alLines.Length ? JoinList(alLines, " / ") : "no alerts.txt")
+; VkAlert on an MCP run answers what the test shim answers: the box's default
+; button. One table, run here and (below) through the shim in a child.
+alertTable := [["", "OK"], ["YesNo", "Yes"], ["YesNo Default2", "No"], ["4", "Yes"],
+    ["0x104", "No"], ["1 256 16", "Cancel"], ["OKCancel", "OK"], ["Y/N/C Default3", "Cancel"],
+    ["YN Default3", "Yes"], ["ARI 512", "Ignore"], ["Iconi T30", "OK"], ["CTC Default2", "TryAgain"],
+    ["RC 256", "Cancel"], ["yesnocancel 0x200", "Cancel"]]
+alertWant := ""
+for row in alertTable
+    alertWant .= row[1] "=" row[2] "|"
+alertMcp := ""
+for row in alertTable
+    alertMcp .= row[1] "=" VkAlert("Zz table", "Zz Table", row[1]) "|"
+Check("VkAlert on an MCP run answers the box's default button (Yes for YesNo, Default2/3 honoured)",
+    alertMcp == alertWant && boxSeen = 0, alertMcp)
+EnvSet("VOICEKIT_RUN_SCRIPT", A_ScriptDir "\some-other-macro.ahk")
+Check("a script the run didn't launch has no run folder", VkRunDir() = "")
+EnvSet("VOICEKIT_RUN_SCRIPT", A_ScriptFullPath)
+EnvSet("VOICEKIT_RESULT_FILE", box "\no-such-run\result.txt")
+Check("a run whose folder is gone has none either", VkRunDir() = "" && VkStatus("late") = "late"
+    && !DirExist(box "\no-such-run"))
+EnvSet("VOICEKIT_RESULT_FILE")
+EnvSet("VOICEKIT_RUN_SCRIPT")
+SetTimer(CloseOwnBoxes, 0)
+
+; ---------- 15c. VkFixtureDir and VkNoticeClose's guards ---------------------
+; VkFixtureDir is pointed at a root of the suite's own: the real
+; %TEMP%\VoiceKit-fixtures belongs to whatever else is running.
+fxRoot := box "\VoiceKit-fixtures"   ; a root of its own must carry this name
+DirCreate(fxRoot "\old-20200101000000")
+DirCreate(fxRoot "\fresh-20991231000000")
+DirCreate(fxRoot "\keepme")
+FileSetTime(DateAdd(A_Now, -4, "Days"), fxRoot "\old-20200101000000", "M", "D")
+FileSetTime(DateAdd(A_Now, -4, "Days"), fxRoot "\keepme", "M", "D")
+fx1 := VkFixtureDir("Zebra Holdings!", fxRoot)
+fx2 := VkFixtureDir("Zebra Holdings!", fxRoot)
+fx3 := VkFixtureDir("", fxRoot)
+Check("VkFixtureDir makes a fresh folder named <label>-<stamp> under the root",
+    DirExist(fx1) && RegExMatch(fx1, "\\VoiceKit-fixtures\\ZebraHoldings-\d{14}$"), fx1)
+Check("...in long form", fx1 = VkLongPath(fx1) && !InStr(fx1, "~") || InStr(VkLongPath(A_Temp), "~"), fx1)
+Check("...a second one in the same second is another folder", DirExist(fx2) && fx2 != fx1
+    && RegExMatch(fx2, "\\ZebraHoldings-\d{14}(-\d+)?$"), fx2)
+Check("...an empty label is 'fixture'", RegExMatch(fx3, "\\fixture-\d{14}(-\d+)?$"), fx3)
+Check("...a fixture folder over 3 days old is pruned, a fresh one kept",
+    !DirExist(fxRoot "\old-20200101000000") && DirExist(fxRoot "\fresh-20991231000000"))
+Check("...and a folder not named like a fixture is never touched, however old", DirExist(fxRoot "\keepme"))
+Check('...a root that can`'t be made gives ""', VkFixtureDir("x", box "\no:such*\VoiceKit-fixtures") = "")
+; Any other root is refused before anything is made or pruned: an old folder
+; named like a fixture there (another tool's dated backup) survives.
+otherRoot := box "\backups"
+DirCreate(otherRoot "\backup-20251201093000")
+FileSetTime(DateAdd(A_Now, -4, "Days"), otherRoot "\backup-20251201093000", "M", "D")
+Check('...a root not named VoiceKit-fixtures is refused: "", nothing pruned, nothing made',
+    VkFixtureDir("x", otherRoot) = "" && DirExist(otherRoot "\backup-20251201093000")
+    && !FileExist(otherRoot "\x-*") && VkFixtureDir("x", box "\new-root") = "" && !DirExist(box "\new-root")
+    && VkFixtureDir("x", fxRoot "\..") = "" && VkFixtureDir("x", box "\My-VoiceKit-fixtures") = "")
+fx4 := VkFixtureDir("x", fxRoot "\")
+Check("...a trailing backslash on its own root is fine", RegExMatch(fx4, "\\VoiceKit-fixtures\\x-\d{14}(-\d+)?$"), fx4)
+noticeBase := "ZzCommonNotice"
+Put(VkNoticePidFile(noticeBase), DllCall("GetCurrentProcessId", "UInt") "|vk common selftest no such title")
+Check("VkNoticeClose: our own pid but no window with that title closes nothing", !VkNoticeClose(noticeBase))
+Check("...and consumes the pid file", !FileExist(VkNoticePidFile(noticeBase)))
+Put(VkNoticePidFile(noticeBase), "0|x")
+Check("...a junk pid file closes nothing", !VkNoticeClose(noticeBase) && !FileExist(VkNoticePidFile(noticeBase)))
+Check("...no pid file: nothing to do", !VkNoticeClose(noticeBase))
+Check("the pid file's name keeps only [A-Za-z0-9_-] of the base",
+    VkNoticePidFile("Zz Mod/1") = A_Temp "\voicekit-notice-ZzMod1.pid")
+
 ; The shim, loaded the way run_automation loads it (/include ahead of the
 ; macro), into a child that includes a SANDBOX copy of _Common.ahk (so an
 ; error that slipped past the shim would log to box\logs, never the real
@@ -743,6 +878,62 @@ Check("shim: only the UNHANDLED error is logged",
     InStr(hLogTxt, '"kind":"error"') && InStr(hLogTxt, '"extra":"second"') && !InStr(hLogTxt, '"extra":"first"'),
     hLogTxt)
 Check("shim: errors.log still untouched", !FileExist(box "\logs\errors.log"))
+
+; Under the test shim VkAlert and VkFinish are MsgBoxes the shim logs and
+; answers (its default button) -- and VkFinish then ends the run with its
+; exit code, nothing after it running. Nothing goes to the run folder's
+; alerts.txt there (the dialogs are in the shim's log already).
+finChild := box "\macros\FinishChild.ahk"
+finLog := box "\finish-log.txt"
+finOut := box "\finish-out.txt"
+finTab := box "\finish-table.txt"
+DirCreate(box "\finrun")
+finOpts := ""
+for row in alertTable
+    finOpts .= (A_Index > 1 ? ", " : "") '"' row[1] '"'
+Put(finChild, JoinList([
+    '#Requires AutoHotkey v2.0',
+    '#SingleInstance Off',
+    '#Include "%A_ScriptDir%\..\lib\_Common.ahk"',
+    't := ""',
+    'for o in [' finOpts ']',
+    '    t .= o "=" VkAlert("Zz table", "Zz Table", o) "|"',
+    'FileAppend(t, A_Args[2], "UTF-8")',
+    'a := VkAlert("Smith totals", "Zz Alert", "YesNo")',
+    'VkStatus("Page 2 of 2")',
+    'FileAppend("alert=" a "|", A_Args[1], "UTF-8")',
+    'try {',
+    '    VkFinish("Zebra Holdings done", "Zz Finish", "Iconi", 7)',
+    '} finally',
+    '    FileAppend("finally ran", A_Args[1], "UTF-8")',
+    'FileAppend("not reached", A_Args[1], "UTF-8")'], "`n") "`n")
+shimSawDialog := ""
+ShimEnv(finChild, finLog)
+EnvSet("VOICEKIT_RESULT_FILE", box "\finrun\result.txt")
+SetTimer(ShimWatch, 50)
+SetTimer(ShimKill, -20000)
+finExit := RunWait('"' A_AhkPath '" /ErrorStdOut /include "' A_ScriptDir '\..\lib\TestShim.ahk" "'
+    . finChild '" "' finOut '" "' finTab '"', , "Hide", &shimPid)
+SetTimer(ShimWatch, 0)
+SetTimer(ShimKill, 0)
+ShimEnvClear()
+fGot := FileExist(finOut) ? FileRead(finOut, "UTF-8") : ""
+fLog := FileExist(finLog) ? FileRead(finLog, "UTF-8") : ""
+Check("shim: VkAlert is a logged MsgBox answering its default", fGot == "alert=Yes|"
+    && InStr(fLog, '"text":"Smith totals","title":"Zz Alert"'), fGot " / " fLog)
+fTab := FileExist(finTab) ? FileRead(finTab, "UTF-8") : ""
+Check("shim: VkAlert answers the same table as an MCP run does", fTab == alertWant, fTab)
+Check("shim: VkFinish is a logged MsgBox, then the run ends with its exit code",
+    finExit = 7 && InStr(fLog, '"text":"Zebra Holdings done","title":"Zz Finish"') && !InStr(fGot, "not reached"),
+    finExit " / " fGot)
+; What VkFinish's comment tells authors (call it last, outside any try): the
+; finally around it does not run. If this ever changes, so must the comment.
+Check("shim: ...and a finally around VkFinish does not run (ExitApp does not unwind)",
+    !InStr(fGot, "finally ran"), fGot)
+Check("shim: ...with no dialog on screen", shimSawDialog = "", shimSawDialog)
+Check("shim: VkStatus still writes the run's status.txt; no alerts.txt under test",
+    FileExist(box "\finrun\status.txt") && InStr(FileRead(box "\finrun\status.txt", "UTF-8"), "|Page 2 of 2")
+    && !FileExist(box "\finrun\alerts.txt"))
 
 try DirDelete(box, true)
 TestEnd()

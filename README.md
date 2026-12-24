@@ -20,7 +20,7 @@ Either way a **welcome window** opens: it turns on Voice Access for you, sets Vo
 - **Updating:** install again the same way. Your automations, snippets, hotkeys and settings are kept. If you (or Claude) changed Split Pages or Sort Files, the update puts in the new version but keeps yours as its previous version (in `logs\macro-backups`), so it can be put back; if your copy can't be kept, the update stops before replacing anything.
 - **Uninstalling:** Settings → Apps → Installed apps → VoiceKit → Uninstall (or double-click `Uninstall.bat` in the VoiceKit folder). It asks before deleting anything you made.
 - **Was sent a zip?** Extract `VoiceKit-Setup.zip` ([download](https://github.com/gjo603/VoiceKit/releases/latest/download/VoiceKit-Setup.zip)) and double-click `Install-VoiceKit.cmd` inside.
-- **Want Claude to build automations for you?** After installing, double-click `mcp\Setup-MCP.bat` in the VoiceKit folder (right-click the tray icon → Open VoiceKit Folder). See "Create automations with Claude" below.
+- **Want Claude to build automations for you?** After installing, say "open voice kit" and click **Connect Claude** (or right-click the tray icon → Connect Claude), then **Connect**. See "Create automations with Claude" below.
 
 <details>
 <summary>Running from the source folder instead (developers)</summary>
@@ -214,14 +214,25 @@ writing the exact same files the GUI does. Claude can also **trigger** them:
 `run_automation` is the MCP equivalent of you saying "open \<name\>" (including
 "loop \<name\>" for repeat runs), and `press_hotkey` fires an always-on hotkey
 module. It's an add-on, not a
-replacement: recording and New Automation still work unchanged. Setup, the tool
-list, and the security model are in **`mcp\README.md`** (needs Python 3.10+).
-Every script it generates is load-checked before it's kept.
+replacement: recording and New Automation still work unchanged. Every script it
+generates is load-checked before it's kept.
+
+**Connecting it — no config file to edit.** Open the home window ("open voice
+kit") and click **Connect Claude** (also in the tray icon's menu). The window
+shows whether the VoiceKit server, Claude Desktop and Claude Code are ready
+and connected; click **Connect**, and it sets the server up the first time
+(it needs Python 3.10 or newer — **Install Python** appears if it's missing)
+and connects both Claude apps. **Test Connection** checks that Claude can
+start it, **Disconnect** takes VoiceKit out of Claude again, and the same
+window holds the privacy and wait settings. If Claude Desktop was open, quit it
+from its tray icon and open it again. The details — doing it by hand, the tool
+list, and the security model — are in **`mcp\README.md`**.
 
 **Privacy.** With masking on (the default), file and folder names inside your
 user folder reach Claude as tokens (`<dir#1c2e>`), and so do names under a
 Documents / Desktop / Downloads that Windows keeps outside it and under any
-folder you list in `logs\settings.ini` `[Privacy] MaskRoots`. Names in other
+folder you list under *Also hide names inside these folders* in Connect
+Claude (`[Privacy] MaskRoots` in `logs\settings.ini`). Names in other
 folders are not masked. A folder written literally into a workflow step is step text: it shows
 in the run history and to Claude exactly as written unless one of those rules
 covers it — so write `D:\Clients\{{Client}}`, not `D:\Clients\Zebra Holdings`.

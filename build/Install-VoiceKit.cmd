@@ -47,6 +47,11 @@ for %%N in (SplitPages SortFiles) do if exist "%TARGET%\macros\%%N.ahk" if exist
 )
 if defined KEEPFAIL goto :keepfail
 
+rem Whether this upgrade changes the Claude connection's own code (the
+rem server a running Claude Desktop has loaded), for the restart advice below.
+set "MCPNEW="
+if exist "%TARGET%\mcp\.venv\Scripts\python.exe" for %%F in ("%SRC%\mcp\*.py") do fc /b "%%~fF" "%TARGET%\mcp\%%~nxF" >nul 2>&1 || set "MCPNEW=1"
+
 rem Additive copy (keeps any automations the user already made); never copies
 rem this installer or the legacy Setup.bat into the install.
 rem USER STATE: the snippet file, the hotkey include manifest and the
@@ -89,6 +94,73 @@ reg add "%UKEY%" /v NoModify /t REG_DWORD /d 1 /f >nul 2>&1
 reg add "%UKEY%" /v NoRepair /t REG_DWORD /d 1 /f >nul 2>&1
 :registered
 
+rem The Claude connection (mcp\.venv, made by Setup-MCP.bat) has its own
+rem Python packages and is never shipped. When this copy already has one,
+rem the upgraded server may need newer packages, so bring them to the
+rem tested set with Setup-MCP.bat's own pip line, and when that fails (no
+rem ready-made package of a pinned version for this Python), once more
+rem without the pins, as Setup-MCP.bat does. Logged and never fatal:
+rem VoiceKit itself doesn't use them. It takes Setup-MCP.bat's lock, so it
+rem never runs while a setup of this copy is changing the same packages.
+if not exist "%TARGET%\mcp\.venv\Scripts\python.exe" goto :mcpdone
+if not exist "%TARGET%\logs" mkdir "%TARGET%\logs" 2>nul
+set "MLOG=%TARGET%\logs\mcp-setup.log"
+rem The lock and its two PowerShell lines are Setup-MCP.bat's (:takelock):
+rem a lock whose setup has ended is taken over, a live one never is.
+set "LOCK=%TARGET%\logs\mcp-setup.lock"
+mkdir "%LOCK%" >nul 2>nul
+if not errorlevel 1 goto :mcpownlock
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$l = $env:LOCK; if (-not (Test-Path -LiteralPath $l)) { exit 0 }; $t = $null; try { $t = [IO.File]::ReadAllText((Join-Path $l 'owner')) } catch { }; $live = $true; if ($t) { $w = $t.Trim() -split ' '; try { $p = Get-Process -Id ([int]$w[0]) -ErrorAction Stop; try { $live = ($p.StartTime.ToUniversalTime().Ticks -eq [long]$w[1]) } catch { } } catch { $live = $false } } else { try { $live = ((Get-Date) - (Get-Item -LiteralPath $l).LastWriteTime).TotalMinutes -lt 25 } catch { $live = $false } }; if ($live) { exit 1 }; try { $c = (Get-Item -LiteralPath $l).CreationTimeUtc.Ticks; $g = $l + '.stale-' + $PID; Rename-Item -LiteralPath $l -NewName (Split-Path $g -Leaf) -ErrorAction Stop } catch { exit 1 }; if ((Get-Item -LiteralPath $g).CreationTimeUtc.Ticks -ne $c) { try { Rename-Item -LiteralPath $g -NewName (Split-Path $l -Leaf) -ErrorAction Stop } catch { }; exit 1 }; Remove-Item -LiteralPath $g -Recurse -Force -ErrorAction SilentlyContinue; exit 0" >nul 2>nul
+if errorlevel 1 goto :mcpbusy
+mkdir "%LOCK%" >nul 2>nul
+if errorlevel 1 goto :mcpbusy
+:mcpownlock
+powershell -NoProfile -ExecutionPolicy Bypass -Command "try { $o = (Get-CimInstance Win32_Process -Filter ('ProcessId=' + $PID)).ParentProcessId; $s = (Get-Process -Id $o).StartTime.ToUniversalTime().Ticks; [IO.File]::WriteAllText((Join-Path $env:LOCK 'owner'), ([string]$o + ' ' + $s)) } catch { }" >nul 2>nul
+echo   Updating the Claude connection...
+pushd "%TARGET%\mcp"
+"%TARGET%\mcp\.venv\Scripts\python.exe" -m pip install --upgrade --disable-pip-version-check --no-input -r requirements.txt -c constraints.txt >"%MLOG%" 2>&1 <nul
+set "PIPRC=%ERRORLEVEL%"
+if "%PIPRC%"=="0" goto :mcppip
+findstr /i /c:"WinError 5]" /c:"WinError 32]" /c:"being used by another process" /c:"Access is denied" "%MLOG%" >nul 2>nul
+if not errorlevel 1 goto :mcppip
+echo The tested versions couldn't be installed - trying again without constraints.txt.>>"%MLOG%"
+"%TARGET%\mcp\.venv\Scripts\python.exe" -m pip install --upgrade --disable-pip-version-check --no-input -r requirements.txt >>"%MLOG%" 2>&1 <nul
+set "PIPRC=%ERRORLEVEL%"
+:mcppip
+rem Claude Desktop needs a restart only when it is running VoiceKit's
+rem server from this copy (a running server keeps the old code and packages).
+set "DRESTART="
+if not "%PIPRC%"=="0" goto :mcpstatus_done
+rem Exit 0 = Claude Desktop is connected to this copy and running.
+"%TARGET%\mcp\.venv\Scripts\python.exe" connect_claude.py --status --needs-restart >nul 2>nul <nul
+if not errorlevel 1 set "DRESTART=1"
+:mcpstatus_done
+popd
+rmdir /s /q "%LOCK%" >nul 2>nul
+if "%PIPRC%"=="0" goto :mcpok
+findstr /i /c:"WinError 5]" /c:"WinError 32]" /c:"being used by another process" /c:"Access is denied" "%MLOG%" >nul 2>nul
+if errorlevel 1 goto :mcpfail
+echo   The Claude connection couldn't be updated: Claude Desktop (or another
+echo   program) is holding its files. Quit Claude Desktop from its tray icon,
+echo   then open VoiceKit and click Connect Claude to finish the update.
+goto :mcpdone
+:mcpfail
+echo   The Claude connection couldn't be updated (the details are in
+echo   logs\mcp-setup.log). Open VoiceKit and click Connect Claude to repair it.
+goto :mcpdone
+:mcpbusy
+echo   The Claude connection is being set up right now, so it wasn't updated.
+echo   When that is done, open VoiceKit and click Connect Claude.
+goto :mcpdone
+:mcpok
+set "PKGNEW="
+findstr /c:"Successfully installed" "%MLOG%" >nul 2>nul
+if not errorlevel 1 set "PKGNEW=1"
+if defined PKGNEW echo   Updated the Claude connection's packages.
+if not defined PKGNEW if not defined MCPNEW goto :mcpdone
+if defined DRESTART echo   Restart Claude Desktop (quit it from its tray icon, then open it) to load the updated VoiceKit tools.
+:mcpdone
+
 if defined VK_NOLAUNCH goto :nolaunch
 
 rem Start through the launcher, never VoiceKit.ahk directly: it load-checks
@@ -99,6 +171,9 @@ start "" "%TARGET%\AutoHotkey64.exe" "%TARGET%\VoiceKitLauncher.ahk"
 echo.
 echo   Done. A welcome window is opening - it walks you through the rest.
 echo   No voice yet? Double-click the green "H" icon near the clock.
+echo.
+echo   To let Claude build and run automations for you: open VoiceKit
+echo   (say "open voice kit") and click Connect Claude.
 echo.
 exit /b 0
 

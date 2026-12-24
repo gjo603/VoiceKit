@@ -1,0 +1,22 @@
+# The tested versions of what the server's behaviour depends on.
+# Setup-MCP.bat and the installer's refresh install requirements.txt with
+# "-c constraints.txt"; when that fails (a pin has no ready-made package for
+# this Python or this PC), they install again without this file and take the
+# newest versions requirements.txt admits.
+#
+# Only these are pinned: everything else (cryptography, rpds-py, PyYAML, ...)
+# is left to pip, because an exact pin of a compiled package breaks setup on
+# a Python or a processor it has no ready-made package for.
+# fastmcp, fastmcp-slim, mcp, openpyxl and et-xmlfile are pure Python.
+# pydantic pins its compiled pydantic-core exactly, so both are pinned only
+# up to the newest Python they have packages for.
+# A pin limits a package only when something needs it; it installs nothing.
+# Move a pin only after the conformance suite passes on the new version.
+
+fastmcp==3.4.4
+fastmcp-slim==3.4.4
+mcp==1.28.1
+pydantic==2.13.4; python_version < "3.15"
+pydantic-core==2.46.4; python_version < "3.15"
+openpyxl==3.1.5
+et-xmlfile==2.0.0

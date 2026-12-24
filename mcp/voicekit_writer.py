@@ -12,6 +12,7 @@ the docstrings); the conformance test is what enforces that.
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import csv
 import functools
@@ -27,7 +28,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import privacy
@@ -48,6 +49,10 @@ def _default_ahk_exe() -> str:
 
 
 AHK_EXE = os.environ.get("VOICEKIT_AHK") or _default_ahk_exe()
+# Process creation flag: a console program (PowerShell, taskkill, git) started
+# by this server gets no console window. Defined up here because the version
+# lookup runs git at import.
+_CREATE_NO_WINDOW = 0x08000000
 # (Path accessors that derive from REPO_ROOT live with the health helpers
 # below and are functions, not constants, so tests can retarget REPO_ROOT.)
 VOICE_MACROS = Path(os.environ.get(
@@ -529,11 +534,36 @@ def _ps_quote(s: str) -> str:
     return "'" + str(s).replace("'", "''") + "'"
 
 
-def _run_powershell(command: str, check: bool = True) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        ["powershell", "-NoProfile", "-NonInteractive", "-Command", command],
-        capture_output=True, text=True, check=check,
-    )
+# How long one PowerShell helper call (a Start Menu shortcut) may take. A
+# normal one finishes in about a second; an antivirus prompt or a stuck COM
+# call would otherwise block the tool call forever.
+POWERSHELL_TIMEOUT_S = 30
+
+
+def _run_powershell(command: str, check: bool = True, what: str = "A PowerShell command",
+                    timeout_s: float = POWERSHELL_TIMEOUT_S) -> subprocess.CompletedProcess:
+    """Run one PowerShell command hidden, bounded, with no stdin (the server's
+    own stdin is the MCP protocol pipe). A failure raises VoiceKitError in
+    plain words — `what` names the job — with the tail of PowerShell's
+    error output; with check=False only a timeout or a missing PowerShell
+    raises."""
+    try:
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", command],
+            capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL,
+            timeout=timeout_s, creationflags=_CREATE_NO_WINDOW,
+        )
+    except subprocess.TimeoutExpired:
+        raise VoiceKitError(f"{what} didn't finish within {timeout_s:g} s, so it was stopped "
+                            f"(an antivirus prompt or a busy PC can hold PowerShell up). "
+                            f"Try again in a moment.") from None
+    except OSError as e:
+        raise VoiceKitError(f"{what} couldn't start PowerShell: {e.strerror or e}.") from None
+    if check and r.returncode != 0:
+        tail = " ".join((r.stderr or r.stdout or "").split())[-300:]
+        raise VoiceKitError(f"{what} failed (PowerShell exit code {r.returncode})"
+                            + (f": {tail}" if tail else "."))
+    return r
 
 
 def make_shortcut(link: str, ahk_file: str, workdir: str | None = None,
@@ -555,7 +585,37 @@ def make_shortcut(link: str, ahk_file: str, workdir: str | None = None,
         f"$s.WorkingDirectory={_ps_quote(workdir)};"
         "$s.Save()"
     )
-    _run_powershell(cmd)
+    _run_powershell(cmd, what=f"Creating the Start Menu shortcut '{Path(link).name}'")
+
+
+@contextlib.contextmanager
+def _undo_unless_finished(snap: "_FileSnapshot | None", *links, replaced: bool = False):
+    """Around the steps of a create that come AFTER its files were written
+    (the Start Menu shortcuts): if one of them fails, the shortcuts this
+    call made are removed and the written files go back to their previous
+    bytes (or away, if they are new), so a retry doesn't meet 'already
+    exists' for a half-made automation. The error then says so, so a caller
+    never takes the automation (or its new version) for saved with only a
+    shortcut missing; a cancellation is re-raised as it is."""
+    existed = [(Path(p), Path(p).exists()) for p in links]
+    try:
+        yield
+    except BaseException as e:
+        for p, was in existed:
+            if not was:
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        if snap is not None:
+            snap.restore()
+        if not isinstance(e, Exception):
+            raise
+        # replaced: the call was replacing an existing automation (only
+        # create_workflow can), whose previous files are back now.
+        undone = (" The previous version was put back, so nothing changed." if replaced else
+                  " Nothing was kept: the files this call wrote were removed again.")
+        raise VoiceKitError(str(e).rstrip() + undone) from e
 
 
 def make_loop_shortcut(base: str, disp: str) -> str:
@@ -581,7 +641,8 @@ def _kill_tree(pid: int) -> None:
     """Kill a process and every child it started (taskkill /T), quietly."""
     try:
         subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)],
-                       capture_output=True, timeout=15)
+                       capture_output=True, timeout=15, stdin=subprocess.DEVNULL,
+                       creationflags=_CREATE_NO_WINDOW)
     except (OSError, subprocess.SubprocessError):
         pass
 
@@ -714,10 +775,15 @@ def validate_ahk(path: str, timeout_s: float | None = None,
         args += ["/include", str(inc)]
     try:
         proc = subprocess.Popen(
-            args + ["/validate", path],
+            args + ["/validate", path], stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             encoding="utf-8", errors="replace")
     except OSError as e:
+        # No interpreter is not a broken script: raise, so no caller reports
+        # it as "that snippet would break Snippets.ahk". Every write caller
+        # restores the previous bytes on an exception.
+        if isinstance(e, FileNotFoundError) or not os.path.isfile(AHK_EXE):
+            raise VoiceKitError(_ahk_missing_note()) from None
         return False, f"Couldn't run the load check for {path}: {e}"
     try:
         out, err = proc.communicate(timeout=timeout_s)
@@ -765,6 +831,8 @@ class _FileSnapshot:
 
     def __init__(self, *paths: Path):
         self.saved = [(p, p.read_bytes() if p.exists() else None) for p in paths]
+        self.banked: dict = {}          # the reply fields of a bank before the swap
+        self.unbank_steps: list = []    # how to take that bank back (_unbank)
 
     def prev(self, path: Path) -> bytes | None:
         return next((raw for p, raw in self.saved if p == path), None)
@@ -832,7 +900,7 @@ def _check_copy(target: Path) -> Path:
 
 def _swap_validated(target: Path, text: str, fail_msg: str,
                     provided: frozenset | None = None, against: str | None = None,
-                    read_tool: str = "") -> _FileSnapshot:
+                    read_tool: str = "", hint=None, bank=None) -> _FileSnapshot:
     """The live-edit write (Karbon File feedback item 6): never let a press
     load a half-written or not-yet-checked file. _write_validated writes the
     TARGET first and load-checks it in place (up to VALIDATE_TIMEOUT_S), so a
@@ -852,9 +920,15 @@ def _swap_validated(target: Path, text: str, fail_msg: str,
     Returns the same snapshot _write_validated does (the target's previous
     bytes — taken at that final read), so banking and _undo_if_parked work
     exactly as before. A load check that raises (timeout handling aside, a
-    missing AutoHotkey) leaves the target untouched and re-raises."""
+    missing AutoHotkey) leaves the target untouched and re-raises.
+
+    `hint`, when given, is called with AutoHotkey's error text after a failed
+    load check; a sentence it returns is added to the failure.
+
+    `bank` (see _swap_validated_all) keeps the bytes about to be replaced
+    as a saved version before the rename."""
     return _swap_validated_all([(target, text, fail_msg)], provided=provided,
-                               against=against, read_tool=read_tool)
+                               against=against, read_tool=read_tool, hint=hint, bank=bank)
 
 
 def _replace_retrying(tmp: Path, target: Path) -> None:
@@ -875,7 +949,8 @@ def _replace_retrying(tmp: Path, target: Path) -> None:
 
 
 def _swap_validated_all(items: list, provided: frozenset | None = None, also: tuple = (),
-                        against: str | None = None, read_tool: str = "") -> _FileSnapshot:
+                        against: str | None = None, read_tool: str = "",
+                        hint=None, bank=None) -> _FileSnapshot:
     """_swap_validated for several files written together (a create replace:
     launcher + body, steps file + stub). `items` is [(target, text,
     fail_msg)] — fail_msg None for a file that isn't AutoHotkey (not checked,
@@ -883,7 +958,15 @@ def _swap_validated_all(items: list, provided: frozenset | None = None, also: tu
     check passes BEFORE the first rename; the renames then run in order, and
     if one fails the files already moved get their previous bytes back.
     `also` names extra files to snapshot (ones the caller may delete next);
-    `against` applies to the first item."""
+    `against` and `hint` (see _swap_validated) apply to the first item.
+
+    `bank(snap)` (_banker) keeps what is about to be replaced as a saved
+    version, after the checks and BEFORE the first rename, and returns the
+    reply fields (snap.banked). A bank that fails refuses the change with
+    nothing changed: banking after the rename lost the old code when the
+    store failed, while the tool reported an error for a change that was
+    live (review 2026-12-23). A swap refused after a bank is harmless (the
+    same content is kept once)."""
     copies: list[Path] = []
     try:
         for target, text, _msg in items:
@@ -896,8 +979,15 @@ def _swap_validated_all(items: list, provided: frozenset | None = None, also: tu
             if not ok:
                 # Explained while the copy is on disk (the hint reads the
                 # failing line from the file the error names), then renamed back.
+                extra = ""
+                if hint is not None and target == items[0][0]:
+                    try:
+                        extra = hint(err) or ""
+                    except Exception:
+                        extra = ""
                 raise VoiceKitError(_unswap_paths(
-                    f"{msg}\n{_explain_ahk_error(err, script=tmp)}", tmp, target))
+                    f"{msg}\n{_explain_ahk_error(err, script=tmp)}"
+                    + (f"\n{extra}" if extra else ""), tmp, target))
         snap = _FileSnapshot(*[t for t, _x, _m in items], *also)
         if against is not None:
             target = items[0][0]
@@ -908,6 +998,16 @@ def _swap_validated_all(items: list, provided: frozenset | None = None, also: tu
                     f"— someone else edited it. Nothing was changed. Read it again"
                     f"{f' ({read_tool})' if read_tool else ''}, then redo your change against "
                     f"what's there now.")
+        if bank is not None:
+            try:
+                snap.banked = bank(snap) or {}
+            except (OSError, VoiceKitError) as e:
+                _unbank(snap)
+                why = e.strerror if isinstance(e, OSError) and e.strerror else \
+                    ("a file is in the way" if isinstance(e, OSError) else str(e))
+                raise VoiceKitError(
+                    f"The change loads, but the version it would replace couldn't be saved "
+                    f"first ({why}), so nothing changed.") from None
         done: list[Path] = []
         try:
             for (target, _t, _m), tmp in zip(items, copies):
@@ -923,6 +1023,7 @@ def _swap_validated_all(items: list, provided: frozenset | None = None, also: tu
                         p.write_bytes(raw)
                 except OSError:
                     pass
+            _unbank(snap)              # nothing changed: no version of it either
             raise
         return snap
     finally:
@@ -1163,7 +1264,7 @@ def _is_ahk_builtin(name: str) -> bool:
                 hit = bool(m)
                 if m and m.group(1) == "Class":
                     _BUILTIN_PROBE_CLASSES.add(lk)
-        except OSError:
+        except (OSError, VoiceKitError):     # VoiceKitError: no interpreter to ask
             hit = False
         _BUILTIN_PROBE_CACHE[lk] = hit
     return _BUILTIN_PROBE_CACHE[lk]
@@ -1363,16 +1464,68 @@ def _explain_ahk_error(text: str, code: str | None = None, script: Path | str | 
             hints.append(
                 "Hint: 'base' is every object's prototype in AutoHotkey v2, not a property "
                 "you can name — it only accepts an object. Rename the field (e.g. baseName).")
+
+    # (6) '??' after something that isn't a plain variable. Measured
+    # 2026-12-23 on 2.0.26: `m["a"] ?? 0` and `o.p ?? 0` fail to load with
+    # '==> Syntax error.' and 'Specifically: ?? 0'.
+    if re.search(r"==> Syntax error\.\s*Specifically:\s*\?\?", text):
+        hints.append(
+            "Hint: in AutoHotkey 2.0 the left side of ?? must be a plain variable. For an "
+            "item or a property write m.Has(\"a\") ? m[\"a\"] : 0, or "
+            "o.HasOwnProp(\"p\") ? o.p : 0.")
+
+    # (7) A local that hides the function the same line calls (run time:
+    # 'This local variable has not been assigned a value.' with the name as
+    # Extra, measured 2026-12-23 for `s := S(v)` and `gui := Gui()` inside a
+    # function). _lint_warnings says the same about saved code.
+    lv = re.search(r"UNCAUGHT \w+: This local variable has not been assigned a value\..*?"
+                   r"\((\w+)\) — snippet line (\d+)", text, re.S) if snippet else None
+    if lv:
+        name, n = lv.group(1), int(lv.group(2))
+        lines = code.splitlines()
+        bare = _STR_LIT_RE.sub('""', lines[n - 1] if 0 < n <= len(lines) else "")
+        called = re.search(rf"(?i)(?<![\w.%]){re.escape(name)}\s*\(", bare)
+        if called and (name.lower() in AHK_BUILTINS
+                       or _name_origin(name, script, prelude_lines, snippet)):
+            hints.append(
+                f"Hint: {name} is assigned in that function, so there it is a local variable, "
+                f"and {called.group(0).rstrip('( ')}(...) calls that variable instead of the "
+                f"function or class of that name (names ignore case). Rename the variable, "
+                f"e.g. {name}Val.")
     if not hints:
         return text
     return text.rstrip() + "\n" + "\n".join(hints)
 
 
-def _cim_processes(where: str = "") -> list:
+class _FailedScan(list):
+    """What a process scan returns when the query itself failed (a timeout, a
+    PowerShell error, output that isn't JSON): an empty list, so a caller that
+    only displays rows shows nothing, that still SAYS it failed — a caller
+    that decides on the answer must not read "nothing matched" into it."""
+    failed = True
+
+
+def _scan_failed(rows) -> bool:
+    return bool(getattr(rows, "failed", False))
+
+
+# A process scan normally takes about a second. A caller that DECIDES on it
+# (launch the Studio over a session? refuse a second loop?) waits this long
+# before calling it unknown; a display caller uses the shorter bound below.
+_SCAN_DECIDE_TIMEOUT_S = 30
+
+
+def _scan_display_timeout() -> int:
+    return min(30, max(5, max_wait_s() // 3))
+
+
+def _cim_processes(where: str = "", timeout_s: float | None = None) -> list:
     """Running processes from ONE Win32_Process query (PowerShell CIM):
     [{pid, ppid, name, cmd, started}], optionally narrowed by a WQL `where`
     (e.g. "Name = 'AutoHotkey64.exe'"). `started` is yyyyMMddHHmmss ("" when
-    Windows didn't say). [] when the query itself fails.
+    Windows didn't say). A _FailedScan (empty, .failed) when the query itself
+    fails, so "failed" and "nothing matched" can be told apart. timeout_s:
+    None = the display bound (_scan_display_timeout).
 
     The one process-listing mechanism in this module: _ahk_processes,
     _python_processes and list_processes are filters over it. There used to
@@ -1392,29 +1545,44 @@ def _cim_processes(where: str = "") -> list:
         "ConvertTo-Json -InputObject @($list) -Compress"
     )
     try:
+        # Normally about a second. The display bound sits well inside
+        # max_wait_s(): those callers (list_processes, health) wrap other
+        # work around it.
         r = subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", cmd],
-            capture_output=True, timeout=30, stdin=subprocess.DEVNULL,
-            creationflags=_CREATE_NO_WINDOW)
+            capture_output=True, timeout=timeout_s or _scan_display_timeout(),
+            stdin=subprocess.DEVNULL, creationflags=_CREATE_NO_WINDOW)
+        if r.returncode != 0:
+            return _FailedScan()
         rows = json.loads((r.stdout or b"").decode("utf-8-sig", "replace") or "[]")
     except (ValueError, OSError, subprocess.SubprocessError):
-        return []
+        return _FailedScan()
     out = []
     for row in rows if isinstance(rows, list) else [rows]:
         if isinstance(row, dict):     # @($null) serializes as [null] when nothing matched
             out.append({"pid": _as_int(row.get("pid")), "ppid": _as_int(row.get("ppid")),
                         "name": str(row.get("name") or ""), "cmd": str(row.get("cmd") or ""),
                         "started": str(row.get("started") or "")})
-    return out
+    # Leave out the scan itself (this server's PowerShell child running this
+    # query) and what it started (its console host): a caller can do nothing
+    # with them, and the query's command line is long.
+    me = os.getpid()
+    scans = {r["pid"] for r in out
+             if r["ppid"] == me and "Get-CimInstance Win32_Process" in r["cmd"]}
+    return [r for r in out if r["pid"] not in scans and r["ppid"] not in scans]
 
 
-def _ahk_processes() -> list:
+def _ahk_processes(timeout_s: float = _SCAN_DECIDE_TIMEOUT_S) -> list:
     """Every process running OUR interpreter (basename of AHK_EXE — honors
     the VOICEKIT_AHK override, e.g. a UIA build): [{pid, cmd, started}];
-    callers filter these rows in Python. `started` is yyyyMMddHHmmss."""
+    callers filter these rows in Python. `started` is yyyyMMddHHmmss. A
+    _FailedScan when the query failed (see _scan_failed). Its callers mostly
+    decide on the answer, so the default bound is the long one."""
     exe = os.path.basename(AHK_EXE).replace("'", "''")
-    return [{"pid": r["pid"], "cmd": r["cmd"], "started": r["started"]}
-            for r in _cim_processes("Name = '" + exe + "'")]
+    rows = _cim_processes("Name = '" + exe + "'", timeout_s)
+    if _scan_failed(rows):
+        return rows
+    return [{"pid": r["pid"], "cmd": r["cmd"], "started": r["started"]} for r in rows]
 
 
 def _script_matches(cmd: str, script_name: str, anchored: bool = True) -> bool:
@@ -1429,11 +1597,17 @@ def _script_matches(cmd: str, script_name: str, anchored: bool = True) -> bool:
     return needle in cmd.lower()
 
 
-def _ahk_script_running(script_name: str, anchored: bool = True) -> bool:
-    """True if our interpreter is running `script_name` (see _script_matches).
-    anchored=False is for callers where a false "running" is the SAFE
-    mistake (refusing to relaunch a Studio that may hold unsaved work)."""
-    return any(_script_matches(p["cmd"], script_name, anchored) for p in _ahk_processes())
+def _ahk_script_running(script_name: str, anchored: bool = True,
+                        timeout_s: float | None = None) -> bool | None:
+    """True if our interpreter is running `script_name` (see _script_matches),
+    False if it isn't, None when the process scan failed — the caller picks
+    the safe answer for its decision. anchored=False is for callers where a
+    false "running" is the SAFE mistake (refusing to relaunch a Studio that
+    may hold unsaved work). timeout_s: None = the long, deciding bound."""
+    procs = _ahk_processes(timeout_s) if timeout_s else _ahk_processes()
+    if _scan_failed(procs):
+        return None
+    return any(_script_matches(p["cmd"], script_name, anchored) for p in procs)
 
 
 # --- Liveness of one pid, without spawning anything -------------------------
@@ -1553,14 +1727,42 @@ def _await_master_after_restart(timeout_s: float = 6.0) -> bool | None:
     return _master_alive() is True
 
 
-def voicekit_running() -> bool:
-    """True if the resident VoiceKit master (THIS tree's) is running. The
-    status file answers almost every time; the process scan only runs when
-    it can't (see _master_alive)."""
+def voicekit_running() -> bool | None:
+    """True if the resident VoiceKit master (THIS tree's) is running, False
+    if it isn't, None when that can't be told (the status file can't answer
+    and the process scan failed — each caller treats None as the safe answer
+    for what it decides). The status file answers almost every time; the
+    process scan only runs when it can't (see _master_alive)."""
     alive = _master_alive()
     if alive is not None:
         return alive
     return _ahk_script_running("VoiceKit.ahk")
+
+
+# health() rides on every reply. When the status file can't answer (no master
+# has ever run, a master died, a stale heartbeat after sleep) the fallback
+# scan costs over a second (PowerShell CIM), so health() reuses its answer for
+# this long. Only health(): reload and launch decisions call voicekit_running.
+_HEALTH_SCAN_TTL_S = 10.0
+_HEALTH_SCAN_CACHE: dict = {}       # "scan" -> ((root, interpreter), monotonic, answer)
+
+
+def _health_running() -> bool | None:
+    """voicekit_running for health(): the same live status-file check, with the
+    process-scan fallback cached for _HEALTH_SCAN_TTL_S and bounded by the
+    short display timeout. None (not cached) when the scan failed."""
+    alive = _master_alive()
+    if alive is not None:
+        return alive
+    key = (str(REPO_ROOT), AHK_EXE)
+    hit = _HEALTH_SCAN_CACHE.get("scan")
+    now = time.monotonic()
+    if hit and hit[0] == key and now - hit[1] < _HEALTH_SCAN_TTL_S:
+        return hit[2]
+    answer = _ahk_script_running("VoiceKit.ahk", timeout_s=_scan_display_timeout())
+    if answer is not None:
+        _HEALTH_SCAN_CACHE["scan"] = (key, time.monotonic(), answer)
+    return answer
 
 
 # ---------------------------------------------------------------------------
@@ -1642,8 +1844,23 @@ def _read_text_any(path: Path) -> str:
     AutoHotkey's IniWrite creates logs\\master-status.ini as UTF-16LE with a
     BOM (measured), Notepad may save a macro as UTF-16 or ANSI, and an older
     or hand-edited file may carry no BOM at all. Line endings are left as
-    they are on disk."""
+    they are on disk. Lenient (bad bytes read as U+FFFD): for reading and
+    showing only — a path that writes the text back uses _read_text_strict."""
     return _decode_any(path.read_bytes())
+
+
+def _read_text_strict(path: Path) -> str:
+    """_read_text_any for a read-modify-write: a file whose bytes aren't
+    valid text after its BOM is refused instead of decoded, since writing the
+    decoded text back would replace those bytes with U+FFFD for good."""
+    raw = path.read_bytes()
+    try:
+        return _decode_any(raw, strict=True)
+    except UnicodeDecodeError as e:
+        raise VoiceKitError(
+            f"{path.name} has bytes that aren't valid text (at byte {e.start}), so it wasn't "
+            f"changed — rewriting it would lose them. Open it in a text editor, fix or re-save "
+            f"it as UTF-8, then try again.") from None
 
 
 def _lf(text: str) -> str:
@@ -1651,12 +1868,19 @@ def _lf(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
-def _decode_any(raw: bytes) -> str:
-    """Decode bytes the way _read_text_any reads a file."""
+def _decode_any(raw: bytes, strict: bool = False) -> str:
+    """Decode bytes the way _read_text_any reads a file. Never raises: a BOM'd
+    file with one bad byte, or a UTF-16 file read while AutoHotkey was
+    rewriting it (an odd length), decodes with U+FFFD in place of the bad
+    part — a strict decode there dropped the session instructions at start
+    and the health block on a call. strict=True raises UnicodeDecodeError
+    there instead (_read_text_strict); a file without a BOM never raises
+    (not UTF-8: ANSI)."""
+    errors = "strict" if strict else "replace"
     if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
-        return raw.decode("utf-16")
+        return raw.decode("utf-16", errors)
     if raw[:3] == b"\xef\xbb\xbf":
-        return raw.decode("utf-8-sig")
+        return raw.decode("utf-8-sig", errors)
     try:
         return raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -1856,7 +2080,7 @@ def _comment_out_include(rel: str, note: str) -> bool:
     hotkeys\\_index.ahk's own header documents ";" as the disable mechanism."""
     if not _hotkeys_index().exists():
         return False
-    text = _read_text_any(_hotkeys_index())
+    text = _read_text_strict(_hotkeys_index())      # rewritten below
     out, hit = [], False
     for line in text.splitlines():
         if "\\" + rel in line and not line.lstrip().startswith(";"):
@@ -1935,16 +2159,16 @@ def read_master_status() -> dict:
     """logs\\master-status.ini as a flat dict ("" when there is none)."""
     if not _status_ini().exists():
         return {}
-    import configparser
-    cp = configparser.RawConfigParser()   # Raw: an error message may hold a '%'
+    # The lenient IniRead-style reader: a line torn by a read during the
+    # master's rewrite costs that line, not the whole file.
     try:
-        cp.read_string(_read_text_any(_status_ini()))
-    except Exception:
+        sections = privacy.read_ini(_status_ini())[0]
+    except OSError:
         return {}
     out: dict[str, str] = {}
-    for section in cp.sections():
-        for k, v in cp.items(section):
-            out[k if section == "Master" else f"{section.lower()}_{k}"] = v
+    for section, items in sections.items():
+        for k, v in items.items():
+            out[k if section == "master" else f"{section}_{k}"] = v
     return out
 
 
@@ -1967,7 +2191,10 @@ def _age_seconds(stamp: str) -> int | None:
 # has no .git, so the version comes from a VERSION file the build stamps.
 # ---------------------------------------------------------------------------
 SERVER_STARTED_AT = datetime.now()
-_CODE_FILES = (Path(__file__).resolve(), Path(__file__).resolve().with_name("server.py"))
+# Every module of the server's own that is imported once and kept: a change to
+# any of them on disk needs a reconnect to take effect.
+_CODE_FILES = tuple(Path(__file__).resolve().with_name(n) for n in
+                    ("voicekit_writer.py", "server.py", "privacy.py", "guides.py"))
 
 
 def _mtime_ns(p: Path) -> int:
@@ -1996,7 +2223,8 @@ def read_version(root: Path | None = None) -> str:
     if "+" not in ver and (root / ".git").exists():
         try:
             r = subprocess.run(["git", "-C", str(root), "rev-parse", "--short", "HEAD"],
-                               capture_output=True, text=True, timeout=3)
+                               capture_output=True, text=True, timeout=3,
+                               stdin=subprocess.DEVNULL, creationflags=_CREATE_NO_WINDOW)
             h = (r.stdout or "").strip()
             if r.returncode == 0 and re.fullmatch(r"[0-9a-f]{4,40}", h):
                 ver += f"+{h}"
@@ -2009,8 +2237,9 @@ VERSION = read_version()
 
 
 def server_stale_files() -> list[str]:
-    """server.py / voicekit_writer.py files changed on disk since this server
-    process started — two os.stat calls, cheap enough for every response."""
+    """The server's own code files (_CODE_FILES) changed on disk since this
+    server process started — four os.stat calls, cheap enough for every
+    response."""
     return [p.name for p, t in _CODE_STAMPS.items() if _mtime_ns(p) != t]
 
 
@@ -2111,17 +2340,15 @@ NORMALIZE_EXEMPT = {
     # masking it again would make the tool pointless. It is normalized
     # (%USERPROFILE%) and, in strict mode, ID-masked by reveal itself.
     "reveal": ("text",),
-    "read_macro_source": ("source",),
-    "read_hotkey_module": ("body",),
+    # A part= read's `code` and `hits` are the file's own text, sent back
+    # as old_string (a masked path in them would be refused by _no_tokens).
+    "read_macro_source": ("source", "code", "hits"),
+    "read_hotkey_module": ("body", "code", "hits"),
     "read_workflow": ("steps",),
     "read_ai_prompt": ("prompt",),
     "read_reference": ("code",),
     # Its undo path: the old prompt, to hand back to update_ai_prompt.
     "update_ai_prompt": ("previous_prompt",),
-    # A batch edit's undo: the caller's own splices, reversed, to send back
-    # verbatim (a masked path in them would be refused by _no_tokens).
-    "edit_hotkey_module": ("undo_edits",),
-    "edit_macro": ("undo_edits",),
 }
 
 # Tool results whose listed top-level fields each hold exactly ONE path:
@@ -2139,6 +2366,63 @@ PATH_FIELDS = {
 # would only get the bare-name pass, which skips 'JD' and '40017788').
 SEGMENT_FIELDS = {
     "check_path": (("missing_part", "missing_path"),),
+}
+
+# Tool results whose fields name files OUTSIDE any path (a body's status
+# line, a dialog's text, a log line, a window title): privacy.protect masks
+# what such a field names (its text_fields — see there), and the bare-name
+# pass then masks the same name wherever else the reply shows it. Each entry
+# is (key_path, kind): key_path is a tuple of dict keys from the top of the
+# reply, "*" standing for every item of a list; kind is "status" (every file
+# name with an extension), "title" (the document part of a window title; the
+# dict's "window_exe" is read too), "uia_root" (a dump line: a Document's
+# name, the page title, through the title rule) or "dialog" (the path ends
+# at a dialog dict: in strict mode a message the script showed is sent as
+# text_chars) or "alert" (a VkAlert record: the same, always a message). A
+# new reply field that carries such text adds its key path
+# here — and a path that matches nothing masks nothing, silently:
+# test_privacy_text_fields_hit_every_reply_shape builds each reply for real.
+_DIALOG_FIELDS = (("text",), ("title",), ("default",), ("returned",))
+
+
+def _dialog_paths(*at: tuple) -> tuple:
+    return tuple((p + f, "status") for p in at for f in _DIALOG_FIELDS) + \
+        tuple((p, "dialog") for p in at)
+
+
+def _run_text_paths(*at: tuple) -> tuple:
+    """A run's text fields under each prefix in `at` (() = the top): its
+    last VkStatus line, its VkAlert records, the script's uncaught error,
+    a module step's body errors and the dialogs it showed or sits on."""
+    out: tuple = ()
+    for p in at:
+        out += tuple((p + f, "status") for f in (
+            ("uncaught_error", "message"), ("uncaught_error", "extra"),
+            ("module_errors", "*", "message"), ("module_errors", "*", "extra"),
+            ("status", "text"), ("alerts", "*", "text"), ("alerts", "*", "title")))
+        # A VkAlert / VkFinish message is a message box the script showed
+        # (on a voice run it is one): strict mode sends it the same way.
+        out += ((p + ("alerts", "*"), "alert"),)
+        out += _dialog_paths(p + ("dialogs", "*"), p + ("dialog",))
+    return out
+
+
+TEXT_FIELDS = {
+    "list_automations": ((("hotkey_modules", "*", "status", "text"), "status"),),
+    "read_module_status": ((("status", "text"), "status"),
+                           *_dialog_paths(("dialog",), ("dialogs", "*"))),
+    "list_running": ((("running", "*", "last_status", "text"), "status"),
+                     *_dialog_paths(("running", "*", "dialog"))),
+    "run_automation": _run_text_paths(()),
+    # A run record (read_job): the same fields as run_automation's reply,
+    # and a finished background test run's report. The listing (no id)
+    # carries no text: names, states and times only.
+    "read_job": _run_text_paths(()),
+    # A batch is launched the same way (its loop's status line and alerts).
+    "run_workflow_batch": _run_text_paths(()),
+    "read_log": ((("lines", "*"), "status"),),
+    "inspect_focus": ((("window_title",), "title"),),
+    "dump_uia_tree": ((("window_title",), "title"), (("root",), "uia_root")),
 }
 
 _PATH_TOKEN_RE = re.compile(r"%(USERPROFILE|TEMP|TMP)%", re.IGNORECASE)
@@ -2387,10 +2671,26 @@ def _mcp_server_processes(rows: list | None = None) -> list:
             continue                          # the venv launcher's child: folded
         kids = [k["pid"] for k in hits if k["ppid"] == r["pid"]]
         group = {r["pid"], *kids}
+        client, alive = _server_client(r["pid"], r["ppid"])
         out.append({"pids": sorted(group), "this_server": bool(group & me),
                     "started": r["started"], "command": r["cmd"],
-                    "script": script_of(r["cmd"])})
+                    "script": script_of(r["cmd"]),
+                    "client": client, "client_alive": alive})
     return out
+
+
+def _server_client(pid: int, ppid: int) -> tuple[str, bool]:
+    """(image name of the process that started a server — Claude.exe,
+    claude.exe, node.exe, ... — or "" when it is gone; whether it is still
+    running). A parent created AFTER the server is a reused pid, so not its
+    client: the server is then orphaned."""
+    img = _pid_image(ppid) if ppid else None
+    if img is None:
+        return "", False
+    p_created, c_created = _process_created(ppid), _process_created(pid)
+    if p_created and c_created and p_created > c_created:
+        return "", False
+    return os.path.basename(img) if img else "?", True
 
 
 def _client_config_files() -> list[tuple[str, Path]]:
@@ -2441,12 +2741,9 @@ def _registrations_in(client: str, path: Path) -> list:
 
 
 TOOL_PREFIX_NOTE = (
-    "Tool-name prefixes (mcp__voicekit__..., mcp__remote-devices__voicekit__..., "
-    "mcp__claude-device__lcl-voicekit-...) are added by the MCP client or a bridge between "
-    "it and this PC, not by VoiceKit: they can change when the client reconnects through a "
-    "different path. The tool names after the prefix (run_automation, server_info, ...) "
-    "are stable — if a call fails because its tool vanished, re-list the tools and retry "
-    "with the new prefix.")
+    "Tool-name prefixes (mcp__voicekit__, mcp__remote-devices__voicekit__) come from the "
+    "client or a bridge and can change on a reconnect, but the names after them are "
+    "stable — if a tool vanished, re-list the tools and retry.")
 
 
 def _client_app(label: str) -> str:
@@ -2519,42 +2816,68 @@ def server_info(connected_client: dict | None = None) -> dict:
     asking — server.py reads it from the FastMCP context; None when called
     outside a request (this module never imports fastmcp)."""
     import sys
-    stale = server_stale_files()
     servers = _mcp_server_processes()
     regs = [e for client, p in _client_config_files() if p.exists()
             for e in _registrations_in(client, p)]
     dups = _same_client_duplicates(regs)
+    # Each fact once: version, install_root and server_stale are here (so
+    # they arrive even when the health block can't be built, and the server
+    # leaves them out of this reply's 'voicekit' block); the install problems
+    # and the stale-code note ride in that block. A running server's 'script'
+    # and 'python' (the interpreter it runs under) stand for its command
+    # line; same_client_duplicates only when there is one;
+    # tool_name_prefixes (the session instructions say it too) only for a
+    # client that may reach VoiceKit through a bridge.
+    try:
+        stale = bool(server_stale_files())
+    except Exception:          # noqa: BLE001 — a courtesy flag, never a failure
+        stale = False
+
+    def interpreter(cmd: str) -> str:
+        m = re.match(r'\s*(?:"([^"]+)"|(\S+))', cmd or "")
+        return (m.group(1) or m.group(2)) if m else ""
     out = {
         "version": VERSION,
         "install_root": str(REPO_ROOT),
+        "server_stale": stale,
         "python": sys.executable,
         "ahk": AHK_EXE,
         "server_pid": os.getpid(),
         "server_started": SERVER_STARTED_AT.strftime("%Y-%m-%d %H:%M:%S"),
-        "server_stale": bool(stale),
         "connected_client": dict(connected_client) if connected_client else None,
-        "running_servers": servers,
+        "running_servers": [{**{k: v for k, v in s.items() if k != "command"},
+                             "python": interpreter(s.get("command", ""))} for s in servers],
         "registrations": regs,
-        "same_client_duplicates": dups,
-        "tool_name_prefixes": TOOL_PREFIX_NOTE,
+        "ahk_found": os.path.isfile(AHK_EXE),
     }
+    if dups:
+        out["same_client_duplicates"] = dups
+    # Hotkey modules VoiceKit doesn't load (the same check list_automations
+    # makes per module): the usual answer to "my hotkey stopped working"
+    # while the master itself is healthy.
+    unwired = unwired_modules_problem()
+    if unwired:
+        out["problems"] = [unwired]
     notes = []
-    if stale:
-        notes.append(STALE_NOTE.format(files=", ".join(stale)))
     others = [s for s in servers if not s["this_server"]]
-    if others:
-        notes.append(f"{len(others)} other server.py process(es) are running besides this "
-                     f"one. Each MCP registration starts its own server process with its own "
-                     f"copy of the tools, so a client that has VoiceKit registered twice (or "
-                     f"two clients) shows two sets of VoiceKit tool names. They act on the "
-                     f"same files; a set that looks out of date belongs to an older process "
-                     f"— reconnect it.")
+    live = [s for s in others if s.get("client_alive")]
+    orphans = [s for s in others if not s.get("client_alive")]
+    if live:
+        apps = ", ".join(sorted({s.get("client") or "?" for s in live}, key=str.lower))
+        notes.append(f"{len(live)} other server.py process(es) belong to a running client "
+                     f"({apps}) — normal: each client, and sometimes one client from a single "
+                     f"entry, starts its own copy. They act on the same files; a set of tools "
+                     f"that looks out of date belongs to an older process — reconnect it.")
+    if orphans:
+        pids = ", ".join(str(p) for s in orphans for p in s["pids"])
+        notes.append(f"{len(orphans)} other server.py process(es) have no client any more "
+                     f"(orphaned, pids {pids}) — safe to end in Task Manager.")
     if dups:
         where = "; ".join(f"{d['client']} ({d['where']}): " + " + ".join(
             f"'{n}'" for n in d["names"]) for d in dups)
         notes.append(f"VoiceKit is registered {len(regs)} times in this machine's client "
                      f"configs (see 'registrations'). The real problem is within ONE "
-                     f"client, which then loads two copies of every tool — {where}. Keep "
+                     f"client, which then shows two sets of every tool — {where}. Keep "
                      f"one entry per client (see 'same_client_duplicates'). Entries in "
                      f"different clients (Claude Code vs Claude Desktop) are normal.")
     elif len(regs) > 1:
@@ -2578,7 +2901,9 @@ def server_info(connected_client: dict | None = None) -> dict:
                          f"config this tool reads (Claude Code, Claude Desktop) — it may "
                          f"reach VoiceKit through a bridge or a remote device link, whose "
                          f"registrations aren't listed here. Its tool-name prefix is its own "
-                         f"(see 'tool_name_prefixes').")
+                         f"(see 'tool_name_prefixes'). A bridge may also drop the session "
+                         f"instructions: read_reference('instructions') returns them.")
+            out["tool_name_prefixes"] = TOOL_PREFIX_NOTE
     if not notes:
         notes.append("One VoiceKit server, registered once — nothing to untangle.")
     out["note"] = " ".join(notes)
@@ -2601,6 +2926,10 @@ def _snippet_scope_defs() -> dict:
     """What run_ahk_snippet code sees: _Common + Browser's chain +
     ExplorerSel + Out."""
     out: dict = {"out": [("Out", "function", Path("<snippet prelude>"), 0)]}
+    # The prelude's own helpers (_SnipErrText, _SnipFmt, _SnipUncaught):
+    # taken too, though no listing shows a _private name.
+    for m in re.finditer(r"(?m)^(_Snip\w+)\(", _SNIPPET_PRELUDE):
+        out.setdefault(m.group(1).lower(), [(m.group(1), "function", Path("<snippet prelude>"), 0)])
     for lib in ("_Common.ahk", "Browser.ahk", "ExplorerSel.ahk"):
         for lk, hits in ahk_defs_in_chain(REPO_ROOT / "lib" / lib).items():
             out.setdefault(lk, hits)
@@ -2637,65 +2966,45 @@ def _taken_names(cap: int = 22) -> tuple[list[str], list[str]]:
 
 
 def _instructions_text(solo: list[str], families: list[str]) -> str:
+    # Every session pays for this text, so it holds only what any call may
+    # need; the depth is in the guides read_reference serves (mcp\\guides.py).
     return "\n".join([
         "VoiceKit builds and runs AutoHotkey v2 automations (v1 syntax does not load).",
         "",
-        "Pre-included: run_ahk_snippet code gets lib\\_Common.ahk, lib\\Browser.ahk (with "
-        "lib\\UIA.ahk and lib\\Clip.ahk), lib\\ExplorerSel.ahk and Out(value); signatures: "
-        "read_reference('uia'), ('browser'). Hotkey-module "
-        "bodies (isolate=True) and create_launch_macro(ahk_body=...) macros #Include "
-        "lib\\_Common.ahk; an isolate=False module runs inside VoiceKit.ahk (its "
-        "_Common.ahk, Theme.ahk, every module). A hand-written macro "
-        "includes what its source says.",
-        "",
-        "Names you can't assign at the top level: AutoHotkey v2 keeps functions and "
-        "variables in ONE case-insensitive namespace, so `log := 1` fails to load (Log is a "
-        "built-in); inside a function any local name is fine. A load error on a taken name "
-        "says who owns it.",
+        "Code: run_ahk_snippet gets lib\\_Common.ahk, lib\\Browser.ahk (+UIA.ahk, Clip.ahk), "
+        "lib\\ExplorerSel.ahk and Out(value); module bodies and ahk_body macros #Include "
+        "lib\\_Common.ahk. Signatures: read_reference('uia'), ('browser'), ('common'); "
+        "find='UiaClick' for part of one.",
+        "Top-level names are taken (functions and variables share ONE case-insensitive "
+        "namespace: `log := 1` fails to load; locals in a function are fine):",
         "AutoHotkey built-ins: " + ", ".join(COMMON_BUILTIN_CLASHES) + " (and every other "
         "built-in function and class).",
         "VoiceKit functions: " + ", ".join(solo) + ".",
         "VoiceKit prefix families (every name starting with): " + ", ".join(families) + ".",
+        "Quotes: escape \" inside \"...\" as `\" (v1's \"\" does not load), or use single quotes.",
         "",
-        "Quotes: v2 escapes a double quote inside \"...\" as `\"; v1's "
-        "doubled \"\" does not load. Or use single quotes: 'say \"hi\"'.",
+        "Change, don't recreate: read first (read_macro_source, read_hotkey_module, "
+        "read_workflow, read_ai_prompt), then edit_macro / edit_hotkey_module (splices) or "
+        "update_macro / update_hotkey_module / update_ai_prompt; create_workflow replaces in "
+        "place. Never delete-and-recreate: a hotkey's Voice Access pairing is made by hand.",
         "",
-        "Changing an automation: read it first (read_macro_source, read_hotkey_module, "
-        "read_workflow, read_ai_prompt), then edit_macro / edit_hotkey_module (exact "
-        "splices) or update_macro / update_hotkey_module / update_ai_prompt (the whole file). "
-        "create_workflow replaces a same-named workflow. Never delete-and-recreate: a hotkey "
-        "module's key pairing is made by hand.",
+        "Paths: the profile shows as %USERPROFILE%, temp as %TEMP%, names under the profile "
+        "as tokens (<dir#1c2e>, <file#3a9f>.pdf). Pass them back exactly as shown wherever a "
+        "tool takes a path or value (in run_ahk_snippet only inside quoted strings), never "
+        "in saved code or steps. check_path, reveal, unmask=[...]: read_reference('privacy').",
         "",
-        "Paths: the profile shows as %USERPROFILE% and temp as %TEMP% (in AHK: "
-        "EnvGet(\"USERPROFILE\") / A_Temp). Privacy masking (on by default; set only in "
-        "logs\\settings.ini) shows names under the profile as tokens: "
-        "%USERPROFILE%\\Documents\\<dir#1c2e>\\<file#3a9f>.pdf. Pass paths back "
-        "exactly as shown wherever a tool takes a path or value (in run_ahk_snippet only "
-        "inside quoted strings) — they expand locally — never in saved code or steps. "
-        "check_path: does a masked path exist, did its tokens expand? reveal(token), or "
-        "unmask=['<file#..>'] on run_ahk_snippet / run_process / read_job, shows just those "
-        "names (audited; a blanket True is refused). Masking stops incidental leakage only.",
+        "Programs: run_process(exe, args), no shell. No call waits over "
+        f"{max_wait_s()} s; a timeout or cancel ends its tree; longer: background=True, then "
+        "read_job. list_processes tags VoiceKit's own python.exe.",
+        "Testing without touching the user's work: run_automation(test=True) (dialogs "
+        "logged, VkResult(v) returns data) or dry_run=True (input logged, not sent), on a "
+        "fixture under %TEMP%, never a client file: read_reference('testing').",
         "",
-        "Files selected in File Explorer: a workflow uses {{selected_file}} (exactly one) or "
-        "{{selected_files}} (all); in a command line (capture, run) they arrive quoted. A "
-        "capture step saves a hidden command line's output as {{name}}. A launch "
-        "macro: `#Include \"%A_ScriptDir%\\..\\lib\\ExplorerSel.ahk\"` then "
-        "`files := A_Args.Length ? A_Args : ExplorerSelectedFiles()`. Either way "
-        "run_automation(args=[...]) passes a fixture in their place: a sample under "
-        "%TEMP%, never a client document.",
+        "Guides, read_reference(name) before the first such call: workflow-steps "
+        "(create_workflow), testing, batch, modules, privacy, processes.",
         "",
-        "Programs: run_process(exe, args) — no shell, no AHK quoting — returns stdout, "
-        f"stderr, exit code. No call waits over {max_wait_s()} s; a timeout or cancel ends "
-        "its process tree. Longer: background=True, then read_job / stop_job.",
-        "Quiet: run_automation(test=True) hides MsgBox/TrayTip (not Guis); VkResult(v) "
-        "returns data; dry_run=True logs keys/clicks/UIA/menus unsent — not Run, file/"
-        "clipboard writes, window cmds, Post/SendMessage, own COM; both take isolated modules.",
-        "list_processes tags VoiceKit's own (its server is a python.exe too) — don't rely "
-        "on ProcessExist(\"python.exe\").",
-        "",
-        "Tool-name prefixes (mcp__voicekit__, mcp__remote-devices__voicekit__) come from your "
-        "client or a bridge and can change on a reconnect; the names after them don't — "
-        "re-list tools and retry. Tools twice, or one missing? Call server_info.",
+        "Tool-name prefixes come from your client and can change on a reconnect: re-list "
+        "tools and retry. Tools twice, or one missing? Call server_info.",
     ])
 
 
@@ -2706,7 +3015,7 @@ def health() -> dict:
     be parked for taking it down), and until this existed nothing said so — the
     hotkeys just quietly stopped working."""
     global _LAST_RELOAD_ERROR
-    running = voicekit_running()
+    running = _health_running()
     mods = index_modules()
     st = read_master_status()
     # The flag file alone: the ini's safe_mode is only stamped at master
@@ -2749,7 +3058,10 @@ def health() -> dict:
                 out["last_error_age_s"] = err_age
 
     notes = []
-    if not running:
+    if running is None:
+        notes.append("Couldn't tell whether VoiceKit is running: its status file didn't say and "
+                     "the process check didn't answer.")
+    elif not running:
         notes.append("VoiceKit isn't running, so no hotkey or snippet works. "
                      "Start it with VoiceKitLauncher.ahk.")
     if safe_mode:
@@ -2764,8 +3076,41 @@ def health() -> dict:
                      + _LAST_RELOAD_ERROR)
     if stale:
         notes.append(STALE_NOTE.format(files=", ".join(stale)))
+    problems = install_problems() + [p for p in STARTUP_PROBLEMS if p]
+    if problems:
+        out["problems"] = problems
+        notes.extend(problems)
     if notes:
         out["note"] = " ".join(notes)
+    return out
+
+
+# Plain sentences about trouble found while the server started (server.py
+# appends to this, e.g. when the session instructions couldn't be built).
+# health() adds every one to its 'note'; server_info lists them.
+STARTUP_PROBLEMS: list = []
+
+
+def _ahk_missing_note() -> str:
+    # The path comes LAST: privacy masking turns a missing name under the
+    # profile into a token that runs on to the next '.word' in the sentence,
+    # so any words after the path would be swallowed.
+    return (f"AutoHotkey v2 wasn't found — install it from autohotkey.com or set VOICEKIT_AHK; "
+            f"nothing can be created or run until then. Looked for: {AHK_EXE}")
+
+
+def install_problems() -> list[str]:
+    """What is wrong with the install itself, as plain sentences ([] when
+    nothing is): no AutoHotkey at AHK_EXE, or REPO_ROOT that isn't a
+    VoiceKit folder. Two stat calls — cheap enough for every reply."""
+    out = []
+    if not os.path.isfile(AHK_EXE):
+        out.append(_ahk_missing_note())
+    if not (REPO_ROOT / "lib" / "_Common.ahk").is_file():
+        # The path last, for the reason _ahk_missing_note gives.
+        out.append(f"This server's folder isn't a VoiceKit folder (it has no lib\\_Common.ahk) — "
+                   f"set VOICEKIT_ROOT to the VoiceKit folder, or run Setup-MCP.bat from the "
+                   f"VoiceKit you use. The folder: {REPO_ROOT}")
     return out
 
 
@@ -2827,7 +3172,12 @@ def reload_voicekit() -> str:
     # can be wrong, and our preflight must not edit _index.ahk while the
     # previous launcher's preflight may still be editing it.
     _wait_for_last_launcher()
-    if not voicekit_running():
+    # None (can't tell: the status file is ambiguous and the process scan
+    # failed) reloads: skipping would leave a running master on the old code
+    # while the reply says the change waits for a start, and the launcher
+    # load-checks first either way. A master that quit on purpose says so in
+    # its status file (clean_exit), so this never starts one the user closed.
+    if voicekit_running() is False:
         return "not_running"
     reasons: dict = {}
     ok, _parked, err = master_preflight(reasons)
@@ -2837,6 +3187,7 @@ def reload_voicekit() -> str:
         _LAST_RELOAD_ERROR_AT = datetime.now().strftime("%Y%m%d%H%M%S")
         return "refused"
     _LAST_RELOAD_ERROR = ""
+    _stamp_reload_at()
     if _launcher_path().exists():
         _LAST_LAUNCH = _launch_master(_launcher_path())
     else:
@@ -2844,6 +3195,36 @@ def reload_voicekit() -> str:
         # time; its #SingleInstance Force handles a second start.
         _launch_master(_master_path())
     return "reloaded"
+
+
+def _stamp_reload_at(now: datetime | None = None) -> bool:
+    """[Master] reload_at = yyyyMMddHHmmss in logs\\master-status.ini, just
+    before a reload launches — what lib\\_Common.ahk ReloadMasterNotify
+    writes, so the watchdog's restart line can say a reload was started (it
+    reads the key). Only when the file exists (the master made it). Written
+    IN PLACE with kernel32 WritePrivateProfileStringW — what IniWrite calls,
+    so the file stays UTF-16LE with its BOM and a key the master or the
+    watchdog IniWrites the same instant is never lost (a read-edit-replace
+    of the whole file could drop it: review 2026-12-23). A UTF-8 file is
+    left alone: that call can't edit one in place (it appends a second
+    section — the IniWrite trap in CLAUDE.md). The stamp is a courtesy and
+    never stops a reload. True when written."""
+    p = _status_ini()
+    stamp = (now or datetime.now()).strftime("%Y%m%d%H%M%S")
+    try:
+        if not p.is_file():
+            return False
+        with open(p, "rb") as f:
+            if f.read(3) == b"\xef\xbb\xbf":
+                return False
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.WritePrivateProfileStringW.restype = wintypes.BOOL
+        k.WritePrivateProfileStringW.argtypes = (wintypes.LPCWSTR,) * 4
+        return bool(k.WritePrivateProfileStringW("Master", "reload_at", stamp, str(p)))
+    except (OSError, AttributeError):
+        return False
 
 
 def _reload_status() -> str:
@@ -2879,11 +3260,6 @@ def _reload_outcome(subject: str) -> dict:
             "reload_note": _reload_note(st, subject)}
 
 
-# For tools whose result never depends on a reload: launch macros, workflows,
-# AI actions and isolated bodies all run as their own process, fresh each time.
-NO_RELOAD_NOTE = "Live now — it runs as its own process, so nothing needs reloading."
-
-
 def _parked_reason(rel: str) -> str | None:
     """The load error, if the last reload parked `rel` (else None)."""
     return _LAST_PARKED.get(rel.lower())
@@ -2916,16 +3292,743 @@ def _require_name(name: str) -> tuple[str, str]:
     return phrase, base
 
 
-def _workflow_base(name: str) -> str:
-    """A workflow's base from a name that may carry the loop phrase's
-    'loop ' prefix ('loop Send Invoice' -> 'SendInvoice') — unless a workflow
-    is literally named that way ('Loop Timer' stays 'LoopTimer' when
-    workflows\\LoopTimer.steps.txt exists)."""
+def _prefix_rest(n: str, word: str) -> str:
+    """What follows a leading `word` + space in `n` (any case), or "" when
+    `n` doesn't start that way or nothing follows."""
+    w = len(word) + 1
+    if n[:w].lower() == word + " " and n[w:].strip():
+        return n[w:].strip()
+    return ""
+
+
+def _registered_module_stems() -> list[str]:
+    """Stems of the modules hotkeys\\_index.ahk (live or parked) and
+    bridge-map.txt register, whether or not their file is still there. A
+    companion (Foo.hotkey) or a nested path is never one."""
+    stems = [re.sub(r"(?i)^hotkeys\\|\.ahk$", "", rel)
+             for mods in index_modules().values() for rel in mods]
+    stems += [re.sub(r"(?i)^hotkeys\\|\.ahk$", "", e["file"])
+              for e in get_bridge_map()["entries"]]
+    return [s for s in stems if s and "." not in s and "\\" not in s
+            and not s.startswith("_")]
+
+
+def _module_registered(base: str) -> bool:
+    """Whether a module `base` still has a line in hotkeys\\_index.ahk or
+    bridge-map.txt (its file may be gone)."""
+    low = (base or "").lower()
+    return bool(low) and any(s.lower() == low for s in _registered_module_stems())
+
+
+def _exists_as_anything(name: str) -> bool:
+    """Whether `name`, exactly as given (no prefix handling), is ANY
+    automation: a macro of any kind, a workflow steps file, an AI prompt, a
+    hotkey module file, or a module line in hotkeys\\_index.ahk /
+    bridge-map.txt. The ONE test every name lookup asks before it falls back
+    to the name without a leading 'open ' (or 'open loop '): the fallback
+    is taken only when the name as given is nothing at all, so a type
+    mistake about 'Open X' is refused with what it is, never turned into an
+    action on X (2026-11-27: a typed delete removed another automation).
+    A snippet abbreviation counts too: list_automations lists snippets."""
+    keys = _name_keys(_given(name))
+    if not keys:
+        return False
+    stems = (_on_disk_stems() + _registered_module_stems() + _snippet_abbrevs()
+             + _body_stems())
+    # A stem keeps its spaces ('Zq 2.ahk'); the keys have none.
+    low = {re.sub(r"\s", "", s).lower() for s in stems}
+    return any(k in low for k in keys)
+
+
+def _body_stems() -> list[str]:
+    """The bases of the module bodies in hotkeys\\bodies\\ — a body left
+    there after its module file went is still something by that name (a
+    delete removes it; stop_module and read_module_status answer for it)."""
+    d = REPO_ROOT / "hotkeys" / "bodies"
+    if not d.is_dir():
+        return []
+    suffix = ".body.ahk"
+    return [p.name[:-len(suffix)] for p in d.iterdir()
+            if p.name.lower().endswith(suffix) and p.is_file()
+            and p.name[:-len(suffix)] and not p.name.startswith("_")]
+
+
+def _cleaning_drops(name: str) -> bool:
+    """Whether name cleaning (clean_phrase) removes characters from `name`
+    other than whitespace and letter case ('Zq!', 'Web-Scrape', 'Open-Zq',
+    "Bob's"): the cleaned name is then ANOTHER name, not a spelling of this
+    one."""
+    n = _given(name)
+    lit = re.sub(r"\s", "", n).lower()
+    if not lit:
+        return False
+    try:
+        return to_base(clean_phrase(n)).lower() != lit
+    except Exception:
+        return False
+
+
+def _literal_exists(name: str) -> bool:
+    """Whether something answers to `name` with only its whitespace removed
+    — a file stem, a module registry line, a module body or a snippet
+    abbreviation spelled exactly so (letter case aside). Read only."""
+    lit = re.sub(r"\s", "", _given(name)).lower()
+    if not lit:
+        return False
+    stems = (_on_disk_stems() + _registered_module_stems() + _snippet_abbrevs()
+             + _body_stems())
+    return any(re.sub(r"\s", "", s).lower() == lit for s in stems)
+
+
+def _twin_only(name: str) -> bool:
+    """True when `name` holds characters name cleaning removes and no FILE
+    (or module registry line) is spelled that way: resolving it as a file
+    would land on its cleaned twin ('Zq!' -> macros\\Zq.ahk), another
+    automation. A tool that changes something never acts on that twin."""
+    return _cleaning_drops(name) and not _literal_stem(name)
+
+
+def _twin_refusal(name: str, verb: str, fits) -> str:
+    """The refusal of a tool that changes something, given a name whose
+    cleaned twin exists while nothing is spelled as given ('Zq!' when only
+    'Zq' is there), or "" when the cleaned name is nothing either. `fits`:
+    the kinds this tool works on ('any' for a typeless delete), or a
+    predicate on the twin's base. The advice to call again names the twin
+    only when it is a kind this tool works on; otherwise it is stated as a
+    fact. Nothing is changed by the caller either way."""
+    given = _given(name)
+    if not _twin_only(given):
+        return ""
+    try:
+        cleaned = clean_phrase(given)
+    except Exception:
+        return ""
+    if not cleaned or not _exists_as_anything(cleaned):
+        return ""
+    kinds = _kinds_of(cleaned)
+    disp = _existing_display(cleaned, kinds)
+    if callable(fits):
+        try:
+            ok = bool(fits(_as_given(cleaned)[1]))
+        except VoiceKitError:
+            ok = False
+        not_this = f"which this tool doesn't {verb}"
+    else:
+        ok = fits == "any" or any(k in kinds for k in (fits or ()))
+        not_this = ("not " + " or ".join(_KIND_WORDS.get(k, k) for k in fits)
+                    if fits and fits != "any" else "")
+    return _name_refusal(given, disp, kinds, verb, ok, why="", not_this=not_this,
+                         literal_snippet=_snippet_named(given))
+
+
+def _snippet_named(name: str) -> bool:
+    """Whether a snippet's abbreviation is `name` with its whitespace removed."""
+    return _delete_kind_hit(name, "snippet")
+
+
+def _existing_display(name: str, kinds: list[str]) -> str:
+    """`name` as list_automations shows the automation it resolves to (the
+    file's own spelling: 'ZQ' -> 'Zq'); a snippet by its abbreviation."""
+    for k in kinds:
+        if k == "snippet":
+            continue
+        try:
+            return space_out(_resolve_existing_base(name, k))
+        except VoiceKitError:
+            break
+    if kinds == ["snippet"]:
+        return re.sub(r"\s", "", _given(name))
+    return _given(name)
+
+
+def _kind_phrase(name: str, kinds: list[str]) -> str:
+    """'a launch macro', 'a workflow and a hotkey module', 'one of
+    VoiceKit's own tools' — what `name` is, for a refusal."""
+    words = []
+    for k in kinds:
+        if k == "launch_macro":
+            try:
+                b = _resolve_existing_base(name, k)
+                if _macro_info(b)[2] == "tool" or b.lower() in _DELETE_PROTECTED_LOWER:
+                    words.append("one of VoiceKit's own tools")
+                    continue
+            except VoiceKitError:
+                pass
+        words.append(_KIND_WORDS[k])
+    return " and ".join(words) or "an automation"
+
+
+def _name_refusal(given: str, disp: str, kinds: list[str], verb: str, fits: bool,
+                  why: str, type: str = "", not_this: str = "",
+                  extra: str = "", literal_snippet: bool = False) -> str:
+    """One refusal sentence set for a tool that changes something and was
+    given a name that is not the automation it would act on: what the name
+    is not, what DOES exist (`disp`, of `kinds`), and — only when it is a
+    kind this tool works on (`fits`) — the name to pass. `why` explains the
+    difference ("'open ' is only what you say ..."); `extra` comes first
+    (a voice phrase's module, a leftover). Never changes anything."""
+    what = _kind_phrase(disp, kinds)
+    if fits and "launch_macro" in kinds:
+        # VoiceKit's own tools are never deleted, and only the editable ones
+        # (Split Pages, Sort Files) are changed: no call that is refused.
+        try:
+            tb = _resolve_existing_base(disp, "launch_macro").lower()
+        except VoiceKitError:
+            tb = ""
+        if (verb == "delete" and tb in _DELETE_PROTECTED_LOWER) or \
+                (verb in ("update", "edit") and tb in _BUILTINS_LOWER):
+            fits = False
+            not_this = "which can't be " + {"delete": "deleted", "update": "updated"}.get(
+                verb, "edited")
+    parts = [f"Nothing named '{given}' to {verb}."]
+    if literal_snippet:
+        parts.append(f"'{re.sub(chr(92) + 's', '', given)}' is a snippet abbreviation, not "
+                     f"something this tool {verb}s.")
+        fits = False
+    if extra:
+        parts.append(extra)
+    if fits:
+        parts.append(f"'{disp}' exists ({what})" + (f" — {why}" if why else "") + ".")
+        parts.append(f"Call again with '{disp}'.")
+    else:
+        parts.append(f"'{disp}' exists ({what})" + (f", {not_this}" if not_this else "")
+                     + ".")
+    parts.append("Nothing was changed.")
+    return " ".join(parts)
+
+
+def _on_disk_stems() -> list[str]:
+    """The stems of every automation file: macros\\, workflows\\, prompts\\
+    and hotkeys\\ (VoiceKit's own '_' files and Snippets.ahk left out)."""
+    stems: list[str] = []
+    for folder, suffix in (("macros", ".ahk"), ("workflows", ".steps.txt"),
+                           ("prompts", ".prompt.txt"), ("hotkeys", ".ahk")):
+        d = REPO_ROOT / folder
+        if d.is_dir():
+            stems += [p.name[:-len(suffix)] for p in d.iterdir()
+                      if p.name.lower().endswith(suffix) and p.is_file()]
+    return [s for s in stems if s and not s.startswith("_")
+            and s.lower() not in RESERVED_MODULE_BASES]
+
+
+def _snippet_abbrevs() -> list[str]:
+    """The abbreviations hotkeys\\Snippets.ahk defines (read where it is,
+    never seeded)."""
+    snip = REPO_ROOT / "hotkeys" / "Snippets.ahk"
+    if not snip.exists():
+        return []
+    try:
+        text = _read_text_any(snip)
+    except (OSError, UnicodeError):
+        return []
+    return [a for a in re.findall(r"(?m)^[ \t]*:[^:\n]*:([^:\n]+?)::", text) if a.strip()]
+
+
+def _literal_stem(name: str) -> str:
+    """The real on-disk stem that is `name` as given, when that differs from
+    what name cleaning makes of it ('Zq!' with macros\\Zq!.ahk next to
+    macros\\Zq.ahk; 'Zq 2' with macros\\Zq 2.ahk next to macros\\Zq2.ahk),
+    else "". Whitespace is ignored on BOTH sides, so a stem that keeps its
+    spaces ('Zq & Co') answers to its listed name; when several stems differ
+    from the name only in whitespace, the one spelled as given wins, and
+    with none spelled so there is no literal stem (_spacing_refusal). A file
+    that answers to the name as given always wins over its cleaned twin.
+    Only stems read from the folders (and the module registry) come back,
+    never a path built from the caller's text."""
+    given = _given(name)
+    lit = re.sub(r"\s", "", given).lower()
+    if not lit or "\\" in lit or "/" in lit or lit.strip(".") == "":
+        return ""
+    try:
+        cleaned = to_base(clean_phrase(name)).lower()
+    except Exception:
+        cleaned = ""
+    exact, loose = _spelled_stems(given)
+    if exact:
+        # Spelled as given (runs of whitespace as one, letter case aside):
+        # 'Zq 2' is macros\Zq 2.ahk even when macros\Zq2.ahk is there too.
+        return "" if exact.lower() == cleaned else exact
+    if len(loose) == 1 and loose[0].lower() != cleaned:
+        return loose[0]                    # 'Web - Scrape' is Web-Scrape.ahk
+    # Several stems differ from the name only in whitespace and none is
+    # spelled as given: no literal one (a changing tool refuses,
+    # _spacing_refusal; a read keeps the cleaned name).
+    return ""
+
+
+def _spelled_stems(name: str) -> tuple[str, list[str]]:
+    """(the stem spelled exactly as `name` — runs of whitespace as one, case
+    aside — or "", every distinct stem equal to `name` with ALL whitespace
+    removed on both sides). Stems read from the folders and the module
+    registry only; a dotted stem only when it is an automation's own name
+    ('Foo.Bar.ahk' lists as 'Foo.Bar'), never a companion or default."""
+    given = _given(name)
+    lit = re.sub(r"\s", "", given).lower()
+    spaced = re.sub(r"\s+", " ", given).lower()
+    exact, loose, seen = "", [], set()
+    if not lit:
+        return exact, loose
+    for s in _on_disk_stems() + _registered_module_stems():
+        low = s.lower()
+        if low.endswith((".hotkey", ".default")) or re.sub(r"\s", "", low) != lit:
+            continue
+        if not exact and re.sub(r"\s+", " ", low) == spaced:
+            exact = s
+        if low not in seen:
+            seen.add(low)
+            loose.append(s)
+    return exact, loose
+
+
+def _spacing_refusal(name: str, verb: str) -> str:
+    """The refusal of a tool that changes something, given a name that two or
+    more automations answer to once whitespace is ignored ('Z q2' with
+    'Zq 2' and 'Zq2' both there) while none is spelled as given; else "".
+    Both are named and nothing is changed."""
+    given = _given(name)
+    exact, loose = _spelled_stems(given)
+    if exact or len(loose) < 2:
+        return ""
+    names = [f"'{space_out(s)}'" for s in loose]
+    joined = ", ".join(names[:-1]) + " and " + names[-1]
+    return (f"Nothing is named '{given}' exactly, and {joined} differ from it only in "
+            f"spacing. Call again with the one you mean, spelled as list_automations "
+            f"shows it. Nothing was changed.")
+
+
+def _as_given(name: str) -> tuple[str, str]:
+    """(phrase, base) of the name exactly as given: _require_name, except
+    that a file whose stem is the literal name wins over the cleaned base
+    (_literal_stem)."""
+    phrase, base = _require_name(name)
+    lit = _literal_stem(name)
+    return (phrase, lit) if lit else (phrase, base)
+
+
+_KIND_WORDS = {"launch_macro": "a launch macro", "workflow": "a workflow",
+               "hotkey_module": "a hotkey module", "snippet": "a snippet",
+               "ai_action": "an AI action"}
+
+
+def _kinds_of(name: str) -> list[str]:
+    """The delete types (_DELETE_TYPES) an automation named exactly `name`
+    is, in that order; [] when it is none of them."""
+    return [k for k in _DELETE_TYPES if _delete_kind_hit(name, k)]
+
+
+def _stripped_existing(name: str) -> str:
+    """The name without a leading 'open ' (or 'open loop '), when THAT is an
+    automation of any kind, else "". Only ever used to tell a caller what to
+    pass instead: a tool that changes something never acts on it."""
+    rest = _prefix_rest(_given(name), "open")
+    if not rest:
+        return ""
+    for c in (rest, _prefix_rest(rest, "loop")):
+        # A punctuated rest whose file isn't spelled so would only be its
+        # cleaned twin: never offered.
+        if c and not _twin_only(c) and _exists_as_anything(c):
+            return c
+    return ""
+
+
+def _leftover_note(name: str) -> str:
+    """A sentence naming a leftover that answers to `name` but that no
+    lookup resolves to — a Start Menu entry with no automation behind it —
+    or "". Said instead of pointing the caller at another automation."""
+    try:
+        base = _require_name(name)[1]
+    except VoiceKitError:
+        return ""
+    left = []
+    for nm in dict.fromkeys((space_out(base), f"loop {space_out(base)}")):
+        try:
+            if (VOICE_MACROS / f"{nm}.lnk").exists():
+                left.append(f"'{nm}.lnk'")
+        except OSError:
+            pass
+    if not left:
+        return ""
+    return (f"Only a Start Menu entry ({', '.join(left)}) is left of '{_given(name)}', with "
+            f"no automation behind it.")
+
+
+def _phrase_module_note(name: str, verb: str) -> str:
+    """'open Zq' is the Voice Access phrase of hotkey module 'Foo' — call
+    again with 'Foo'.' for a tool that works on hotkey modules, when a
+    module's bridge-map phrase is the name as given; else ""."""
+    mods = _modules_by_phrase(name)
+    if not mods:
+        return ""
+    names = [space_out(m) for m in mods]
+    if len(names) == 1:
+        return (f"'{_given(name)}' is the Voice Access phrase of hotkey module "
+                f"'{names[0]}' — call again with '{names[0]}' to {verb} it.")
+    return (f"'{_given(name)}' is the Voice Access phrase of the hotkey modules "
+            + ", ".join(f"'{n}'" for n in names) + " — call again with the one you mean.")
+
+
+def _phrase_refusal(given: str, rest: str, verb: str, type: str = "",
+                    fits: bool = True, module_tool: bool = False) -> str:
+    """The refusal of a tool that changes something, given 'open X' when
+    nothing answers to it but X exists: it names X and its kind, and says
+    what to pass only when X is a kind this tool (or the typed delete's
+    `type`) works on; otherwise X is a fact, with no call to make. A
+    module's voice phrase equal to the name as given names that module
+    (module_tool), and a leftover Start Menu entry is named for what it is.
+    'open loop ' is explained as a workflow's loop phrase only when X is a
+    workflow. Nothing is changed."""
+    kinds = _kinds_of(rest)
+    disp = _existing_display(rest, kinds)
+    said = re.sub(r"\s+", " ", given[:len(given) - len(rest)].strip().lower())
+    looped = said == "open loop"
+    if looped and "workflow" not in kinds:
+        fits = False
+    if type:
+        fits = fits and type in kinds
+    extra = []
+    phrase_mod = _phrase_module_note(given, verb) if module_tool else ""
+    if phrase_mod:
+        extra.append(phrase_mod)
+        fits = False
+    left = _leftover_note(given)
+    if left:
+        extra.append(left)
+        fits = False
+    why = ("'open loop ' is only what you say to run a workflow in a loop" if looped
+           else "'open ' is only what you say before its name")
+    if type:
+        not_this = f"not {_KIND_WORDS.get(type, 'that kind')}"
+    else:
+        not_this = f"which this tool doesn't {verb}"
+    if extra:
+        not_this = "another automation"
+    return _name_refusal(given, disp, kinds, verb, fits, why, type=type,
+                         not_this=not_this, extra=" ".join(extra))
+
+
+def _lookup_name(name: str, exists, loop: bool = False, *,
+                 changing: bool, verb: str = "change",
+                 module_tool: bool = False) -> tuple[str, str]:
+    """(phrase, base) of the EXISTING automation a caller named — the one
+    resolver every read / run / edit / delete tool looks a name up with.
+    Every call site says whether its tool CHANGES something (changing=True:
+    an update, edit, stop) or only reads or runs (changing=False).
+
+    The name is always tried as given first (a file whose stem is the
+    literal name winning over its cleaned twin, _as_given). A tool that
+    changes something resolves ONLY that: a retried, stale or mistaken
+    'Open X' must never land on X once 'Open X' is gone. When nothing
+    answers to it but the name without 'open ' exists, it is refused
+    saying what to pass (_phrase_refusal, `verb` names the action). Nor
+    does it land on a cleaned twin: 'Zq!' with no file spelled so is
+    refused when 'Zq' exists (_twin_refusal) — only whitespace and letter
+    case may differ from the file's name ('web scrape' is WebScrape.ahk).
+
+    A tool that only reads or runs may fall back, because list_automations
+    shows voice phrases ("open Email"): only when the name as given exists
+    as NOTHING AT ALL (_exists_as_anything, snippets included) is the name
+    without a leading 'open ' tried, and with loop=True (a workflow) also
+    without a 'loop ' after it ('open loop Send Invoice'). A form that
+    exists as another kind stops the walk and comes back, so the caller's
+    not-found error says what it is (_near_miss). When nothing matches, the
+    most stripped form comes back, so the not-found hints speak of the name
+    the caller meant. Never a guess beyond those prefixes. clean_phrase is
+    not touched: it mirrors AutoHotkey's CleanPhrase."""
     n = (name or "").strip()
-    base = _require_name(n)[1]
-    if n.lower().startswith("loop ") and n[5:].strip() and not _steps_file(base).exists():
-        return _require_name(n[5:])[1]
-    return base
+    first = _as_given(n)
+    if changing:
+        # 'Z q2' with 'Zq 2' and 'Zq2' there: neither is the one named.
+        spacing = _spacing_refusal(n, verb)
+        if spacing:
+            raise VoiceKitError(spacing)
+        # 'Zq!' when only 'Zq' is there: the cleaned twin is another
+        # automation, never acted on.
+        twin = _twin_refusal(n, verb, exists)
+        if twin:
+            raise VoiceKitError(twin)
+        if not exists(first[1]) and not _exists_as_anything(n):
+            rest = _stripped_existing(n)
+            if rest:
+                try:
+                    fits = exists(_as_given(rest)[1])
+                except VoiceKitError:
+                    fits = False
+                raise VoiceKitError(_phrase_refusal(n, rest, verb, fits=fits,
+                                                    module_tool=module_tool))
+        return first
+    cands = [n]
+    rest = _prefix_rest(n, "open")
+    if rest:
+        cands.append(rest)
+    if loop:
+        for c in list(cands):
+            r = _prefix_rest(c, "loop")
+            if r:
+                cands.append(r)
+    tried = []
+    for c in cands:
+        try:
+            pb = first if c is n else _as_given(c)
+        except VoiceKitError:
+            continue
+        if exists(pb[1]):
+            return pb
+        tried.append(pb)
+        if _exists_as_anything(c):
+            return pb          # something else by this name: never fall further
+    return tried[-1] if tried else first
+
+
+def _given(name) -> str:
+    """The name as the caller gave it, for an error message."""
+    return str(name if name is not None else "").strip()
+
+
+def _fallback_note(given, used) -> str:
+    """name_note of a read or run that took the name without 'open ' (or
+    'open loop '): what was given and what it was read as, or "" when the
+    two are the same name."""
+    g = re.sub(r"\s+", " ", _given(given))
+    u = re.sub(r"\s+", " ", str(used or "").strip())
+    if not u or re.sub(r"\s", "", g).lower() == re.sub(r"\s", "", u).lower():
+        return ""
+    inner = _prefix_rest(_prefix_rest(g, "open"), "loop")
+    dropped = ("'open loop '" if inner and re.sub(r"\s", "", inner).lower()
+               == re.sub(r"\s", "", u).lower() else "'open '")
+    return (f"'{g}' was taken as '{u}': nothing is named '{g}', and {dropped} is only what "
+            f"you say before a name.")
+
+
+def _workflow_fallback_note(given, base: str) -> str:
+    """_fallback_note for a workflow lookup (_workflow_base) that resolved
+    `given` to `base`."""
+    try:
+        asked = _as_given(_given(given))[1]
+    except VoiceKitError:
+        return ""
+    if asked.lower() == str(base).lower():
+        return ""
+    return _fallback_note(given, space_out(base))
+
+
+def _kind_stems(kind: str) -> list[str]:
+    """The stems of what exists of `kind` ('workflow', 'macro', 'ai_action',
+    'hotkey_module', or 'any' for all but AI prompts), read from the same
+    folders list_automations lists. VoiceKit's own files in hotkeys\\
+    (_index, Snippets, *.default, companions) are left out."""
+    stems: list[str] = []
+
+    def scan(folder: str, suffix: str) -> None:
+        d = REPO_ROOT / folder
+        if not d.is_dir():
+            return
+        for p in d.iterdir():
+            if p.name.lower().endswith(suffix) and p.is_file():
+                st = p.name[:-len(suffix)]
+                if st and "." not in st and not st.startswith("_"):
+                    stems.append(st)
+
+    if kind in ("workflow", "any"):
+        scan("workflows", ".steps.txt")
+    if kind in ("macro", "any"):
+        scan("macros", ".ahk")
+    if kind == "ai_action":
+        scan("prompts", ".prompt.txt")
+    if kind in ("hotkey_module", "any"):
+        before = len(stems)
+        scan("hotkeys", ".ahk")
+        stems[before:] = [s for s in stems[before:] if s.lower() not in RESERVED_MODULE_BASES]
+    return stems
+
+
+def _close_matches(base: str, kind: str) -> str:
+    """' Did you mean 'Write Email'?' — up to three names of `kind` close to
+    `base` (difflib), or "". Only ever a suggestion in an error: no tool
+    acts on a guess."""
+    import difflib
+    by_low: dict = {}
+    for s in _kind_stems(kind):
+        by_low.setdefault(s.lower(), s)
+    want = (base or "").lower()
+    hits = [by_low[h] for h in difflib.get_close_matches(want, list(by_low), n=3, cutoff=0.75)
+            if h != want]
+    if not hits:
+        return ""
+    names = [f"'{space_out(h)}'" for h in hits]
+    joined = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " or " + names[-1]
+    return f" Did you mean {joined}?"
+
+
+def _name_change_note(asked: str, used: str, stripped: bool, shown: str,
+                      say: bool) -> str:
+    """One sentence when what was saved differs from what the caller asked
+    for (an 'open ' dropped, or a name the file naming changed —
+    'Notepad Hello 2' is saved as 'Notepad Hello2'), else ""."""
+    want = re.sub(r"\s+", " ", used.strip())
+    changed = shown.lower() != want.lower()
+    if not stripped and not changed:
+        return ""
+    parts = [f"Saved as '{shown}'" + (f", not '{asked}'" if changed or stripped else "") + "."]
+    if stripped:
+        parts.append("'open ' is what you say before the name, so it isn't part of it.")
+    parts.append(f'Say "open {shown}".' if say else
+                 f"'{shown}' is the phrase to pair in Voice Access.")
+    return " ".join(parts)
+
+
+def _create_taken(name: str, kind: str, replaces: str, replace_hint: str) -> str:
+    """"'X' already exists (a hotkey module) — choose another name." for a
+    create that would be saved as an existing X. The advice to pass X (to
+    replace it) or `replace_hint` (how to change it) is given only when X is
+    the kind this create tool makes (`kind`) and not one of VoiceKit's own
+    tools; `replaces`: the kind it replaces in place, if any."""
+    if _twin_only(name):                    # 'Web-Scrape' is taken by its twin WebScrape
+        try:
+            name = clean_phrase(name) or name
+        except Exception:
+            pass
+    kinds = _kinds_of(name)
+    disp = _existing_display(name, kinds)
+    what = _kind_phrase(disp, kinds)
+    tool = "VoiceKit's own tools" in what
+    head = f"'{disp}' already exists ({what})"
+    if kind and kind in kinds and not tool:
+        if replaces == kind:
+            return f"{head} — pass '{disp}' to replace it, or choose another name."
+        if replace_hint:
+            return f"{head} — {replace_hint.format(name=disp)}."
+    return f"{head} — choose another name."
+
+
+def _create_own_taken(used: str, own: str, cleaned: str, kind: str,
+                      replace_hint: str = "") -> str:
+    """The refusal of a create given a name that is an existing automation
+    spelled with characters name cleaning drops ('Zq!'), while the cleaned
+    name ('Zq') — what the create would save and replace — is another one.
+    It names 'Zq!' and how to change IT; 'Zq' is stated as a fact only, never
+    offered as a name to pass. Nothing is created."""
+    kinds = _kinds_of(used)
+    disp = _existing_display(used, kinds) or own
+    head = f"'{disp}' already exists ({_kind_phrase(disp, kinds)})"
+    tool = {"hotkey_module": "create_hotkey_module", "workflow": "create_workflow",
+            "launch_macro": "create_launch_macro", "ai_action": "create_ai_action"
+            }.get(kind, "this create tool")
+    try:
+        saved = space_out(to_base(cleaned)) if cleaned else ""
+    except Exception:
+        saved = ""
+    why = (f"{tool} can't save under that name: '{used}' would be saved as '{saved}', "
+           f"another name" if saved else f"{tool} can't save under that name")
+    tool_owned = "VoiceKit's own tools" in _kind_phrase(disp, kinds)
+    if kind == "hotkey_module" and kind in kinds:
+        how = (f" read_hotkey_module('{disp}') / edit_hotkey_module('{disp}', ...) / "
+               f"update_hotkey_module('{disp}', ...) change it.")
+    elif kind == "workflow" and kind in kinds:
+        how = (f" read_workflow('{disp}') shows its steps; to save them again, choose a name "
+               f"that is saved as you write it.")
+    elif replace_hint and kind in kinds and not tool_owned:
+        how = f" {replace_hint.format(name=disp)}."
+    else:
+        how = " Choose another name."
+    # The saved name's own automation, when there is one spelled so.
+    twin = _spelled_stems(to_base(cleaned))[0] if saved else ""
+    others = _kinds_of(twin) if twin else []
+    also = (f" '{_existing_display(twin, others)}' exists too "
+            f"({_kind_phrase(twin, others)})." if others else "")
+    return f"{head} — {why}.{how}{also} Nothing was created."
+
+
+def _phrase_form_create(exists, say: bool = True, refuse_loop: bool = False,
+                        strip: bool = True, replace_hint: str = "", kind: str = "",
+                        replaces: str = ""):
+    """For create_launch_macro / create_ai_action / create_workflow /
+    create_hotkey_module: a name given as lowercase 'open <something>' is the
+    phrase form (what list_automations shows), so <something> is CREATED —
+    only when neither the as-given name nor <something> exists as anything.
+    When the as-given name exists, it is kept (a replace of it, or the
+    tool's own already-exists refusal). When <something> exists, the call is
+    refused: a stripped name never replaces anything (`replace_hint` says
+    how to change the existing one). A name whose own first word is a
+    capital 'Open' ('Open Pad') is kept as written, and so is every name
+    when strip=False (a hotkey module's phrase has no 'open ' in front).
+    The reply gets name_note whenever the saved name differs from the one
+    asked for."""
+    def deco(fn):
+        @functools.wraps(fn)
+        def wrapper(name, *args, **kwargs):
+            if not isinstance(name, str):
+                return fn(name, *args, **kwargs)
+            asked = name.strip()
+            used, stripped = asked, False
+            rest = _prefix_rest(asked, "open") if strip and asked.startswith("open ") else ""
+            if rest:
+                # Kept as given when 'Open X' is ANY automation (the lookup
+                # rule, _exists_as_anything): a replace of another kind's
+                # name must never land on X instead.
+                try:
+                    taken = exists(_require_name(asked)[1]) or _exists_as_anything(asked)
+                except VoiceKitError:
+                    taken = False
+                if not taken:
+                    if refuse_loop and _prefix_rest(rest, "loop"):
+                        inner = _prefix_rest(rest, "loop")
+                        raise VoiceKitError(
+                            f"'{asked}' is the phrase that runs a workflow in a loop — name "
+                            f"the workflow '{inner}' (its loop phrase is then \"open loop "
+                            f"{inner}\").")
+                    if _exists_as_anything(rest):
+                        try:
+                            saved = _require_name(rest)[0]
+                        except VoiceKitError:
+                            saved = rest
+                        raise VoiceKitError(
+                            _create_taken(rest, kind, replaces, replace_hint)
+                            + f" Nothing was created ('{asked}' would be saved as "
+                              f"'{saved}': 'open ' is what you say before a name).")
+                    used, stripped = rest, True
+            # 'Zq!' is saved as 'Zq': when that would REPLACE an existing Zq,
+            # the replace is of another automation than the one named.
+            # So is a name whose file keeps spaces the saved name drops
+            # ('Zq 2.steps.txt' while 'Zq 2' is saved as 'Zq2').
+            own = _literal_stem(used) if (replaces or kind) else ""
+            if (replaces or kind) and (_cleaning_drops(used) or own):
+                cleaned = ""
+                try:
+                    cleaned = clean_phrase(used)
+                    hit = bool(cleaned) and bool(replaces) and replaces in _kinds_of(cleaned)
+                except VoiceKitError:
+                    hit = False
+                # Also when 'Zq' doesn't exist: a create given 'Zq!' (of its
+                # own kind) must not quietly become a second automation 'Zq'.
+                if own and (hit or (replaces or kind) in _kinds_of(used)):
+                    # 'Zq!' itself exists: a create can't save it again (it
+                    # would be saved as 'Zq'), and Zq is never offered instead.
+                    raise VoiceKitError(_create_own_taken(used, own, cleaned, kind,
+                                                          replace_hint))
+                if hit and _cleaning_drops(used):
+                    raise VoiceKitError(
+                        _create_taken(cleaned, kind, replaces, replace_hint)
+                        + f" Nothing was created ('{used}' would be saved as '{cleaned}', "
+                          f"replacing it).")
+            out = fn(used, *args, **kwargs)
+            if isinstance(out, dict):
+                phrase, base = _require_name(used)
+                note = _name_change_note(asked, used, stripped,
+                                         space_out(base) if say else phrase, say)
+                if note:
+                    out["name_note"] = note
+            return out
+        return wrapper
+    return deco
+
+
+def _workflow_base(name: str) -> str:
+    """A workflow's base from a name that may carry the voice phrase's
+    'open ' and the loop phrase's 'loop ' prefix ('loop Send Invoice' ->
+    'SendInvoice') — unless a workflow is literally named that way ('Loop
+    Timer' stays 'LoopTimer' when workflows\\LoopTimer.steps.txt exists)."""
+    return _lookup_name(name, lambda b: _steps_file(b).exists(), loop=True,
+                        changing=False)[1]
 
 
 # Artifact paths. Functions, not constants: tests retarget REPO_ROOT.
@@ -2935,6 +4038,38 @@ def _macro_file(base: str) -> Path:
 
 def _module_file(base: str) -> Path:
     return REPO_ROOT / "hotkeys" / f"{base}.ahk"
+
+
+def _disk_base(path: Path, base: str) -> str:
+    """`base` as the file on disk spells it ('AskAI', not 'AskAi'): Windows
+    finds a file whatever the case, so a lookup works with clean_phrase's
+    spelling, but a reply names the file the way the folder and
+    list_automations do. `path` is the file `base` names; `base` itself
+    comes back when no such file is there."""
+    suffix = len(path.name) - len(base)
+    if suffix < 0 or not path.name.lower().startswith(base.lower()):
+        return base
+    want = path.name.lower()
+    try:
+        for p in path.parent.iterdir():
+            if p.name.lower() == want:
+                return p.name[:len(p.name) - suffix]
+    except OSError:
+        pass
+    return base
+
+
+def _rel_path(p) -> str:
+    """A file VoiceKit made, as a caller can use it in a reply: relative to the
+    install ('macros\\X.ahk'), a Start Menu entry as 'Start Menu: X.lnk', and
+    any other path as it is."""
+    path = Path(p)
+    for root, label in ((VOICE_MACROS, "Start Menu: "), (REPO_ROOT, "")):
+        try:
+            return label + str(path.relative_to(root))
+        except ValueError:
+            continue
+    return str(path)
 
 
 def _steps_file(base: str) -> Path:
@@ -3052,6 +4187,43 @@ def _body_rel(base: str) -> str:
     return f"hotkeys\\{BODY_SUBDIR}\\{base}.body.ahk"
 
 
+def _draft_rel(base: str) -> str:
+    """Repo-relative draft body for <base>: hotkeys\\bodies\\<Base>.draft.ahk
+    (mirrors _Common.ahk HotkeyDraftFile). A delete takes it with the body."""
+    return f"hotkeys\\{BODY_SUBDIR}\\{base}.draft.ahk"
+
+
+# A module's DRAFT (C1, 2026-12-23: a new body was live for a minute with a
+# bug that would have written into a client workbook). draft=True on
+# create / edit / update_hotkey_module writes hotkeys\bodies\<Base>.draft.ahk
+# instead of the body: the key's launcher only ever runs <Base>.body.ahk, and
+# BodySingleInstance writes no last-run line for a .draft.ahk, so no press
+# runs it. A test or dry run of the module and run_ahk_snippet(include_module=)
+# take the draft while one exists (their reply says draft: true); a real
+# press and a workflow's module step always take the body. enable_module
+# swaps the draft in (load-checked, the old body kept as a saved version) or
+# throws it away. Same folder as the body, so its %A_ScriptDir% includes and
+# its BodySingleInstance(<Base>) mutex are the body's.
+_DRAFT_NOTE = ("A press still runs the live body; test runs and include_module use the "
+               "draft; enable_module(name) switches it in.")
+
+
+def _draft_file(base: str) -> Path:
+    return REPO_ROOT / _draft_rel(base)
+
+
+def _require_draftable(base: str) -> Path:
+    """The body of an isolated module, which a draft stands beside; refused
+    for an in-process module (its code is part of VoiceKit itself)."""
+    body = REPO_ROOT / _body_rel(base)
+    if not body.exists():
+        raise VoiceKitError(
+            f"'{space_out(base)}' runs inside VoiceKit (isolate=False), so it has no body for "
+            f"a draft to stand beside: a draft is for an isolated module, whose body runs in "
+            f"a process of its own.")
+    return body
+
+
 def _hotkey_launcher_content(phrase: str, base: str, key: str) -> str:
     # A_ScriptDir below is VoiceKit.ahk's folder, not this file's — the module
     # is #Included into the master, like the companion modules.
@@ -3091,8 +4263,8 @@ def _hotkey_launcher_content(phrase: str, base: str, key: str) -> str:
 def _hotkey_body_content(phrase: str, base: str, key: str, body: str | None) -> str:
     say = phrase.replace("`", "``").replace('"', '`"')
     if not (body or "").strip():
-        body = ("; ==== YOUR STEPS BELOW — delete the MsgBox once it works ====\n"
-                f'MsgBox("\'{say}\' is wired up! Now edit this file:`n" A_LineFile)')
+        body = ("; ==== YOUR STEPS BELOW — replace the VkFinish line once it works ====\n"
+                f'VkFinish("\'{say}\' is wired up! Now edit this file:`n" A_LineFile)')
     return (
         "#Requires AutoHotkey v2.0\n"
         "#SingleInstance Ignore\n"
@@ -3116,6 +4288,9 @@ def _hotkey_body_content(phrase: str, base: str, key: str, body: str | None) -> 
         ";  tool asks nicely (BodyStopRequested), waits, then force-kills:\n"
         f';    if BodyStopRequested("{base}")\n'
         ";        ExitApp()\n"
+        ";\n"
+        ';  Finished with a message? VkFinish("...") shows it and frees the\n'
+        ";  key at once - a MsgBox holds the key until it is clicked.\n"
         "; ============================================================\n"
         '#Include "%A_ScriptDir%\\..\\..\\lib\\_Common.ahk"\n'
         "\n"
@@ -3188,6 +4363,10 @@ def _require_free_lnk(disp: str) -> Path:
     return link
 
 
+@_phrase_form_create(lambda b: _macro_file(b).exists(),
+                     replace_hint="read_macro_source('{name}') / update_macro('{name}', ...) "
+                                  "change it, or choose another name",
+                     kind="launch_macro")
 def create_launch_macro(name: str, ahk_body: str | None = None,
                         opens: str | None = None) -> dict:
     """A standalone macro + Start Menu entry. Exactly one content source:
@@ -3219,17 +4398,27 @@ def create_launch_macro(name: str, ahk_body: str | None = None,
     disp = space_out(base)
     link = _require_free_lnk(disp)
     content = _opens_content(phrase, opens) if opens else _launch_content(phrase, ahk_body)
-    _replace_validated(macro, content,
-                       "The generated macro failed to load, so nothing was kept:")
-    make_shortcut(str(link), str(macro))
-    log(f"launch | {disp} | macros\\{base}.ahk" + (f" | opens {opens}" if opens else ""))
-    return {"type": "launch_macro", "phrase": disp, "file": str(macro),
-            "shortcut": str(link), "voice_phrase": f"open {disp}",
-            # read_macro_source's hash of this file — expected_sha256 for a first edit.
-            "source_sha256": _text_sha256(content),
-            "note": f'{NO_RELOAD_NOTE} Say "open {disp}".'}
+    try:
+        snap = _write_validated([(macro, content)], [macro],
+                                "The generated macro failed to load, so nothing was kept:")
+    except VoiceKitError as e:
+        if opens:
+            raise
+        raise VoiceKitError(_body_line_note(str(e), macro, content, ahk_body)) from None
+    with _undo_unless_finished(snap, link):
+        make_shortcut(str(link), str(macro))
+    log(f"macro | {disp} | macros\\{base}.ahk" + (f" | opens {opens}" if opens else ""))
+    # What the caller needs next: the phrase to tell the user and the hash for
+    # a first edit (read_macro_source's source_sha256 of this file). It runs
+    # as its own process, so it is live now; read_macro_source has the file.
+    return {"voice_phrase": f"open {disp}", "source_sha256": _text_sha256(content),
+            **_lint_reply(ahk_body)}
 
 
+@_phrase_form_create(lambda b: _macro_file(b).exists(),
+                     replace_hint="update_ai_prompt('{name}', ...) changes its prompt, or "
+                                  "choose another name",
+                     kind="ai_action")
 def create_ai_action(name: str, prompt: str) -> dict:
     """An AI text action (mirrors NewAutomation.ahk NewAIAction): the prompt is
     saved to prompts\\<Base>.prompt.txt and the macro is templates\\ai-template.ahk
@@ -3250,43 +4439,63 @@ def create_ai_action(name: str, prompt: str) -> dict:
     link = _require_free_lnk(disp)
     prompt_file = _prompt_file(base)
     content = _ai_action_content(phrase, base)
-    _write_validated([(prompt_file, prompt + "\n"), (macro, content)],
-                     [macro], "The generated AI action failed to load, so nothing was kept:")
-    make_shortcut(str(link), str(macro))
+    snap = _write_validated([(prompt_file, prompt + "\n"), (macro, content)],
+                            [macro], "The generated AI action failed to load, so nothing was kept:")
+    with _undo_unless_finished(snap, link):
+        make_shortcut(str(link), str(macro))
     log(f"ai-action | {disp} | macros\\{base}.ahk")
-    return {"type": "ai_action", "phrase": disp, "file": str(macro),
-            "prompt_file": str(prompt_file), "shortcut": str(link),
-            "voice_phrase": f"open {disp}", "source_sha256": _text_sha256(content),
-            "note": NO_RELOAD_NOTE + " Runs on the user's selected text; needs their "
-                    "OpenRouter key (home window -> AI Settings) the first time."}
+    return {"voice_phrase": f"open {disp}", "source_sha256": _text_sha256(content),
+            "note": "Runs on the user's selected text; needs their OpenRouter key "
+                    "(home window -> AI Settings) the first time."}
+
+
+def _ai_prompt_file(name: str, *, changing: bool) -> tuple[str, Path]:
+    """(base as on disk, prompts\\<Base>.prompt.txt) of an EXISTING AI action,
+    or raise naming what the name is instead. changing: the caller rewrites
+    it (_lookup_name's rule)."""
+    base = _lookup_name(name, lambda b: _prompt_file(b).exists(),
+                        changing=changing, verb="update")[1]
+    prompt_file = _prompt_file(base)
+    if not prompt_file.exists():
+        raise VoiceKitError(f"No AI action named '{_given(name)}' (looked for "
+                            f"{prompt_file.name}).{_near_miss(base, 'ai_action')}")
+    base = _disk_base(prompt_file, base)
+    return base, _prompt_file(base)
+
+
+# update_ai_prompt echoes the prompt it replaced (its undo) up to this size.
+_PREVIOUS_PROMPT_ECHO_MAX = 3000
 
 
 def read_ai_prompt(name: str) -> dict:
     """The full current prompt of an AI action (list_automations only previews
     the first 120 characters — read before rewriting)."""
-    base = _require_name(name)[1]
-    prompt_file = _prompt_file(base)
-    if not prompt_file.exists():
-        raise VoiceKitError(f"No AI action named '{base}' (looked for "
-                            f"{prompt_file.name}).{_near_miss(base)}")
-    return {"type": "ai_action", "base": base, "name": space_out(base),
-            "prompt_file": str(prompt_file),
-            "prompt": _lf(_read_text_any(prompt_file)).strip()}
+    base, prompt_file = _ai_prompt_file(name, changing=False)
+    out = {"name": space_out(base), "prompt": _lf(_read_text_any(prompt_file)).strip()}
+    if base != space_out(base).replace(" ", ""):
+        out["base"] = base
+    return out
 
 
 def update_ai_prompt(name: str, prompt: str) -> dict:
-    """Rewrite an existing AI action's prompt (the macro itself is untouched).
-    Returns the previous prompt so an unwanted overwrite can be undone."""
+    """Rewrite an existing AI action's prompt (the macro itself is untouched;
+    live on its next run). Returns the previous prompt so an unwanted
+    overwrite can be undone — up to _PREVIOUS_PROMPT_ECHO_MAX characters;
+    a longer one is only measured (read it first to keep a copy)."""
     _no_tokens(prompt, "The prompt")
-    prev = read_ai_prompt(name)          # same resolution + not-found error
+    base, prompt_file = _ai_prompt_file(name, changing=True)   # + not-found error
+    old = _lf(_read_text_any(prompt_file)).strip()
     prompt = prompt.strip()
     if not prompt:
         raise VoiceKitError("The new prompt can't be empty.")
-    _write_new(Path(prev["prompt_file"]), prompt + "\n")
-    log(f"ai-prompt updated | {prev['base']}")
-    return {"type": "ai_action", "base": prev["base"], "prompt_file": prev["prompt_file"],
-            "previous_prompt": prev["prompt"],
-            "note": "Applies the next time the action runs."}
+    _write_new(prompt_file, prompt + "\n")
+    log(f"ai-prompt updated | {base}")
+    if len(old) <= _PREVIOUS_PROMPT_ECHO_MAX:
+        return {"previous_prompt": old}
+    return {"previous_prompt_length": len(old),
+            "note": f"The previous prompt ({len(old)} characters) is too long to echo here; "
+                    f"it is not kept, so read_ai_prompt before an update if it may need "
+                    f"undoing."}
 
 
 # Names hotkeys\ already owns. Overwriting Snippets.ahk would wipe EVERY
@@ -3332,7 +4541,7 @@ def _uncomment_include(rel: str) -> bool:
     if not index.exists():
         return False
     out, hit = [], False
-    for line in _read_text_any(index).splitlines():
+    for line in _read_text_strict(index).splitlines():        # rewritten below
         if (line.lstrip().startswith(";") and "#Include" in line
                 and "\\" + rel in line):
             # Rebuilt canonically rather than un-prefixed, which also drops the
@@ -3346,66 +4555,581 @@ def _uncomment_include(rel: str) -> bool:
     return hit
 
 
-# ---- The overwritten version, banked one step deep -------------------------
-# A replace/update keeps the file it overwrote in logs\<kind>\<Base>.prev.ahk
-# (kind: module-backups | macro-backups) so an unwanted overwrite stays
-# undoable, while the response carries only a hash + first lines — echoing
-# the full old body cost a real session its length on every one of five
-# rewrites. The backup is the RAW previous bytes (encoding and line endings
-# as they were), so what comes back is exactly what was there.
+# ---- Saved versions: the last VERSIONS_KEEP states of a file ----------------
+# Every edit, update, replace or restore of a module, body or macro keeps the
+# file it overwrote in logs\<kind>\<Base>\<yyyyMMdd-HHmmss-fff>_<sha12>.ahk
+# (kind: module-backups | macro-backups; lib\_Common.ahk ModuleBackupDir /
+# MacroBackupDir name the same folders and its delete helpers remove them).
+# sha12 is the start of _text_sha256 of the decoded text, so a version's id
+# equals the body_sha256 / source_sha256 a read showed for that content. The
+# files are the RAW previous bytes (encoding and line endings as they were).
+# The same content is kept once: banking it again moves it to the newest
+# place. The store lives under logs\ only (never shipped): it is code that
+# may name clients, like the file itself. Before 2026-12-23 one file
+# logs\<kind>\<Base>.prev.ahk held one step; the first WRITE of a base
+# moves it into the folder (_versions_migrate), dated by its modified time,
+# and a read lists it in place (_version_files(legacy=True)).
 _MODULE_BACKUPS = "module-backups"
 _MACRO_BACKUPS = "macro-backups"
+VERSIONS_KEEP = 10
+# A module's version also records which file it came from (review
+# 2026-12-23: a restore after an in-process <-> isolated replace wrote the
+# old module file into the body): <stamp>_<sha12>.body.ahk or .module.ahk
+# (_VERSION_TAGS). A version saved before that has no tag; _version_kind
+# tells its kind from its content.
+_VERSION_FILE_RE = re.compile(r"(\d{8}-\d{6}-\d{3})_([0-9a-f]{12})(?:\.(body|module))?\.ahk")
+_VERSION_TAGS = ("body", "module")
 
 
 def _backup_file(kind: str, base: str) -> Path:
+    """The single-file backup of before 2026-12-23 (migrated on the first write)."""
     return REPO_ROOT / "logs" / kind / f"{base}.prev.ahk"
 
 
 def _module_backup_file(base: str) -> Path:
-    """logs\\module-backups\\<Base>.prev.ahk — the code a replace overwrote."""
+    """logs\\module-backups\\<Base>.prev.ahk — the old one-step backup."""
     return _backup_file(_MODULE_BACKUPS, base)
 
 
-def _bank_previous(kind: str, base: str, raw: bytes, prefix: str) -> dict:
-    """Bank `raw` as <base>'s previous version; returns the response fields
-    (<prefix>_sha256 / _length / _first_lines / _backup). The hash is
-    _text_sha256 (so it equals the body_sha256 / source_sha256 that was read
-    for that content, CRLF or not); the hash and length
-    describe the decoded text — what read_*(previous=True) gives back."""
-    backup = _backup_file(kind, base)
-    backup.parent.mkdir(parents=True, exist_ok=True)
-    backup.write_bytes(raw)
-    text = _decode_any(raw)
-    # _text_sha256: the same hash read_*/edit/update report for this content.
-    return {f"{prefix}_sha256": _text_sha256(text),
-            f"{prefix}_length": len(text),
-            f"{prefix}_first_lines": text.splitlines()[:3],
-            f"{prefix}_backup": str(backup)}
+def _store_base_ok(base: str) -> bool:
+    """A base a versions folder (or a deleted copy) may be named after: never
+    empty, dots/spaces only or with a path character, so no folder built from
+    it can be logs\\<kind>\\ itself or lie outside it (lib\\_Common.ahk
+    DeleteBackupDir refuses the same)."""
+    return bool(base) and base.strip(" .") != "" and not re.search(r'[\\/:*?"<>|]', base)
 
 
-def _read_backup(kind: str, base: str, never: str) -> tuple[Path, str]:
-    """(path, text) of <base>'s banked previous version, or raise saying why
-    there is none (`never`: when a backup gets written)."""
-    backup = _backup_file(kind, base)
-    if not backup.exists():
-        raise VoiceKitError(f"No saved previous version of '{base}' — {never}")
-    return backup, _read_text_any(backup)
+def _versions_dir(kind: str, base: str) -> Path:
+    """logs\\<kind>\\<Base>\\ — mirrors lib\\_Common.ahk ModuleBackupDir /
+    MacroBackupDir."""
+    if not _store_base_ok(base):
+        raise VoiceKitError("That name can't have saved versions.")
+    return REPO_ROOT / "logs" / kind / base
 
 
-def _require_module(name: str, verb: str) -> tuple[str, str, Path]:
+def _version_files(kind: str, base: str, legacy: bool = False) -> list[tuple[str, str, Path]]:
+    """[(stamp, sha12, file)] of the saved versions, newest first. legacy:
+    also the old one-step logs\\<kind>\\<Base>.prev.ahk, read IN PLACE as
+    the version it would become (_versions_migrate's stamp, or the newer
+    stamp of the same content) — what a READ lists, so a
+    read changes no file (review 2026-12-23: read_hotkey_module /
+    read_macro_source are readOnlyHint, yet a version= read moved and
+    deleted the old backup). Only a write migrates it."""
+    out = []
+    try:
+        d = _versions_dir(kind, base)
+        names = os.listdir(d)
+    except (OSError, VoiceKitError):
+        names = []
+    for nm in names:
+        m = _VERSION_FILE_RE.fullmatch(nm)
+        if m:
+            out.append((m.group(1), m.group(2), d / nm))
+    if legacy and _store_base_ok(base):
+        old = _backup_file(kind, base)
+        try:
+            if old.is_file():
+                stamp = datetime.fromtimestamp(old.stat().st_mtime).strftime(
+                    "%Y%m%d-%H%M%S-000")
+                sha12 = _text_sha256(_decode_any(old.read_bytes()))[:12]
+                same = next((f for f in out if f[1] == sha12), None)
+                if same is None:
+                    out.append((stamp, sha12, old))
+                elif stamp > same[0]:
+                    out[out.index(same)] = (stamp, sha12, same[2])
+        except OSError:
+            pass
+    out.sort(reverse=True)
+    return out
+
+
+def _version_stamp(after: str = "") -> str:
+    """Now as yyyyMMdd-HHmmss-fff, always later than `after` (two banks in
+    one millisecond keep their order)."""
+    now = datetime.now()
+    if after:
+        try:
+            last = datetime.strptime(after, "%Y%m%d-%H%M%S-%f")
+            if now <= last:
+                now = last + timedelta(milliseconds=1)
+        except ValueError:
+            pass
+    return now.strftime("%Y%m%d-%H%M%S-") + f"{now.microsecond // 1000:03d}"
+
+
+def _version_store(kind: str, base: str, raw: bytes, stamp: str = "", tag: str = "",
+                   undo: list | None = None) -> str:
+    """Keep `raw` as a saved version of <base>; returns its id (sha12). The
+    same content already kept is moved to the newest place instead (a stamp
+    given, the old one-step file, never moves a newer copy back). Past
+    VERSIONS_KEEP the oldest go. `tag`: the file a module version came from
+    (_VERSION_TAGS), kept in its name. `undo`: gets a callable that takes
+    the new file (or the move) back, for a change rolled back after its bank
+    (an oldest version pruned meanwhile stays gone)."""
+    sha12 = _text_sha256(_decode_any(raw))[:12]
+    d = _versions_dir(kind, base)
+    d.mkdir(parents=True, exist_ok=True)
+    files = _version_files(kind, base)
+    new = stamp or _version_stamp(files[0][0] if files else "")
+    same = next((f for f in files if f[1] == sha12), None)
+    if same is not None:
+        old_tag = (_VERSION_FILE_RE.fullmatch(same[2].name).group(3) or "")
+        if new > same[0] or (tag and tag != old_tag):
+            moved = d / (f"{max(new, same[0])}_{sha12}"
+                         f"{'.' + (tag or old_tag) if tag or old_tag else ''}.ahk")
+            os.replace(same[2], moved)
+            if undo is not None:
+                undo.append(lambda a=moved, b=same[2]: os.replace(a, b))
+    else:
+        made = d / f"{new}_{sha12}{'.' + tag if tag else ''}.ahk"
+        made.write_bytes(raw)
+        if undo is not None:
+            undo.append(lambda p=made: p.unlink(missing_ok=True))
+    for _st, _h, p in _version_files(kind, base)[VERSIONS_KEEP:]:
+        try:
+            p.unlink()
+        except OSError:
+            pass
+    return sha12
+
+
+def _versions_migrate(kind: str, base: str) -> None:
+    """Move the old one-step backup logs\\<kind>\\<Base>.prev.ahk into the
+    versions folder, dated by its modified time."""
+    old = _backup_file(kind, base)
+    try:
+        if not old.is_file() or not _store_base_ok(base):
+            return
+        stamp = datetime.fromtimestamp(old.stat().st_mtime).strftime("%Y%m%d-%H%M%S-000")
+        _version_store(kind, base, old.read_bytes(), stamp)
+        old.unlink()
+    except OSError:
+        pass
+
+
+def _bank_previous(kind: str, base: str, raw: bytes | None, prefix: str,
+                   tag: str = "", undo: list | None = None) -> dict:
+    """Keep `raw` (the bytes a write is about to replace) as a saved version
+    of <base>; returns the response field <prefix>_sha256 — _text_sha256 of
+    the decoded text, so it equals the body_sha256 / source_sha256 that was
+    read for that content (CRLF or not) and lets a caller confirm what was
+    overwritten. The copy comes back through read_*(version=...) and
+    update_*(restore=...); its path is not in the reply. `tag`: which file
+    of a module it is (_VERSION_TAGS)."""
+    if raw is None:
+        return {}
+    _versions_migrate(kind, base)
+    _version_store(kind, base, raw, tag=tag, undo=undo)
+    return {f"{prefix}_sha256": _text_sha256(_decode_any(raw))}
+
+
+def _banker(kind: str, base: str, prefix: str, *choices):
+    """The `bank` of a _swap_validated(_all) call: keeps the previous bytes
+    of the first of `choices` — (path, tag) pairs — that existed, before
+    the swap. The ONE way every write path banks (review 2026-12-23). What
+    it stored is taken back (snap.unbank) when the swap fails or the change
+    is rolled back (_undo_if_parked), so a change that didn't happen leaves
+    no version."""
+    def bank(snap: "_FileSnapshot") -> dict:
+        for path, tag in choices:
+            raw = snap.prev(path)
+            if raw is not None:
+                return _bank_previous(kind, base, raw, prefix, tag, undo=snap.unbank_steps)
+        return {}
+    return bank
+
+
+def _unbank(snap: "_FileSnapshot") -> None:
+    """Take back what a _banker stored for this snapshot (best effort)."""
+    steps = getattr(snap, "unbank_steps", None) or []
+    for step in reversed(steps):
+        try:
+            step()
+        except OSError:
+            pass
+    steps.clear()
+
+
+def _version_kind(path: Path, text: str, key: str) -> tuple[str, bool]:
+    """(body | module, told from its content) of a saved module version: its
+    tag, or — a version saved before the tag existed — module when the text
+    DEFINES the module's combo the way an in-process module file must
+    (_defines_combo), else body. With no bridge-map key (a hand-wired
+    module) there is no combo to look for: body when a line starts with the
+    BodySingleInstance(...) call every body makes, else module."""
+    m = _VERSION_FILE_RE.fullmatch(path.name)
+    tag = m.group(3) if m else None
+    if tag:
+        return tag, False
+    if not key:
+        return ("body" if re.search(r"(?mi)^[ \t]*BodySingleInstance\(", text) else "module"), True
+    return ("module" if _defines_combo(text, key) else "body"), True
+
+
+def _version_path(kind: str, base: str, vid: str) -> Path | None:
+    return next((p for _s, h, p in _version_files(kind, base, legacy=True) if h == vid), None)
+
+
+def _restore_kind_check(base: str, vid: str, want: str, key: str, text: str) -> str:
+    """Refuse restoring a module version into the other kind of file (an
+    in-process module file into a body, or a body into the module file);
+    returns a note when the kind was told from the content."""
+    p = _version_path(_MODULE_BACKUPS, base, vid)
+    if p is None:
+        return ""
+    got, guessed = _version_kind(p, text, key)
+    if got != want:
+        what = {"module": "its in-process module file (from when it ran inside VoiceKit)",
+                "body": "an isolated body (from when it ran in its own process)"}[got]
+        now = "an isolated module" if want == "body" else "an in-process module"
+        iso = "False" if got == "module" else "True"
+        raise VoiceKitError(
+            f"Refused: saved version {vid} is {what}, and '{space_out(base)}' is now {now}, "
+            f"so it can't go back into that file. To return to it, read it with "
+            f"read_hotkey_module(name, version='{vid}') and recreate the module with "
+            f"create_hotkey_module(name, <its code>, isolate={iso}) (same key). "
+            f"Nothing was changed.")
+    return ("That saved version is from before versions recorded their file; it was "
+            "told from its content." if guessed else "")
+
+
+def _versions(kind: str, base: str) -> list[dict]:
+    """The saved versions, newest first: {id, saved, chars}. A read: the
+    old one-step backup is listed in place, never moved (_version_files)."""
+    out = []
+    for st, h, p in _version_files(kind, base, legacy=True):
+        try:
+            chars = len(_read_text_any(p))
+        except OSError:
+            continue
+        out.append({"id": h, "saved": f"{st[0:4]}-{st[4:6]}-{st[6:8]} "
+                                      f"{st[9:11]}:{st[11:13]}:{st[13:15]}",
+                    "chars": chars})
+    return out
+
+
+_NO_VERSION = ("No saved version of '{base}' yet: the file as it was is kept each time "
+               "it is edited, updated or replaced (the last {n}).")
+
+
+def _read_version(kind: str, base: str, version: str) -> tuple[str, str, str]:
+    """(id, saved, text) of the saved version `version` names: 'previous'
+    (the newest) or an id (6 or more of its hex characters, matching one)."""
+    want = str(version or "").strip().lower()
+    vers = _versions(kind, base)
+    if not vers:
+        raise VoiceKitError(_NO_VERSION.format(base=base, n=VERSIONS_KEEP))
+    if want == "previous":
+        hit = [vers[0]]
+    elif re.fullmatch(r"[0-9a-f]{6,64}", want):
+        hit = [v for v in vers if v["id"].startswith(want[:12])]
+    else:
+        raise VoiceKitError("version takes 'list', 'previous' or a saved version's id "
+                            "(6 or more of its characters).")
+    ids = ", ".join(v["id"] for v in vers)
+    if not hit:
+        raise VoiceKitError(f"No saved version of '{base}' has that id. Saved, newest "
+                            f"first: {ids}.")
+    if len(hit) > 1:
+        raise VoiceKitError(f"That id starts {len(hit)} saved versions of '{base}': give "
+                            f"more of it. Saved, newest first: {ids}.")
+    v = hit[0]
+    path = next(p for _s, h, p in _version_files(kind, base, legacy=True) if h == v["id"])
+    text = _read_text_any(path)
+    if len(want) > 12 and not _text_sha256(text).startswith(want):
+        raise VoiceKitError(f"No saved version of '{base}' has that id. Saved, newest "
+                            f"first: {ids}.")
+    return v["id"], v["saved"], text
+
+
+def _version_reply(kind: str, base: str, version: str, field: str, update_tool: str,
+                   part: str | None) -> dict:
+    """read_*(version=...): the saved versions ('list'), or one of them."""
+    if str(version).strip().lower() == "list":
+        vers = _versions(kind, base)
+        if not vers:
+            return {"note": _NO_VERSION.format(base=base, n=VERSIONS_KEEP)}
+        return {"versions": vers,
+                "note": f"Newest first. Read one with version='<id>'; "
+                        f"{update_tool}(name, restore='<id>') puts it back."}
+    vid, saved, text = _read_version(kind, base, version)
+    out = {"version": vid, "saved": saved}
+    if part:
+        out.update(_source_part(text, part))
+    else:
+        out[field] = text
+    back = f"{update_tool}(name, restore='{vid}') puts this version back."
+    if kind == _MODULE_BACKUPS:
+        # Only into the kind of file it came from (_restore_kind_check).
+        p = _version_path(kind, base, vid)
+        got = _version_kind(p, text, _module_bridge_key(base))[0] if p else ""
+        now = "body" if (REPO_ROOT / _body_rel(base)).exists() else "module"
+        if got and got != now:
+            back = ("This version is " + ("its in-process module file" if got == "module"
+                                          else "an isolated body")
+                    + ", the other kind of file than the module has now: recreate with "
+                    f"create_hotkey_module(isolate={'False' if got == 'module' else 'True'}) "
+                    "to go back to it.")
+    out["note"] = (out.get("note", "") + " " + back).strip()
+    return out
+
+
+# ---- Part of a file: read_macro_source / read_hotkey_module(part=...) ------
+# A 50 KB source read whole costs its length every time (a session stopped
+# reading back and edited blind, 2026-12-23). part= reads an outline, a line
+# range, the lines around a text, or one function; the reply's sha256 is
+# still the WHOLE file's, so expected_sha256 works after a partial read, and
+# `code` / `hits` are the file's own text (no line numbers in it), so a piece
+# of it can be sent back as old_string. A part is capped in characters too
+# (review 2026-12-23: a 200,000-character line of JSON came back whole):
+# SOURCE_PART_MAX_CHARS of code a reply, and in `hits` a line longer than
+# SOURCE_LINE_MAX_CHARS shows only its start; the note says what was cut
+# and where the rest is. 'fn:<name>' reads a function or class by name even
+# when the name is a part word ('Outline').
+SOURCE_PART_MAX_LINES = 400
+SOURCE_PART_MAX_CHARS = 20_000
+SOURCE_LINE_MAX_CHARS = 2_000
+SOURCE_FIND_MAX = 20
+SOURCE_FIND_CONTEXT = 3
+
+
+def _capped_lines(lines: list[str], a: int, b: int) -> tuple[str, int, bool]:
+    """(code, last line shown, its last line was cut) of lines a..b (1-based),
+    at most SOURCE_PART_MAX_CHARS: whole lines while they fit; a first line
+    longer than the cap shows only its start."""
+    out: list[str] = []
+    used = 0
+    for n in range(a, b + 1):
+        ln = lines[n - 1]
+        if out and used + len(ln) + 1 > SOURCE_PART_MAX_CHARS:
+            return "\n".join(out), n - 1, False
+        if not out and len(ln) > SOURCE_PART_MAX_CHARS:
+            return ln[:SOURCE_PART_MAX_CHARS], n, True
+        out.append(ln)
+        used += len(ln) + 1
+    return "\n".join(out), b, False
+
+
+def _capped_note(lines: list[str], a: int, last: int, b: int, cut: bool) -> str:
+    """The note of a capped read: what was cut and how to read the rest."""
+    if cut:
+        return (f"Line {last} has {len(lines[last - 1]):,} characters; the first "
+                f"{SOURCE_PART_MAX_CHARS:,} are shown (code is not an old_string past them). "
+                f"Read without part for the whole line"
+                + (f"; lines {last + 1}-{b} are the next part." if last < b else "."))
+    if last < b:
+        return (f"At most {SOURCE_PART_MAX_LINES} lines and {SOURCE_PART_MAX_CHARS:,} "
+                f"characters a read: lines {last + 1}-{b} are the next part.")
+    return ""
+
+
+def _source_defs(lines: list[str]) -> tuple[list[tuple[int, int, str, str]], dict]:
+    """([(first line, last line, name, 'function'|'class')], parsed) of the
+    top-level definitions, 1-based. A definition ends at its last kept line
+    before the next one (_ahk_definitions_only blanks everything else)."""
+    parsed = _ahk_definitions_only("\n".join(lines))
+    kept, incs = parsed["lines"], set(parsed["includes"])
+    starts = sorted([(ln, nm, "function") for nm, ln in parsed["functions"]]
+                    + [(ln, nm, "class") for nm, ln in parsed["classes"]])
+    defs = []
+    for k, (ln, nm, kind) in enumerate(starts):
+        stop = starts[k + 1][0] - 1 if k + 1 < len(starts) else len(lines)
+        end = ln
+        for j in range(ln - 1, stop):
+            if kept[j].strip() and j not in incs:
+                end = j + 1
+        defs.append((ln, end, nm, kind))
+    return defs, parsed
+
+
+def _source_outline(lines: list[str]) -> list[str]:
+    """'12-40 Foo(a, b)', '44-90 class Bar', '95 ^!+j::', '3 #Include ...'."""
+    defs, parsed = _source_defs(lines)
+
+    def short(s: str) -> str:
+        s = _ahk_strip_comment(s).strip()
+        if s.endswith("{"):
+            s = s[:-1].rstrip()
+        return s if len(s) <= 100 else s[:100].rstrip() + " …"
+
+    rows = [(a, f"{a}-{b} {short(lines[a - 1])}" if b > a else f"{a} {short(lines[a - 1])}")
+            for a, b, _nm, _k in defs]
+    rows += [(i + 1, f"{i + 1} {short(lines[i])}") for i in parsed["hotkey_idx"]]
+    rows += [(i + 1, f"{i + 1} {short(lines[i])}") for i in parsed["includes"]]
+    return [r for _n, r in sorted(rows)]
+
+
+def _source_part(text: str, part: str) -> dict:
+    """The reply fields of a part= read of `text`: lines (the whole file's
+    count) and one of outline / code + start_line + end_line / hits."""
+    # CRLF -> LF only, as the edit tools match (a piece of `code` is an old_string).
+    lines = text.replace("\r\n", "\n").split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    total = len(lines)
+    p = str(part or "").strip()
+    out: dict = {"lines": total}
+    rng = re.fullmatch(r"(\d+)\s*-\s*(\d+)", p)
+    if p.lower() == "outline":
+        rows, used, notes = _source_outline(lines), 0, []
+        for k, row in enumerate(rows):          # capped like any part read
+            used += len(row) + 1
+            if used > SOURCE_PART_MAX_CHARS:
+                first = int(re.match(r"\d+", row).group())
+                notes.append(f"At most {SOURCE_PART_MAX_CHARS:,} characters a read: the "
+                             f"outline stops before line {first}; part='{first}-{total}' "
+                             f"or part='find:<text>' reads past it.")
+                rows = rows[:k]
+                break
+        out["outline"] = rows
+        named = next((d[2] for d in _source_defs(lines)[0] if d[2].lower() == "outline"), "")
+        if named:
+            notes.append(f"part='fn:{named}' reads the function named {named}.")
+        if notes:
+            out["note"] = " ".join(notes)
+        return out
+    if rng:
+        a, b = max(1, int(rng.group(1))), int(rng.group(2))
+        if b < a:
+            raise VoiceKitError("part 'N-M' needs N no larger than M.")
+        if a > total:
+            raise VoiceKitError(f"The file has {total} lines.")
+        code, last, cut = _capped_lines(lines, a, min(b, total, a + SOURCE_PART_MAX_LINES - 1))
+        out.update({"start_line": a, "end_line": last, "code": code})
+        note = _capped_note(lines, a, last, min(b, total), cut)
+        if note:
+            out["note"] = note
+        return out
+    if p.lower().startswith("find:"):
+        needle = p[5:].strip().lower()
+        if not needle:
+            raise VoiceKitError("part 'find:' needs the text to look for after the colon.")
+        hits = [i for i, ln in enumerate(lines) if needle in ln.lower()]
+        if not hits:
+            out["note"] = "No line contains that text (case ignored)."
+            return out
+        blocks: list[list[int]] = []
+        for i in hits[:SOURCE_FIND_MAX]:
+            a, b = max(0, i - SOURCE_FIND_CONTEXT), min(total - 1, i + SOURCE_FIND_CONTEXT)
+            if blocks and a <= blocks[-1][1] + 1:
+                blocks[-1][1] = max(blocks[-1][1], b)
+            else:
+                blocks.append([a, b])
+        shown, cut, used, dropped, stopped = [], [], 0, 0, 0
+        for a, b in blocks:
+            parts, its_cut = [], []
+            for n in range(a, b + 1):
+                ln = lines[n]
+                if not shown and parts and used + len("\n".join(parts)) + 1 + min(
+                        len(ln), SOURCE_LINE_MAX_CHARS) > SOURCE_PART_MAX_CHARS:
+                    stopped, stop_end = n + 1, b + 1   # the first group alone passes the cap
+                    break
+                if len(ln) > SOURCE_LINE_MAX_CHARS:
+                    ln = ln[:SOURCE_LINE_MAX_CHARS]
+                    its_cut.append(n + 1)
+                parts.append(ln)
+            code = "\n".join(parts)
+            if shown and used + len(code) > SOURCE_PART_MAX_CHARS:
+                dropped += 1
+                continue
+            used += len(code)
+            cut += its_cut
+            shown.append({"line": a + 1, "code": code})
+            if stopped:
+                dropped = len(blocks) - 1
+                break
+        out["hits"] = shown
+        out["matching_lines"] = len(hits)
+        notes = []
+        if len(hits) > SOURCE_FIND_MAX:
+            notes.append(f"The first {SOURCE_FIND_MAX} matching lines are shown, with "
+                         f"{SOURCE_FIND_CONTEXT} lines around each.")
+        if cut:
+            notes.append(f"Line{'s' if len(cut) > 1 else ''} {', '.join(map(str, cut))} "
+                         f"{'are' if len(cut) > 1 else 'is'} longer than "
+                         f"{SOURCE_LINE_MAX_CHARS:,} characters and only {'their' if len(cut) > 1 else 'its'} "
+                         f"start is shown: part='N-N' reads up to {SOURCE_PART_MAX_CHARS:,} of one.")
+        if stopped:
+            notes.append(f"At most {SOURCE_PART_MAX_CHARS:,} characters a read: the first group "
+                         f"stops at line {stopped - 1}, and part='{stopped}-{stop_end}' reads "
+                         f"the rest of it.")
+        if dropped:
+            notes.append(f"{dropped} more group(s) of hits went past {SOURCE_PART_MAX_CHARS:,} "
+                         f"characters: a longer find text narrows them.")
+        if notes:
+            out["note"] = " ".join(notes)
+        return out
+    defs, _parsed = _source_defs(lines)
+    if p.lower().startswith("fn:"):
+        p = p[3:].strip()          # a function or class by name, even 'Outline'
+    hit = next((d for d in defs if d[2].lower() == p.lower()), None)
+    if hit is None:
+        import difflib
+        names = [d[2] for d in defs]
+        close = difflib.get_close_matches(p.lower(), [n.lower() for n in names], n=6, cutoff=0.5)
+        shown = [next(n for n in names if n.lower() == c) for c in close]
+        raise VoiceKitError(
+            "part is 'outline', 'N-M' (lines), 'find:<text>' or the name of a function or "
+            "class in the file ('fn:<name>' for one named like a part word), and no "
+            "top-level function or class has that name."
+            + (f" Close: {', '.join(shown)}." if shown else
+               " part='outline' lists them." if names else " The file defines none."))
+    a, b = hit[0], hit[1]
+    while a > 1 and lines[a - 2].strip().startswith(";"):
+        a -= 1                     # its comment block, directly above
+    code, last, cut = _capped_lines(lines, a, b)
+    out.update({"start_line": a, "end_line": last, "code": code})
+    note = _capped_note(lines, a, last, b, cut)
+    if note:
+        out["note"] = note
+    return out
+
+
+def _require_module(name: str, verb: str, *, changing: bool) -> tuple[str, str, Path]:
     """(phrase, base, module file) of an EXISTING hotkey module, refusing
     VoiceKit's own files in hotkeys\\ and naming what the name is instead
-    when there's no such module."""
-    phrase, base = _require_name(name)
+    when there's no such module. changing: the caller rewrites it
+    (_lookup_name's rule)."""
+    def is_mod(b: str) -> bool:
+        return b.lower() not in RESERVED_MODULE_BASES and _module_file(b).exists()
+
+    act = {"edited": "edit", "changed": "update", "enabled": "enable"}.get(verb, verb)
+    by_phrase = [] if changing else _phrase_module(name, is_mod)
+    if by_phrase:
+        # A read: the module whose Voice Access phrase is the name as given
+        # (as press_hotkey and run_automation read it), when nothing has
+        # that name of its own.
+        return space_out(by_phrase), by_phrase, _module_file(by_phrase)
+    phrase, base = _lookup_name(name, is_mod, changing=changing, verb=act, module_tool=True)
     if base.lower() in RESERVED_MODULE_BASES:
         raise VoiceKitError(
             f"'{base}' is one of VoiceKit's own files in hotkeys\\ (Snippets.ahk holds "
             f"every snippet you have), not a module, and can't be {verb} this way.")
     module = _module_file(base)
     if not module.exists():
-        raise VoiceKitError(f"No hotkey module '{base}' — list_automations shows "
-                            f"what exists.{_near_miss(base)}")
+        note = _phrase_module_note(name, act) if changing else ""
+        raise VoiceKitError(f"No hotkey module '{_given(name)}' — list_automations shows "
+                            f"what exists.{_near_miss(base, 'hotkey_module')}"
+                            + (f" {note}" if note else ""))
     return phrase, base, module
+
+
+def _phrase_module(name: str, is_mod) -> str:
+    """For a READ of a hotkey module: the one module whose bridge-map phrase
+    is `name` as given, when nothing is named `name` itself
+    (_exists_as_anything) — else "". The precedence press_hotkey and
+    run_automation share: a name's own automation first, then a module's
+    voice phrase, then the name without 'open '."""
+    n = _given(name)
+    if not n or _exists_as_anything(n):
+        return ""
+    try:
+        if is_mod(_as_given(n)[1]):
+            return ""
+    except VoiceKitError:
+        pass
+    mods = [m for m in _modules_by_phrase(n) if is_mod(m)]
+    return mods[0] if len(mods) == 1 else ""
 
 
 def _was_parked(rel: str) -> bool:
@@ -3425,6 +5149,7 @@ def _undo_if_parked(rel: str, snap: _FileSnapshot, was_parked: bool,
     if reason is None:
         return
     snap.restore()
+    _unbank(snap)                  # the change didn't stay: neither does its version
     if added_map:
         _remove_matching_lines(_bridge_map_file(), lambda ln: _map_line_targets(ln, rel))
     if added_index:
@@ -3461,66 +5186,213 @@ def _also_parked_note(rel: str) -> str:
             f"define the same function or hotkey.")
 
 
-def _isolated_live_note(base: str) -> str:
-    """What an isolated body change means right now: the body runs fresh on
-    every press, but only while its key binding is loaded."""
-    rel = f"hotkeys\\{base}.ahk"
-    if _was_parked(rel):
-        return (f"The steps are saved, but the key binding ({rel}) is turned off — "
-                f"it was quarantined after a failed load, so the key does nothing until "
-                f"it is switched back on in hotkeys\\_index.ahk.")
-    if not voicekit_running():
-        return ("The steps are saved; VoiceKit isn't running, so the key works once it "
-                "starts (VoiceKitLauncher.ahk). Nothing needs reloading.")
-    return "Live now — the body runs fresh on each press, so nothing needs reloading."
+def _isolated_news(base: str) -> str:
+    """What a reply about an isolated body change must say, or "": a body
+    runs fresh on every press, so a change is live without a reload — unless
+    its key binding is not loaded. (VoiceKit not running is said by the
+    health block server._guard attaches.)"""
+    off = _module_wiring(base).get("not_loaded")
+    return f"The code is saved, but the key does nothing yet: {off}." if off else ""
 
 
-def read_hotkey_module(name: str, previous: bool = False) -> dict:
+def _module_wiring(base: str, active: list | None = None,
+                   parked: list | None = None, combos: dict | None = None) -> dict:
+    """What is missing for hotkeys\\<base>.ahk to work as a hotkey, as reply
+    fields, or {} when it is wired in. not_loaded: VoiceKit doesn't load it
+    (its #Include is missing from hotkeys\\_index.ahk, or commented out by a
+    quarantine), so its key does nothing. unregistered: it loads, but
+    bridge-map.txt has no line for it, so press_hotkey and the home window
+    don't know its key. `active` / `parked` (lowercased rels) and `combos`
+    (lowercased rel -> map entry) save re-reading the files per module."""
+    rel = f"hotkeys\\{base}.ahk".lower()
+    if active is None or parked is None:
+        mods = index_modules()
+        active = [m.lower() for m in mods["active"]]
+        parked = [m.lower() for m in mods["quarantined"]]
+    if combos is None:
+        combos = {e["file"].lower(): e for e in get_bridge_map()["entries"]}
+    if rel in parked:
+        return {"not_loaded": "turned off after a failed load (commented out in "
+                              "hotkeys\\_index.ahk)"}
+    if rel not in active:
+        return {"not_loaded": "not in hotkeys\\_index.ahk"}
+    if rel not in combos:
+        return {"unregistered": "no line in bridge-map.txt"}
+    return {}
+
+
+def _hotkey_module_files() -> list:
+    """The hotkey module files under hotkeys\\ (sorted): not VoiceKit's own
+    files or their shipped defaults, not a companion (list_automations folds
+    those into their automation)."""
+    out = []
+    for f in sorted((REPO_ROOT / "hotkeys").glob("*.ahk")):
+        low = f.stem.lower()
+        if low in ("_index", "snippets") or low.endswith(".default"):
+            continue
+        if f.name.lower().endswith(COMPANION_SUFFIX):
+            continue
+        out.append(f)
+    return out
+
+
+def unwired_modules_problem(cap: int = 10) -> str:
+    """One sentence naming the hotkey modules that are not loaded or not
+    registered (_module_wiring, as list_automations reports them per module),
+    and those whose lines remain with the file gone
+    (missing_module_files_problem): the first `cap` names of each and a
+    count; "" when every module is wired in or the files can't be read."""
+    try:
+        mods = index_modules()
+        active = [m.lower() for m in mods["active"]]
+        parked = [m.lower() for m in mods["quarantined"]]
+        combos = {e["file"].lower(): e for e in get_bridge_map()["entries"]}
+        off, unreg = [], []
+        for f in _hotkey_module_files():
+            w = _module_wiring(f.stem, active, parked, combos)
+            if "not_loaded" in w:
+                off.append(f.stem)
+            elif "unregistered" in w:
+                unreg.append(f.stem)
+    except (OSError, ValueError, KeyError):
+        return ""
+
+    def names(xs: list) -> str:
+        more = f" and {len(xs) - cap} more" if len(xs) > cap else ""
+        return ", ".join(xs[:cap]) + more
+    parts = []
+    if off:
+        parts.append(f"{len(off)} hotkey module(s) VoiceKit doesn't load, so their keys do "
+                     f"nothing: {names(off)}.")
+    if unreg:
+        parts.append(f"{len(unreg)} hotkey module(s) load but have no bridge-map.txt line "
+                     f"(press_hotkey can't find their key): {names(unreg)}.")
+    if parts:
+        parts.append("read_hotkey_module(name) says how to wire one in.")
+    gone = missing_module_files_problem(cap)
+    if gone:
+        parts.append(gone)
+    return " ".join(parts)
+
+
+def missing_module_files_problem(cap: int = 10) -> str:
+    """One sentence naming the hotkey modules whose hotkeys\\_index.ahk
+    #Include or bridge-map.txt line is still there while the file is gone
+    (until the next reload parks the include, the key points at nothing):
+    the first `cap` names and a count; "" when there are none or the files
+    can't be read. server_info's problems and list_automations' note carry
+    it."""
+    try:
+        mods = index_modules()
+        rels = list(mods["active"]) + [e["file"] for e in get_bridge_map()["entries"]]
+        gone: list = []
+        for rel in rels:
+            stem = Path(rel.replace("\\", "/")).stem
+            if stem and stem not in gone and not _repo_rel(rel).exists():
+                gone.append(stem)
+    except (OSError, ValueError, KeyError):
+        return ""
+    if not gone:
+        return ""
+    more = f" and {len(gone) - cap} more" if len(gone) > cap else ""
+    return (f"{len(gone)} hotkey module(s) are still listed in hotkeys\\_index.ahk or "
+            f"bridge-map.txt but their file is gone (file missing): "
+            f"{', '.join(gone[:cap])}{more}. delete_automation(name, type='hotkey_module') "
+            f"removes the lines.")
+
+
+# The fix read_hotkey_module offers for a module that isn't wired in.
+_REWIRE_HINT = ("To wire it in: create_hotkey_module with this name and the code below "
+                "its generated header (it keeps a registered key, or takes a free one), "
+                "then pair the key in Voice Access.")
+
+
+def _reload_reply(rl: dict, note: str = "") -> dict:
+    """A reload's reply fields: reload_status, and the reload sentence in
+    `note` only when it is news (anything but a reload that worked) — the
+    status already says 'reloaded'. `note` is what the caller adds."""
+    out = {"reload_status": rl["reload_status"]}
+    text = note if rl["reload_status"] == "reloaded" else (rl["reload_note"] + " " + note)
+    if text.strip():
+        out["note"] = text.strip()
+    return out
+
+
+def read_hotkey_module(name: str, previous: bool = False, version: str | None = None,
+                       part: str | None = None) -> dict:
     """The current code of a hotkey module, so it can be edited rather than
     rewritten from memory. Returns the body for an isolated module (the half
     that holds the steps) and the module file itself otherwise.
 
-    previous=True returns the version the LAST REPLACE overwrote instead
-    (create_hotkey_module and update_hotkey_module bank it in
-    logs\\module-backups\\) — the undo path for an unwanted replace, now that
-    the replace response carries only a hash of the old body rather than the
-    whole text."""
-    phrase, base, module = _require_module(name, "read")
-    if previous:
-        backup, text = _read_backup(
-            _MODULE_BACKUPS, base, "a backup is written when a replace or update "
-                                   "overwrites it, and it hasn't been replaced.")
-        return {
-            "type": "hotkey_module", "phrase": phrase, "base": base,
-            "previous": True, "file": str(backup), "body": text,
-            "note": ("The full file as it stood before the last replace. It is the "
-                     "complete file, so to restore its content, pass this whole text "
-                     "to update_hotkey_module (it is saved back as UTF-8 with LF "
-                     "line endings)."),
-        }
+    version='list' lists the saved versions (every edit, update and replace
+    keeps the file it overwrote, the last VERSIONS_KEEP, in
+    logs\\module-backups\\<Base>\\); 'previous' or an id returns one, which
+    update_hotkey_module(restore=...) puts back. previous=True is
+    version='previous' (the parameter of before 2026-12-23). part= reads a
+    piece of the file (_source_part); body_sha256 stays the whole file's.
+    version='draft' reads the module's draft (C1) with its draft_sha256; a
+    normal read says has_draft when there is one."""
+    phrase, base, module = _require_module(name, "read", changing=False)
+    base = _disk_base(module, base)          # the file's own spelling
+    module = _module_file(base)
+    if previous and not version:
+        version = "previous"
+    draft = _draft_file(base)
+    if str(version or "").strip().lower() == "draft":
+        # The draft (C1): its own hash, which draft=True edits check.
+        if not draft.exists():
+            raise VoiceKitError(f"'{space_out(base)}' has no draft: draft=True on "
+                                f"edit_hotkey_module / update_hotkey_module writes one.")
+        text = _read_text_any(draft)
+        out = {"name": space_out(base), "file": str(draft)}
+        if part:
+            out.update(_source_part(text, part))
+        else:
+            out["body"] = text
+        out["draft_sha256"] = _text_sha256(text)
+        return out
+    if version:
+        return _version_reply(_MODULE_BACKUPS, base, version, "body", "update_hotkey_module",
+                              part)
     body_file = REPO_ROOT / _body_rel(base)
     isolated = body_file.exists()
     src = body_file if isolated else module
     body = _read_text_any(src)
-    return {
-        "type": "hotkey_module", "phrase": phrase, "base": base,
-        "isolated": isolated, "file": str(src),
-        "bridge_key": (lambda k: f"Ctrl+Alt+Shift+{k}" if k else "")(_module_bridge_key(base)),
-        "body": body,
-        # Pass back as expected_sha256 to edit/update: refused if it changed since.
-        "body_sha256": _text_sha256(body),
-        "note": ("This is the body that runs in its own process; hotkeys\\"
-                 f"{base}.ahk is just the key binding. Change it with "
-                 "edit_hotkey_module (splices, several in one call) or "
-                 "update_hotkey_module (the whole file, verbatim)." if isolated else
-                 "This module runs in VoiceKit's own process (isolate=False). Change "
-                 "it with edit_hotkey_module or update_hotkey_module."),
-    }
+    key = _module_bridge_key(base)
+    out = {"name": space_out(base)}
+    if base != space_out(base).replace(" ", ""):
+        out["base"] = base
+    # isolated: this is the body, run in its own process (hotkeys\<Base>.ahk
+    # only binds the key); in-process (False): the module file VoiceKit loads.
+    out.update({"isolated": isolated, "file": str(src)})
+    if isolated and draft.exists():
+        out["has_draft"] = True       # read it with version='draft'
+    if key:
+        out["bridge_key"] = f"Ctrl+Alt+Shift+{key}"
+    wiring = _module_wiring(base)
+    if wiring:
+        out.update(wiring)
+        out["note"] = ("Its key does nothing now. " if "not_loaded" in wiring else "") \
+            + _REWIRE_HINT
+    if part:
+        got = _source_part(body, part)
+        if "note" in got and out.get("note"):
+            got["note"] = out["note"] + " " + got["note"]     # the wiring note stays
+        out.update(got)
+    else:
+        out["body"] = body
+    # Pass back as expected_sha256 to edit/update: refused if it changed since.
+    # Always the WHOLE file's, a part read included.
+    out["body_sha256"] = _text_sha256(body)
+    return out
 
 
+@_phrase_form_create(lambda b: _module_file(b).exists(), say=False, strip=False,
+                     kind="hotkey_module", replaces="hotkey_module")
 @_serialized
 def create_hotkey_module(name: str, ahk_body: str | None = None,
-                         isolate: bool = True, key: str | None = None) -> dict:
+                         isolate: bool = True, key: str | None = None,
+                         draft: bool = False) -> dict:
     """Create — or REPLACE — an always-on hotkey module.
 
     Replacing in place mirrors create_workflow, deliberately: a module used to
@@ -3533,7 +5405,12 @@ def create_hotkey_module(name: str, ahk_body: str | None = None,
     it, so reallocating would silently break the user's voice trigger.
 
     `key` asks for a specific one instead of taking whatever comes next off
-    the pool; it must be free, and it is only honoured when creating."""
+    the pool; it must be free, and it is only honoured when creating.
+
+    draft=True (C1): ahk_body goes into the module's DRAFT, which no press
+    runs. A new module is wired in as usual with a placeholder body that says
+    it isn't switched on yet; an existing isolated module keeps its body, its
+    wiring and VoiceKit as they are (no reload)."""
     _no_tokens(ahk_body, "ahk_body")
     _lint_saved_code(ahk_body, "ahk_body")
     phrase, base = _require_name(name)
@@ -3545,6 +5422,20 @@ def create_hotkey_module(name: str, ahk_body: str | None = None,
     module = _module_file(base)
     body_file = REPO_ROOT / _body_rel(base)
     replacing = module.exists()
+    if draft and not isolate:
+        raise VoiceKitError("A draft is for an isolated module (isolate=True): an in-process "
+                            "module's code is part of VoiceKit itself, so there is nothing "
+                            "to try it in apart from the real thing.")
+    if replacing and not isolate and _draft_file(base).exists():
+        # An in-process module has no draft: the replace would have deleted
+        # this one with no copy (review 2026-12-23).
+        raise VoiceKitError(
+            f"Refused: '{space_out(base)}' has a draft that was never switched in, and an "
+            f"in-process module (isolate=False) can't keep one. Switch it in "
+            f"(enable_module(name)) or throw it away (enable_module(name, discard=True)) "
+            f"first. Nothing was changed.")
+    if draft and replacing:
+        return _create_module_draft(phrase, _disk_base(module, base), ahk_body)
 
     wanted = normalize_bridge_key(key) if key else ""
     # Reuse the registered key on a replace; only a genuinely new module draws
@@ -3578,6 +5469,12 @@ def create_hotkey_module(name: str, ahk_body: str | None = None,
 
     rel = f"hotkeys\\{base}.ahk"
     was_parked = _was_parked(rel)
+    # The file a replace overwrites is kept as a saved version BEFORE the swap
+    # (_banker), tagged with its kind: the body of an isolated module, else
+    # the in-process module file.
+    was_isolated = body_file.exists()
+    bank = (_banker(_MODULE_BACKUPS, base, "previous_body", (body_file, "body"),
+                    (module, "module")) if replacing else None)
     # Load-checked as copies and only then moved into place (_swap_validated_all
     # — a REPLACE rewrites a module that is live and may be pressed during the
     # check; Karbon File feedback item 6), so a failure changes nothing. The
@@ -3589,21 +5486,35 @@ def create_hotkey_module(name: str, ahk_body: str | None = None,
     if isolate:
         body_file.parent.mkdir(parents=True, exist_ok=True)
         written = _hotkey_body_content(phrase, base, key, ahk_body)
-        snap = _swap_validated_all(
-            [(module, _hotkey_launcher_content(phrase, base, key),
-              "The generated module failed to load, so nothing was changed:"),
-             (body_file, written,
-              "The steps failed to load, so nothing was changed (they run in their own "
-              "process, so this could never have hurt VoiceKit — this check just tells "
-              "you now rather than on the first key press):")])
+        steps_msg = ("The steps failed to load, so nothing was changed (they run in their own "
+                     "process, so this could never have hurt VoiceKit — this check just tells "
+                     "you now rather than on the first key press):")
+        items = [(module, _hotkey_launcher_content(phrase, base, key),
+                  "The generated module failed to load, so nothing was changed:")]
+        steps_file = body_file
+        if draft:
+            # A new module as a draft: the key runs a placeholder until
+            # enable_module, and the code goes into the draft.
+            items.append((body_file, _hotkey_body_content(
+                phrase, base, key, _draft_placeholder(phrase, base)),
+                "The generated module failed to load, so nothing was changed:"))
+            steps_file = _draft_file(base)
+        items.append((steps_file, written, steps_msg))
+        try:
+            snap = _swap_validated_all(items, bank=bank)
+        except VoiceKitError as e:
+            raise VoiceKitError(_body_line_note(str(e), steps_file, written, ahk_body)) from None
     else:
         written = _hotkey_content(phrase, key, ahk_body)
         snap = _swap_validated_all(
             [(module, written, "The generated module failed to load, so nothing was changed:")],
-            also=(body_file,), provided=_master_provided(exclude=module))
-        # An isolate=False rewrite of a previously isolated module orphans its body.
+            also=(body_file, _draft_file(base)), provided=_master_provided(exclude=module),
+            bank=bank)
+        # An isolate=False rewrite of a previously isolated module orphans its
+        # body (and a draft of it).
         if body_file.exists():
             body_file.unlink()
+        _draft_file(base).unlink(missing_ok=True)
 
     # Wire it in only where it isn't already — a replace must never append a
     # second #Include or a second bridge-map line.
@@ -3619,51 +5530,130 @@ def create_hotkey_module(name: str, ahk_body: str | None = None,
 
     rl = _reload_outcome("the hotkey")
     _undo_if_parked(rel, snap, was_parked, added_index=added_index, added_map=not registered)
-    log(f"hotkey | {phrase} | Ctrl+Alt+Shift+{key} | {rel}"
-        + (" | isolated" if isolate else "") + (" | replaced" if replacing else ""))
-    note = rl["reload_note"]
+    prev = None
     if replacing:
-        note = (f"Replaced in place, keeping Ctrl+Alt+Shift+{key} — the Voice Access "
-                f"pairing still works. ") + note
+        prev = snap.prev(body_file)
+        prev = prev if prev is not None else snap.prev(module)
+    switched = replacing and was_isolated != bool(isolate)
+    # A replace says which code it replaced with which (the read tools' hash).
+    replaced = (f" | replaced {_sha_change(_decode_any(prev), written)}" if prev is not None
+                else " | replaced") if replacing else ""
+    log(f"hotkey | {phrase} | Ctrl+Alt+Shift+{key} | {rel}"
+        + (" | isolated" if isolate else "") + (" | draft" if draft else "") + replaced)
+    note = ("Its key runs a placeholder until the draft is switched in. " + _DRAFT_NOTE
+            if draft else "")
+    if switched:
+        # The old file was the other kind: no restore puts it back into the
+        # new one (_restore_kind_check), so the note doesn't promise one.
+        old = "isolated body" if was_isolated else "in-process module file"
+        note = ("Replaced in place on the same key, so the Voice Access pairing still "
+                f"works. The old {old} is a saved version "
+                "(read_hotkey_module(name, version='previous')); to go back to it, "
+                f"recreate with isolate={'True' if was_isolated else 'False'}.")
+    elif replacing:
+        note = ("Replaced in place on the same key, so the Voice Access pairing still "
+                "works; update_hotkey_module(name, restore='previous') puts the old "
+                "version back.")
     if unparked:
         note += (" Its #Include had been commented out (quarantined after a failed "
                  "load) and is switched back on.")
     note += _also_parked_note(rel)
-    out = {
-        "type": "hotkey_module", "phrase": phrase, "file": str(module),
-        "bridge_key": f"Ctrl+Alt+Shift+{key}", **rl,
-        "isolated": isolate, "replaced": replacing,
-        "voice_pairing": ([] if replacing else [
-            'Say: "show voice shortcuts"',
-            "Create a new shortcut -> When I say: " + phrase,
-            f"Action: Press keys -> Ctrl + Alt + Shift + {key}",
-            VOICE_PHRASE_LATER,
-        ]),
-        # What read_hotkey_module would report — pass it as expected_sha256
-        # on the first edit, no read needed.
-        "body_sha256": _text_sha256(written),
-        "note": note,
-    }
+    # What the caller needs next: the key, what the user must do in Voice
+    # Access (a new module only — a replace keeps the pairing), and the hash
+    # for a first edit (what read_hotkey_module would report).
+    out = {"bridge_key": f"Ctrl+Alt+Shift+{key}"}
     if replacing:
-        prev = snap.prev(body_file)
-        out.update(_bank_previous(_MODULE_BACKUPS, base,
-                                  prev if prev is not None else snap.prev(module),
-                                  "previous_body"))
-    if isolate:
-        out["body_file"] = str(body_file)
-        out["note"] += (f" The steps live in {_body_rel(base)} and run in their own "
-                        f"process, so a crash there can't take VoiceKit down; "
-                        f"{module.name} is just the key binding.")
+        out["replaced"] = True
+    else:
+        out["voice_pairing"] = [
+            'Say "show voice shortcuts", then create a new shortcut.',
+            f"When I say: {phrase}",
+            f"Action: press keys Ctrl + Alt + Shift + {key}",
+            VOICE_PHRASE_LATER,
+        ]
+    out["draft_sha256" if draft else "body_sha256"] = _text_sha256(written)
+    out.update(snap.banked)
+    # An in-process module's code sits in its hotkey block: lint the file as
+    # saved (line numbers are the module file's, what read_hotkey_module shows).
+    out.update(_lint_reply(ahk_body if isolate else written))
+    out.update(_reload_reply(rl, note))
     return out
 
 
-# create_hotkey_module's reply: how to change the SPOKEN phrase later without
-# touching the key (Karbon File feedback: 'Karbon' kept being heard as 'Carbon').
-VOICE_PHRASE_LATER = (
-    "Later, to change what you say (e.g. 'Karbon' keeps being heard as 'Carbon'): say "
-    "\"show voice shortcuts\" and edit this shortcut's phrase, or add a second shortcut "
-    "with another phrase that presses the same keys. The pairing lives in Voice Access, "
-    "so VoiceKit's key and module stay as they are.")
+# The exit code of a draft-only module's placeholder body: not 0, so a
+# workflow's module step stops ("Module '...' failed (exit code 4)") instead of
+# carrying on as if the module had done its work (review 2026-12-23).
+DRAFT_PLACEHOLDER_EXIT = 4
+
+
+def _draft_placeholder(phrase: str, base: str) -> str:
+    """The steps of a module created as a draft, until enable_module: say it
+    isn't switched on yet and end with DRAFT_PLACEHOLDER_EXIT. It first
+    removes the last-run line BodySingleInstance just wrote, so the
+    placeholder never reads as the module's last real run (its draft has
+    never run for real)."""
+    say = phrase.replace("`", "``").replace('"', '`"')
+    return (f'try FileDelete(BodyLastRunFile("{base}"))\n'
+            f'VkFinish("\'{say}\' isn\'t switched on yet: its code is still being tested.", '
+            f', , {DRAFT_PLACEHOLDER_EXIT})')
+
+
+def _create_module_draft(phrase: str, base: str, ahk_body: str | None) -> dict:
+    """create_hotkey_module(draft=True) of an existing isolated module: the
+    re-wrapped ahk_body becomes its draft; the body, the wiring and the
+    running VoiceKit are left alone."""
+    _require_draftable(base)
+    key = _module_bridge_key(base)
+    if not key:
+        raise VoiceKitError(
+            f"'{space_out(base)}' has no key in bridge-map.txt, so a draft's header couldn't "
+            f"name one: create it without draft first (that wires a key in).")
+    target = _draft_file(base)
+    written = _hotkey_body_content(phrase, base, key, ahk_body)
+    old = _read_text_any(target) if target.exists() else None
+    try:
+        _swap_validated(target, written,
+                        "The draft failed to load, so nothing was changed (the live body is "
+                        "untouched):", against=old, read_tool="read_hotkey_module(version='draft')")
+    except VoiceKitError as e:
+        raise VoiceKitError(_body_line_note(str(e), target, written, ahk_body)) from None
+    log(f"hotkey draft | {phrase} | {target.name} | "
+        + (_sha_change(old, written) if old is not None else _text_sha256(written)[:12]))
+    out = {"bridge_key": f"Ctrl+Alt+Shift+{key}", "draft_sha256": _text_sha256(written)}
+    out.update(_lint_reply(ahk_body))
+    out["note"] = ("The draft replaced the one before it. " if old is not None else "") \
+        + _DRAFT_NOTE
+    return out
+
+
+def _body_line_note(msg: str, file: Path, written: str, ahk_body: str | None) -> str:
+    """A load error in a file made from ahk_body names a line of the
+    GENERATED file, which starts with a header (_hotkey_body_content,
+    _launch_content); add the matching line of the caller's ahk_body
+    (unchanged when the error names no line inside it). The generator puts
+    ahk_body, or ahk_body without its leading/trailing newlines, at the end."""
+    if not (ahk_body or "").strip():
+        return msg
+    inserted, lead = ahk_body, 0
+    if not written.endswith(inserted + "\n"):
+        inserted = ahk_body.strip("\n")
+        lead = len(ahk_body) - len(ahk_body.lstrip("\n"))
+        if not written.endswith(inserted + "\n"):
+            return msg
+    offset = written[: len(written) - len(inserted) - 1].count("\n") - lead
+    m = re.search(re.escape(file.name) + r" \((\d+)\) : ==>", msg)
+    if not m:
+        return msg
+    n = int(m.group(1)) - offset
+    if not 0 < n <= ahk_body.count("\n") + 1:
+        return msg
+    return f"{msg}\nThat is line {n} of your ahk_body (the generated header is {offset} lines)."
+
+
+# create_hotkey_module's voice_pairing, last step: the spoken phrase can change
+# later without touching the key (a name Voice Access keeps mishearing).
+VOICE_PHRASE_LATER = ("To change the phrase later, edit it in \"show voice shortcuts\" (or add "
+                      "a second one on the same keys); the key and module stay.")
 
 
 # ---------------------------------------------------------------------------
@@ -3746,6 +5736,309 @@ def _lint_saved_code(code: str | None, what: str, before: str | None = None) -> 
         f"literal). Rename the field (e.g. baseName, module). Nothing was changed.")
 
 
+# ---------------------------------------------------------------------------
+# Advisory lint for saved code (E12, 2026-12-23: three lost runs in one
+# session came from traps a reading of the text can decide). Never a
+# refusal: the reply's `warnings` lists what it found, and an edit or update
+# reports only what the file before it did not already have. Rules (b) and
+# (d) are ones AutoHotkey itself fails at RUN time on 2.0; (a) runs, but two
+# spellings of one variable are almost always a slip (measured 2026-12-23,
+# 2.0.26): inside a function — or a hotkey's braced block, which runs as one
+# (_LINT_HOTKEY_RE) — a name that is assigned is a local variable,
+# so `s := S(v)` reads the unset local ("This local variable has not been
+# assigned a value", Extra 's'), `gui := Gui()` likewise, and a parameter
+# `max` makes `Max(max, 2)` call the number ('has no method named "Call"').
+#   (b) a local (parameter, assigned, for / catch variable) that the same
+#       function also CALLS by its name, where that name is a function or
+#       class (the file's, its includes', VoiceKit's libraries', a built-in);
+#   (a) two spellings that differ only in case, both assigned in one
+#       function (rb := ... / rB := ...): one variable, names ignore case;
+#   (d) base: in an object literal with a value that isn't a string or a
+#       number (those are refused, _lint_saved_code) — unless it names a
+#       Prototype, which is what base is for.
+# A function with a bare `global` line (everything global) is skipped, a
+# name it declares global is not a local, and a local assigned a function
+# object (a fat arrow, Func(), .Bind(), ObjBindMethod) is meant to be called.
+# Not a rule: a local merely NAMED like a built-in (type, count) — legal and
+# common; only the call is a bug, and (b) is that.
+# ---------------------------------------------------------------------------
+LINT_MAX = 5
+_LINT_CALL_RE = re.compile(r"(?<![\w.%])([A-Za-z_]\w*)\s*\(")
+_LINT_FUNC_VALUE_RE = re.compile(r"=>|\bFunc\(|\.Bind\(|\bObjBindMethod\(|\bCallbackCreate\(",
+                                 re.IGNORECASE)
+_LINT_DECL_RE = re.compile(r"^\s*(global|local|static)\b(.*)$", re.IGNORECASE)
+_LINT_FOR_RE = re.compile(r"^\s*for\s+([\w \t,]+?)\s+in\b", re.IGNORECASE)
+_LINT_CATCH_RE = re.compile(r"\bcatch\b[^{]*?\bas\s+([A-Za-z_]\w*)", re.IGNORECASE)
+_LINT_BASE_RE = re.compile(r"(?i)(?:^|[{,])\s*base\s*:(?![=:])\s*([^,}\s][^,}]*)")
+_LINT_LIB_DEFS: dict = {}
+# A hotkey with a braced block ('^!+K:: {', or '{' alone on the next line):
+# AutoHotkey runs the block as a function (ThisHotkey its parameter), so its
+# names are local like a function's (review 2026-12-23: an in-process
+# module, all of whose code is in one, got no warnings). A hotstring
+# (':*:abc::') starts with ':' and is not one.
+_LINT_HOTKEY_RE = re.compile(r"^\s*([^\s:;'\"{}()=,][^:;'\"{}()=]*?)\s*::\s*(\{)?\s*$")
+
+
+def _lint_known_functions(own: list[str], path: Path | None) -> set:
+    """Lowercased names that are functions or classes for code saved at
+    `path`: its own definitions, its #Include chain (when it is on disk),
+    VoiceKit's libraries and AutoHotkey's built-ins."""
+    names = {n.lower() for n in own} | set(AHK_BUILTINS)
+    libs = [REPO_ROOT / "lib" / f for f in ("_Common.ahk", "Browser.ahk", "ExplorerSel.ahk",
+                                            "Workflow.ahk", "Excel.ahk")]
+    for p in libs + ([path] if path is not None else []):
+        try:
+            if p.exists():
+                key = (str(p).lower(), p.stat().st_mtime)
+                if key not in _LINT_LIB_DEFS:
+                    _LINT_LIB_DEFS[key] = set(ahk_defs_in_chain(p))
+                names |= _LINT_LIB_DEFS[key]
+        except (OSError, ValueError, RecursionError):
+            continue
+    return names
+
+
+def _lint_scopes(code: str) -> tuple[list[dict], list[str]]:
+    """The functions and methods of `code`, each {name, line, params, lines
+    [(n, bare)]} (a nested function is a scope of its own, and its lines are
+    not its parent's), and the names of the top-level functions."""
+    raw = (code or "").replace("\r\n", "\n").split("\n")
+    bare = [""] * len(raw)
+    for n, b in _code_lines(code or ""):
+        bare[n - 1] = b
+    # A method may be static; the signature scan wants the name first.
+    detect = [re.sub(r"(?i)^(\s*)static\s+(?=[A-Za-z_]\w*\()", r"\1", ln) for ln in raw]
+    scopes: list[dict] = []
+    stack: list[dict] = []
+    top: list[str] = []
+    classes: list[int] = []        # the depth each open class body started at
+    depth = 0
+    i = 0
+    while i < len(raw):
+        b = bare[i]
+        if not b.strip():
+            i += 1
+            continue
+        kind = None
+        m = _SNIP_DEF_START_RE.match(detect[i])
+        if m and m.group(1).lower() not in _AHK_KEYWORDS:
+            try:
+                kind = _ahk_def_kind(detect, i)
+            except IndexError:
+                kind = None
+        if kind:
+            k_kind, last, _rest = kind
+            sig = " ".join(_ahk_code_only(detect[j]) for j in range(i, last + 1))
+            inner = sig[sig.index("(") + 1:]
+            params = re.findall(r"(?:^|,)\s*(?:&|ByRef\s+)?([A-Za-z_]\w*)", inner.split(")")[0]
+                                if ")" in inner else inner)
+            sc = {"name": m.group(1), "line": i + 1, "params": params, "lines": [],
+                  "depth": depth}
+            if not stack and not (classes and depth > classes[-1]):
+                top.append(m.group(1))         # not a method
+            scopes.append(sc)
+            after = " ".join(bare[j] for j in range(i, last + 1))
+            after = after[after.find(")") + 1:] if ")" in after else ""
+            if k_kind == "arrow":
+                sc["lines"].append((i + 1, after))
+                i = last + 1
+                continue
+            stack.append(sc)
+            for j in range(i, last + 1):
+                depth += bare[j].count("{") - bare[j].count("}")
+            sc["lines"].append((i + 1, after))
+            if depth <= sc["depth"] and "{" in after:
+                stack.pop()               # a one-line braced body
+            i = last + 1
+            continue
+        hk = None if stack else _LINT_HOTKEY_RE.match(b)
+        if hk:
+            j = i
+            if not hk.group(2):
+                j = i + 1
+                while j < len(raw) and not bare[j].strip():
+                    j += 1
+                if j >= len(raw) or bare[j].strip() != "{":
+                    j = -1                 # a one-line hotkey: no scope of its own
+            if j >= 0:
+                key = hk.group(1).strip()
+                sc = {"name": key, "where": f"the {key} hotkey", "line": i + 1,
+                      "params": ["ThisHotkey"], "lines": [], "depth": depth}
+                scopes.append(sc)
+                stack.append(sc)
+                for k in range(i, j + 1):
+                    depth += bare[k].count("{") - bare[k].count("}")
+                i = j + 1
+                continue
+        if stack:
+            stack[-1]["lines"].append((i + 1, b))
+        elif _SNIP_CLASS_RE.match(b):
+            classes.append(depth)              # its methods are not top-level names
+        depth += b.count("{") - b.count("}")
+        while stack and depth <= stack[-1]["depth"]:
+            stack.pop()
+        while classes and depth <= classes[-1] and "}" in b:
+            classes.pop()
+        i += 1
+    return scopes, top
+
+
+def _lint_findings(code: str, path: Path | None = None) -> list[tuple[str, str, str, str]]:
+    """[(rule, function, name, sentence)] for `code` (see the rules above)."""
+    scopes, top = _lint_scopes(code)
+    known = None
+    out: list = []
+    for sc in scopes:
+        fn = sc["name"]
+        where = sc.get("where") or f"{fn}()"
+        assigned: dict = {}            # lower -> [(spelling, line, rhs)]
+        globals_: set = set()
+        assume_global = False
+        calls: dict = {}               # lower -> (spelling, line)
+        for p in sc["params"]:
+            assigned.setdefault(p.lower(), []).append((p, sc["line"], "", True))
+        for n, b in sc["lines"]:
+            d = _LINT_DECL_RE.match(b)
+            if d:
+                names = re.findall(r"(?:^|,)\s*([A-Za-z_]\w*)", d.group(2))
+                if d.group(1).lower() == "global":
+                    if not d.group(2).strip():
+                        assume_global = True
+                    globals_ |= {x.lower() for x in names}
+                else:
+                    for x in names:
+                        assigned.setdefault(x.lower(), []).append((x, n, d.group(2), False))
+            for mm in _SNIP_ASSIGN_RE.finditer(b):
+                nm = mm.group(1)
+                if nm.lower() in _AHK_KEYWORDS:
+                    continue
+                assigned.setdefault(nm.lower(), []).append((nm, n, b[mm.end():], False))
+            f = _LINT_FOR_RE.match(b)
+            if f:
+                for x in re.findall(r"[A-Za-z_]\w*", f.group(1)):
+                    assigned.setdefault(x.lower(), []).append((x, n, "", False))
+            c = _LINT_CATCH_RE.search(b)
+            if c:
+                assigned.setdefault(c.group(1).lower(), []).append((c.group(1), n, "", False))
+            for mm in _LINT_CALL_RE.finditer(b):
+                nm = mm.group(1)
+                if nm.lower() not in _AHK_KEYWORDS:
+                    calls.setdefault(nm.lower(), (nm, n))
+            bm = _LINT_BASE_RE.search(b)
+            if bm:
+                val = bm.group(1).strip()
+                if not re.match(r"[\"'\d+\-.]", val) and not re.search(r"(?i)prototype\s*$", val):
+                    out.append(("base", fn, val, f"line {n}: in {where}, base: {val} sets the "
+                                f"object's PROTOTYPE, not a field called base, and fails "
+                                f"unless {val} is an object meant as one; rename the field "
+                                f"(e.g. baseName)."))
+        if assume_global:
+            continue
+        for low, uses in assigned.items():
+            if low in globals_:
+                continue
+            if low in calls:
+                if any(_LINT_FUNC_VALUE_RE.search(rhs or "") for _s, _n, rhs, _p in uses):
+                    continue
+                if known is None:
+                    known = _lint_known_functions(top, path)
+                if low in known:
+                    spell, ln, _rhs, is_param = uses[0]
+                    cname, cline = calls[low]
+                    what = "a parameter" if is_param else f"a local variable (assigned on line {ln})"
+                    out.append(("call", fn, low,
+                                f"line {cline}: in {where}, {spell} is {what}, so {cname}(...) "
+                                f"calls that variable instead of {cname}() (names ignore "
+                                f"case); rename the variable, e.g. {spell}Val."))
+            spellings = sorted({s for s, _n, _r, p in uses if not p})
+            if len(spellings) > 1:
+                out.append(("case", fn, low,
+                            f"in {where}, {' and '.join(spellings)} are the same variable "
+                            f"(names ignore case): both are assigned, on lines "
+                            f"{', '.join(str(n) for s, n, _r, p in uses if not p)}."))
+    return out
+
+
+def _lint_warnings(code: str | None, before: str | None = None,
+                   path: Path | None = None) -> list[str]:
+    """The advisory warnings for saved `code` (at most LINT_MAX sentences and
+    a count); with `before`, only those the file before did not have (by
+    rule, function and name)."""
+    try:
+        found = _lint_findings(code or "", path)
+        if before is not None and found:
+            old = {(r, f.lower(), n.lower()) for r, f, n, _s in _lint_findings(before, path)}
+            found = [x for x in found if (x[0], x[1].lower(), x[2].lower()) not in old]
+    except Exception:              # noqa: BLE001 — advisory: a lint bug never blocks a write
+        return []
+    out = [s for _r, _f, _n, s in found[:LINT_MAX]]
+    if len(found) > LINT_MAX:
+        out.append(f"(and {len(found) - LINT_MAX} more)")
+    return out
+
+
+def _lint_reply(code: str | None, before: str | None = None, path: Path | None = None) -> dict:
+    """{'warnings': [...]} for a create / update / edit reply, or {}."""
+    w = _lint_warnings(code, before, path)
+    return {"warnings": w} if w else {}
+
+
+def _dropped_include_hint(target: Path, before: str, after: str, read_tool: str):
+    """The hint for _swap_validated when new code for `target` no longer has
+    an #Include line the old file had: None when no such line went, else a
+    function of AutoHotkey's error text that returns one sentence naming the
+    line that was dropped. It is only ever added to a load check that FAILED
+    (that check restores nothing because nothing was written): code that
+    loads is never blocked, because a reading of the source text can't be
+    sure what a dropped include still provides. The sentence matters because
+    the failure itself is a 'variable never assigned' warning that never
+    says the include is what went missing."""
+    def includes(text: str) -> dict:
+        # Relative specs resolve from the file's folder, or from the folder
+        # the last directory #Include named (that is what one does in v2).
+        out: dict = {}
+        folder = target.parent
+        for ln in text.splitlines():
+            m = _AHK_INCLUDE_RE.match(ln)
+            if not m or m.group(1).startswith("<"):
+                continue
+            s = re.sub(r"(?i)%A_LineFile%", lambda _m: str(target), m.group(1).strip())
+            s = re.sub(r"(?i)%A_ScriptDir%", lambda _m: str(target.parent), s)
+            if "%" in s:
+                continue
+            p = Path(s)
+            p = Path(os.path.normpath(str(p if p.is_absolute() else folder / p)))
+            if p.suffix.lower() != ".ahk":
+                if p.is_dir():
+                    folder = p
+                continue
+            out.setdefault(str(p).lower(), (p, ln.strip()))
+        return out
+
+    old, new = includes(before or ""), includes(after or "")
+    dropped = [v for k, v in old.items() if k not in new and v[0].exists()]
+    if not dropped:
+        return None
+
+    def hint(err: str) -> str:
+        words = [w.lower() for w in re.findall(r"[A-Za-z_]\w*", err or "")]
+        named = ""
+        for p, _line in dropped:
+            defs = ahk_defs_in_chain(p)
+            hit = next((w for w in words if w in defs and w not in AHK_BUILTINS
+                        and w not in _AHK_KEYWORDS), "")
+            if hit:
+                named = defs[hit][0][0]
+                break
+        lines = " and ".join(line for _p, line in dropped)
+        files = " and ".join(_vk_rel(p) for p, _line in dropped)
+        among = f" ({named}() among them)" if named else ""
+        return (f"The new code no longer has the line {lines}, so the functions "
+                f"{files} defines{among} are no longer available. Put that line back "
+                f"({read_tool} shows the current file).")
+    return hint
+
+
 def _text_sha256(text: str) -> str:
     """THE content hash of an editable file, as every read/edit/update tool
     reports it (body_sha256 / source_sha256) and expected_sha256 is checked
@@ -3820,28 +6113,11 @@ def _splice_all(src: str, pairs: list[tuple[str, str]], read_hint: str) -> str:
     return out
 
 
-def _undo_for(src: str, edited: str, pairs: list[tuple[str, str]], tool: str) -> dict:
-    """The undo a reply can honestly promise. The inverse of a batch is the
-    reversed list with the strings swapped — but only when each swapped
-    splice would itself match exactly once (a new_string that is empty, or
-    that already occurred elsewhere, can't be found again uniquely). So the
-    inverse is replayed in memory, and offered only if it gives back the
-    exact original."""
-    inverse = [(nw, o) for o, nw in reversed(pairs)]
-    try:
-        ok = _splice_all(edited, inverse, "") == src
-    except VoiceKitError:
-        ok = False
-    if not ok:
-        return {"undo": (f"No exact inverse: swapping the strings back wouldn't match "
-                         f"exactly once (an empty new_string, or one that also appears "
-                         f"elsewhere). To undo, {tool} again with old_string/new_string "
-                         f"that include more surrounding context.")}
-    if len(pairs) == 1:
-        return {"undo": f"Call {tool} again with old_string and new_string swapped."}
-    return {"undo": f"Call {tool} again with edits=undo_edits (this batch reversed, "
-                    f"each pair swapped).",
-            "undo_edits": [{"old_string": o, "new_string": nw} for o, nw in inverse]}
+def _sha_change(before: str, after: str) -> str:
+    """'<old12> -> <new12>' for a created.log line: which state an edit,
+    update or restore replaced with which (_text_sha256, the id the saved
+    versions and the read tools use)."""
+    return f"{_text_sha256(before)[:12]} -> {_text_sha256(after)[:12]}"
 
 
 def _splice_once(src: str, old_string: str, new_string: str, read_hint: str) -> str:
@@ -3868,9 +6144,14 @@ def _splice_once(src: str, old_string: str, new_string: str, read_hint: str) -> 
 
 @_serialized
 def edit_hotkey_module(name: str, old_string: str | None = None, new_string: str | None = None,
-                       *, edits: list | None = None, expected_sha256: str | None = None) -> dict:
+                       *, edits: list | None = None, expected_sha256: str | None = None,
+                       draft: bool = False) -> dict:
     """Exact-match splice into a hotkey module's code — file-Edit-tool
     semantics: old_string must appear in the current code exactly once.
+
+    draft=True splices the module's DRAFT (no press runs it; started from a
+    copy of the body when there is none yet), checked against draft_sha256;
+    enable_module switches it in.
 
     edits=[{old_string, new_string}, ...] applies several splices in order
     to an in-memory copy (each exact-once at its turn), then ONE load check
@@ -3890,22 +6171,25 @@ def edit_hotkey_module(name: str, old_string: str | None = None, new_string: str
 
     The edited file must still load: a copy is /validate'd before it replaces
     the file, so a typo'd splice can never brick the module (or, for an
-    in-process one, the master). An unwanted edit is undone by calling again
-    with the two strings swapped (a batch: `undo_edits`, the list reversed
-    and swapped) — which is why there is no backup file here like the
-    replace path keeps; the reply only offers that inverse after replaying
-    it in memory (_undo_for)."""
+    in-process one, the master). Every edit keeps the file it overwrote as a
+    saved version (_bank_previous), so an unwanted edit is undone with
+    update_hotkey_module(name, restore='previous') and the reply echoes
+    nothing back (before 2026-12-23 it carried the inverse splices,
+    undo_edits, up to 1,500 characters)."""
     pairs = _edit_list(old_string, new_string, edits)
     for i, (_o, nw) in enumerate(pairs, 1):
         _no_tokens(nw, "new_string" if len(pairs) == 1 else f"edits[{i}].new_string")
-    phrase, base, module = _require_module(name, "edited")
+    phrase, base, module = _require_module(name, "edited", changing=True)
+    if draft:
+        return _draft_write(phrase, base, lambda src: _splice_all(src, pairs, _DRAFT_READ),
+                            expected_sha256, "edited")
     body_file = REPO_ROOT / _body_rel(base)
     isolated = body_file.exists()
     target = body_file if isolated else module
     # Normalize to LF before matching: generated files are LF, but a body the
     # user touched in Notepad is CRLF, and an agent's old_string (written with
     # plain \n) would then never match. AHK reads either; LF is canonical.
-    src = _read_text_any(target).replace("\r\n", "\n")
+    src = _read_text_strict(target).replace("\r\n", "\n")     # spliced and written back
     _check_expected_sha(expected_sha256, src, target, "read_hotkey_module")
     edited = _splice_all(src, pairs, "read_hotkey_module")
     _lint_saved_code(edited, target.name, before=src)
@@ -3916,23 +6200,26 @@ def edit_hotkey_module(name: str, old_string: str | None = None, new_string: str
         ("That edit" if len(pairs) == 1 else f"Those {len(pairs)} edits (checked together)")
         + " would stop the module loading, so nothing was written and nothing changed:",
         provided=None if isolated else _master_provided(exclude=target),
-        against=src, read_tool="read_hotkey_module")
-    out = {"type": "hotkey_module", "phrase": phrase, "base": base,
-           "isolated": isolated, "file": str(target), "edited": True,
-           "edits_applied": len(pairs),
-           "body_sha256": _text_sha256(edited),
-           "body_length": len(edited),
-           **_undo_for(src, edited, pairs, "edit_hotkey_module")}
-    if isolated:
-        # A body runs fresh on every press — nothing to reload.
-        out["note"] = _isolated_live_note(base)
-    else:
+        against=src, read_tool="read_hotkey_module",
+        hint=_dropped_include_hint(target, src, edited, "read_hotkey_module"),
+        # The file as it was is a saved version (kept before the swap): undo
+        # is update_hotkey_module(name, restore='previous'), so the reply
+        # carries only the new hash (expected_sha256 for the next edit) —
+        # nothing the caller sent comes back.
+        bank=_banker(_MODULE_BACKUPS, base, "previous_body",
+                     (target, "body" if isolated else "module")))
+    if not isolated:
         rl = _reload_outcome("the change")
         _undo_if_parked(rel, snap, was_parked)
-        out.update(rl)
-        out["note"] = ("The module runs inside the resident VoiceKit. " + rl["reload_note"]
-                       + _also_parked_note(rel))
-    log(f"edit hotkey | {phrase} | {target.name}")
+    out = {"body_sha256": _text_sha256(edited), **_lint_reply(edited, before=src)}
+    if isolated:
+        # A body runs fresh on every press — nothing to reload.
+        news = _isolated_news(base)
+        if news:
+            out["note"] = news
+    else:
+        out.update(_reload_reply(rl, _also_parked_note(rel)))
+    log(f"hotkey edited | {phrase} | {target.name} | {_sha_change(src, edited)}")
     return out
 
 
@@ -3967,8 +6254,87 @@ def _defines_combo(code: str, key: str) -> bool:
     return False
 
 
+_DRAFT_READ = "read_hotkey_module(version='draft')"
+
+
+def _draft_write(phrase: str, base: str, change, expected_sha256: str | None,
+                 verb: str) -> dict:
+    """edit / update_hotkey_module(draft=True): `change(src)` -> the new
+    draft text, where src is the draft (or, when there is none yet, the
+    body it starts from), LF. Load-checked as a copy and moved into place
+    like a body (_swap_validated), refused if the draft changed meanwhile;
+    no saved version (those are the live body's) and no reload."""
+    body = _require_draftable(base)
+    target = _draft_file(base)
+    had = target.exists()
+    src = _read_text_strict(target if had else body).replace("\r\n", "\n")
+    _check_expected_sha(expected_sha256, src, target if had else body,
+                        _DRAFT_READ if had else "read_hotkey_module")
+    new_text = change(src)
+    if had and _text_sha256(new_text) == _text_sha256(src):
+        return {"draft_sha256": _text_sha256(src), "unchanged": True,
+                "note": "The new code is the same as the draft now: nothing was written."}
+    _lint_saved_code(new_text, target.name, before=src)
+    _swap_validated(target, new_text,
+                    "The draft wouldn't load, so nothing was written and nothing changed (the "
+                    "live body is untouched):",
+                    against=src if had else None, read_tool=_DRAFT_READ,
+                    hint=_dropped_include_hint(target, src, new_text, _DRAFT_READ))
+    log(f"hotkey draft {verb} | {phrase} | {target.name} | {_sha_change(src, new_text)}")
+    out = {"draft_sha256": _text_sha256(new_text), **_lint_reply(new_text, before=src)}
+    if not had:
+        out["note"] = "A draft now stands beside the live body. " + _DRAFT_NOTE
+    return out
+
+
 @_serialized
-def update_hotkey_module(name: str, code: str, *, expected_sha256: str | None = None) -> dict:
+def enable_module(name: str, discard: bool = False) -> dict:
+    """Switch a hotkey module's draft in as its live body, or (discard=True)
+    throw the draft away (C1). The draft is load-checked as the body's copy
+    and moved over it (_swap_validated, refused if the body changed during
+    the check); the body it replaces becomes a saved version
+    (update_hotkey_module(restore='previous') undoes the switch). No reload:
+    a body runs fresh on every press."""
+    phrase, base, module = _require_module(name, "enabled", changing=True)
+    base = _disk_base(module, base)
+    draft = _draft_file(base)
+    if not draft.exists():
+        raise VoiceKitError(f"'{space_out(base)}' has no draft to "
+                            f"{'discard' if discard else 'switch in'}: draft=True on "
+                            f"create / edit / update_hotkey_module writes one.")
+    if discard:
+        draft.unlink()
+        log(f"hotkey draft discarded | {phrase} | {draft.name}")
+        return {"discarded": True}
+    body = _require_draftable(base)
+    text = _read_text_strict(draft).replace("\r\n", "\n")
+    current = _read_text_any(body)
+    if _text_sha256(text) == _text_sha256(current):
+        draft.unlink()
+        return {"body_sha256": _text_sha256(current), "unchanged": True,
+                "note": "The draft was the same as the live body: the draft is gone and "
+                        "nothing else changed."}
+    snap = _swap_validated(body, text,
+                           "The draft wouldn't load as the body, so nothing was changed:",
+                           against=current, read_tool="read_hotkey_module",
+                           bank=_banker(_MODULE_BACKUPS, base, "previous_body", (body, "body")))
+    banked = snap.banked
+    try:
+        draft.unlink()
+    except OSError:
+        pass
+    log(f"hotkey enabled | {phrase} | {body.name} | {_sha_change(current, text)}")
+    out = {"body_sha256": _text_sha256(text), **banked}
+    news = _isolated_news(base)
+    if news:
+        out["note"] = news
+    return out
+
+
+@_serialized
+def update_hotkey_module(name: str, code: str | None = None, *,
+                         expected_sha256: str | None = None, restore: str | None = None,
+                         draft: bool = False) -> dict:
     """Replace a hotkey module's code in full — the write half of the
     read_hotkey_module round trip, for rewrites too broad for
     edit_hotkey_module's splices.
@@ -3984,25 +6350,52 @@ def update_hotkey_module(name: str, code: str, *, expected_sha256: str | None = 
 
     The new code is load-checked as a copy before it replaces the file
     (_swap_validated), so a failure leaves the file untouched; the
-    overwritten file is banked one step deep in logs\\module-backups\\ (the
-    same slot a create replace uses) and comes back via
-    read_hotkey_module(name, previous=True). expected_sha256 refuses the
-    write when the file changed since it was read (another session).
+    overwritten file is kept as a saved version in
+    logs\\module-backups\\<Base>\\ (as a create replace and an edit keep
+    theirs). restore='previous' or a version id writes a saved version back
+    instead of `code`, through every check below, keeping what it replaces
+    too. expected_sha256 refuses the write when the file changed since it
+    was read (another session). Code equal to the file's is no write at all.
 
     An in-process module file IS its key binding, so the new code must still
     define the registered combo — dropping ^!+<key> would leave
     bridge-map.txt, press_hotkey and the user's hand-made Voice Access
     pairing pointing at a dead key. Changing a combo stays
-    delete-then-recreate, exactly as it is for a create replace."""
-    _no_tokens(code, "code")
-    phrase, base, module = _require_module(name, "changed")
-    if not (code or "").strip():
+    delete-then-recreate, exactly as it is for a create replace.
+
+    draft=True writes the module's DRAFT instead (_draft_write; a restore
+    puts a saved version of the body there), checked against draft_sha256."""
+    restore = (restore or "").strip() or None
+    if restore is None:
+        _no_tokens(code, "code")
+    elif code is not None:
+        raise VoiceKitError("Pass code (new code) or restore (a saved version), not both.")
+    phrase, base, module = _require_module(name, "changed", changing=True)
+    if restore is None and not (code or "").strip():
         raise VoiceKitError("The new code is empty — to remove a module, use "
                             "delete_automation.")
 
     body_file = REPO_ROOT / _body_rel(base)
     isolated = body_file.exists()
     target = body_file if isolated else module
+    restored = kind_note = ""
+    if restore is not None:
+        restored, _saved, code = _read_version(_MODULE_BACKUPS, base, restore)
+        # A version goes back only into the kind of file it came from (a
+        # draft is a body).
+        kind_note = _restore_kind_check(base, restored,
+                                        "body" if isolated or draft else "module",
+                                        _module_bridge_key(base), code)
+    if draft:
+        # draft=True: the same full-file write into the draft (a saved
+        # version of the body, restore=, included).
+        new_draft = code.replace("\r\n", "\n").strip("\n") + "\n"
+        out = _draft_write(phrase, base, lambda _src: new_draft, expected_sha256, "updated")
+        if restored:
+            out["restored"] = restored
+        if kind_note:
+            out["note"] = (out.get("note", "") + " " + kind_note).strip()
+        return out
 
     key = _module_bridge_key(base)
     if not isolated and key and not _defines_combo(code, key):
@@ -4018,16 +6411,23 @@ def update_hotkey_module(name: str, code: str, *, expected_sha256: str | None = 
     current = _read_text_any(target)
     _check_expected_sha(expected_sha256, current, target, "read_hotkey_module")
     new_text = code.replace("\r\n", "\n").strip("\n") + "\n"
-    _lint_saved_code(new_text, "code", before=current)
     rel = f"hotkeys\\{base}.ahk"
     was_parked = _was_parked(rel)
+    if _text_sha256(new_text) == _text_sha256(current) and not was_parked:
+        # A parked module's same code still goes through: an update that
+        # loads is what switches its #Include back on.
+        return _unchanged_reply("body_sha256", new_text, restored)
+    _lint_saved_code(new_text, "code", before=current)
     # Checked as a copy and moved into place (_swap_validated): a press
     # during the check runs the old file, never the unchecked one.
     snap = _swap_validated(
         target, new_text,
         "The new code failed to load, so the module was left exactly as it was:",
         provided=None if isolated else _master_provided(exclude=target),
-        against=current, read_tool="read_hotkey_module")
+        against=current, read_tool="read_hotkey_module",
+        hint=_dropped_include_hint(target, current, new_text, "read_hotkey_module"),
+        bank=_banker(_MODULE_BACKUPS, base, "previous_body",
+                     (target, "body" if isolated else "module")))
 
     unparked = False
     rl: dict = {}
@@ -4039,27 +6439,26 @@ def update_hotkey_module(name: str, code: str, *, expected_sha256: str | None = 
             unparked = _uncomment_include(rel)
         rl = _reload_outcome("the change")
         _undo_if_parked(rel, snap, was_parked)
-    banked = _bank_previous(_MODULE_BACKUPS, base, snap.prev(target), "previous_body")
-    log(f"hotkey updated | {phrase} | {target.name}")
-    if isolated:
-        note = _isolated_live_note(base)
-    else:
-        note = "The module runs inside the resident VoiceKit. " + rl["reload_note"]
+    banked = snap.banked
+    log(f"hotkey updated | {phrase} | {target.name} | {_sha_change(current, new_text)}"
+        + (f" | restored {restored}" if restored else ""))
+    # The new hash and the overwritten one (a saved version now:
+    # restore='previous' undoes this); notes only when they are news.
+    note = kind_note
     if unparked:
-        note += (" Its #Include had been commented out (quarantined after a "
-                 "failed load) and is switched back on.")
-    if not isolated:
-        note += _also_parked_note(rel)
-    note += (" read_hotkey_module(name, previous=True) returns the overwritten "
-             "version if this needs undoing.")
-    return {
-        "type": "hotkey_module", "phrase": phrase, "base": base,
-        "isolated": isolated, "file": str(target), "updated": True,
-        "bridge_key": f"Ctrl+Alt+Shift+{key}" if key else "",
-        "body_sha256": _text_sha256(new_text), "body_length": len(new_text),
-        **banked, **rl,
-        "note": note,
-    }
+        note = (note + " Its #Include had been commented out (quarantined after a failed "
+                "load) and is switched back on.").strip()
+    out = {"body_sha256": _text_sha256(new_text), **banked,
+           **_lint_reply(new_text, before=current)}
+    if restored:
+        out["restored"] = restored
+    if isolated:
+        note = (note + " " + _isolated_news(base)).strip()
+        if note:
+            out["note"] = note
+    else:
+        out.update(_reload_reply(rl, note + _also_parked_note(rel)))
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -4136,12 +6535,14 @@ def _macro_description(txt: str, cap: int = 400) -> str:
     return desc if len(desc) <= cap else desc[:cap].rstrip() + " …"
 
 
-def _near_miss(base: str) -> str:
+def _near_miss(base: str, kind: str | None = None) -> str:
     """What `base` DOES exist as, for a tool that looked for something it
     isn't. The index knows — an error that stops at "no <X> named that" while
     a same-named script sits in macros\\ costs the caller a whole reasoning
-    loop rediscovering it (2026-08-05 feedback, item 4). "" when the name
-    matches nothing at all."""
+    loop rediscovering it (2026-08-05 feedback, item 4). When it exists as
+    nothing and `kind` is given, up to three close names of that kind
+    (_close_matches); otherwise ""."""
+    wanted_kind = kind
     disp = space_out(base)
     hits: list[str] = []
     if _steps_file(base).exists():
@@ -4166,8 +6567,12 @@ def _near_miss(base: str) -> str:
     if _module_file(base).exists():
         hits.append(f"a hotkey module — read_hotkey_module('{disp}') has its "
                     f"code, press_hotkey('{disp}') triggers it")
+    elif base.lower() not in RESERVED_MODULE_BASES and _module_registered(base):
+        hits.append(f"a hotkey module whose file is gone (hotkeys\\_index.ahk or "
+                    f"bridge-map.txt still lists it) — delete_automation('{disp}', "
+                    f"type='hotkey_module') removes its lines")
     if not hits:
-        return ""
+        return _close_matches(base, wanted_kind) if wanted_kind else ""
     return f" '{base}' does exist, as " + "; and as ".join(hits) + "."
 
 
@@ -4180,52 +6585,57 @@ _MACRO_KIND_NOTES = {
     "ai_action": ("An AI action's generated macro — its behavior lives in the "
                   "prompt file (read_ai_prompt / update_ai_prompt), which is "
                   "usually what you want to change."),
-    "opens": ("A no-code 'Open Something' macro. update_macro replaces it; "
-              "edit_macro splices one change."),
-    "raw_script": ("A hand-written script. update_macro replaces it (backed up, "
-                   "load-checked); edit_macro splices one change."),
 }
 
 
-def read_macro_source(name: str, previous: bool = False) -> dict:
+def read_macro_source(name: str, previous: bool = False, version: str | None = None,
+                      part: str | None = None) -> dict:
     """The full source of macros\\<Base>.ahk, so a debugging session never
     again needs a human to open the file and paste 250 lines into chat.
 
-    previous=True returns the version the last update_macro overwrote (banked
-    in logs\\macro-backups\\) — the undo path, mirroring
-    read_hotkey_module(previous=True)."""
-    phrase, base = _require_name(name)
+    version= ('list', 'previous' or an id) reads the saved versions every
+    edit and update keeps (logs\\macro-backups\\<Base>\\), mirroring
+    read_hotkey_module; previous=True is version='previous'. part= reads a
+    piece (_source_part); source_sha256 stays the whole file's."""
+    phrase, base = _lookup_name(name, lambda b: _macro_file(b).exists(), changing=False)
     macro, txt, kind = _macro_info(base)
     if not kind:
-        raise VoiceKitError(f"No macro named '{base}' (looked for "
-                            f"macros\\{base}.ahk).{_near_miss(base)}")
-    if previous:
-        backup, text = _read_backup(
-            _MACRO_BACKUPS, base, "a backup is written when update_macro overwrites "
-                                  "it, and it hasn't been updated.")
-        return {"type": "macro", "phrase": phrase, "base": base, "previous": True,
-                "file": str(backup), "source": text,
-                "note": "The full file as it stood before the last update_macro."}
-    out = {"type": "macro", "phrase": phrase, "base": base,
-           "name": space_out(base), "kind": kind, "file": str(macro),
-           "source": txt,
-           # Pass back as expected_sha256 to edit/update: refused if it changed since.
-           "source_sha256": _text_sha256(txt),
-           "note": _MACRO_KIND_NOTES[kind]}
-    desc = _macro_description(txt)
-    if desc:
-        out["description"] = desc
+        raise VoiceKitError(f"No macro named '{_given(name)}' (looked for "
+                            f"macros\\{base}.ahk).{_near_miss(base, 'macro')}")
+    if previous and not version:
+        version = "previous"
+    if version:
+        return _version_reply(_MACRO_BACKUPS, base, version, "source", "update_macro", part)
+    # Named as the file on disk spells it (AskAI, as list_automations shows
+    # it). The header comment is in `source`, so no separate description.
+    base = _disk_base(macro, base)
+    out = {"name": space_out(base)}
+    if base != space_out(base).replace(" ", ""):
+        out["base"] = base
+    out.update({"kind": kind, "file": str(_macro_file(base))})
+    if part:
+        out.update(_source_part(txt, part))
+    else:
+        out["source"] = txt
+    # Pass back as expected_sha256 to edit/update: refused if it changed since.
+    # Always the WHOLE file's, a part read included.
+    out["source_sha256"] = _text_sha256(txt)
+    # A note only where the next step isn't the obvious edit_macro / update_macro
+    # (a part read keeps only the two that say "don't edit this").
+    if kind in _MACRO_KIND_NOTES and (not part or kind in ("tool", "workflow_stub")):
+        out["note"] = _MACRO_KIND_NOTES[kind]
     return out
 
 
-def _updatable_macro(base: str, verb: str) -> Path:
+def _updatable_macro(base: str, verb: str, asked: str = "") -> Path:
     """The macros\\ file `verb` may change, with the guards both write paths
     share: builtins are VoiceKit's own machinery, and a workflow stub is
-    regenerated on every save so editing it only creates a lie."""
+    regenerated on every save so editing it only creates a lie. `asked`:
+    the name as the caller gave it, for the not-found error."""
     macro, _txt, kind = _macro_info(base)
     if not kind:
-        raise VoiceKitError(f"No macro named '{base}' to {verb} — create a new one "
-                            f"with create_launch_macro.{_near_miss(base)}")
+        raise VoiceKitError(f"No macro named '{asked or base}' to {verb} — create a new one "
+                            f"with create_launch_macro.{_near_miss(base, 'macro')}")
     if kind == "tool":
         raise VoiceKitError(f"'{base}' is part of VoiceKit itself and can't be "
                             f"changed this way.")
@@ -4238,7 +6648,8 @@ def _updatable_macro(base: str, verb: str) -> Path:
     return macro
 
 
-def update_macro(name: str, ahk_source: str, *, expected_sha256: str | None = None) -> dict:
+def update_macro(name: str, ahk_source: str | None = None, *,
+                 expected_sha256: str | None = None, restore: str | None = None) -> dict:
     """Replace a macro's source in full — the write half of the read/patch
     loop (an agent used to produce a patch a human then had to hand-apply).
 
@@ -4246,36 +6657,56 @@ def update_macro(name: str, ahk_source: str, *, expected_sha256: str | None = No
     copy before it replaces the file (_swap_validated — a run started during
     the check gets the old file, never the unchecked one), reusing the
     create-tools' discard rule: a broken write must never be what's left
-    behind. The overwritten file is banked one step deep (logs\\macro-backups\\,
-    raw bytes) and retrievable via read_macro_source(name, previous=True), so
-    an unwanted overwrite stays undoable without the response echoing it.
-    expected_sha256 (read_macro_source's source_sha256) refuses the write when
-    the file changed since it was read."""
-    _no_tokens(ahk_source, "ahk_source")
-    phrase, base = _require_name(name)
-    if not (ahk_source or "").strip():
+    behind. The overwritten file is kept as a saved version (logs\\macro-
+    backups\\<Base>\\, raw bytes), so an unwanted overwrite stays undoable
+    without the response echoing it. restore='previous' or a version id
+    (read_macro_source(version='list')) writes that saved version back
+    instead of ahk_source, through the same checks, and keeps what it
+    replaces too. expected_sha256 (read_macro_source's source_sha256)
+    refuses the write when the file changed since it was read. New text
+    equal to the file's is no write at all (unchanged)."""
+    restore = (restore or "").strip() or None
+    if restore is None:
+        _no_tokens(ahk_source, "ahk_source")
+    elif ahk_source is not None:
+        raise VoiceKitError("Pass ahk_source (new code) or restore (a saved version), not both.")
+    phrase, base = _lookup_name(name, lambda b: _macro_file(b).exists(), changing=True,
+                                verb="update")
+    if restore is None and not (ahk_source or "").strip():
         raise VoiceKitError("The new source is empty — to remove a macro, use "
                             "delete_automation.")
-    macro = _updatable_macro(base, "update")
+    macro = _updatable_macro(base, "update", _given(name))
     current = _read_text_any(macro)
     _check_expected_sha(expected_sha256, current, macro, "read_macro_source")
+    restored = ""
+    if restore is not None:
+        restored, _saved, ahk_source = _read_version(_MACRO_BACKUPS, base, restore)
     new_text = ahk_source.replace("\r\n", "\n").strip("\n") + "\n"
+    if _text_sha256(new_text) == _text_sha256(current):
+        return _unchanged_reply("source_sha256", new_text, restored)
     _lint_saved_code(new_text, "ahk_source", before=current)
-    prev = _swap_validated(
+    banked = _swap_validated(
         macro, new_text,
         "The new source failed to load, so the macro was left exactly as it was:",
-        against=current, read_tool="read_macro_source").prev(macro)
-    banked = _bank_previous(_MACRO_BACKUPS, base, prev, "previous_source")
-    log(f"macro updated | {base}")
-    return {
-        "type": "macro", "phrase": phrase, "base": base, "file": str(macro),
-        "updated": True,
-        "source_sha256": _text_sha256(new_text), "source_length": len(new_text),
-        **banked,
-        "note": ("Live on its next run — macros run fresh each time, so nothing needs "
-                 "reloading. read_macro_source(name, previous=True) returns the "
-                 "overwritten version if this needs undoing."),
-    }
+        against=current, read_tool="read_macro_source",
+        hint=_dropped_include_hint(macro, current, new_text, "read_macro_source"),
+        bank=_banker(_MACRO_BACKUPS, base, "previous_source", (macro, ""))).banked
+    log(f"macro updated | {base} | {_sha_change(current, new_text)}"
+        + (f" | restored {restored}" if restored else ""))
+    # Live on its next run (a macro runs fresh each time). The new hash and the
+    # overwritten one (a saved version now: restore='previous' undoes this).
+    out = {"source_sha256": _text_sha256(new_text), **banked,
+           **_lint_reply(new_text, before=current)}
+    if restored:
+        out["restored"] = restored
+    return out
+
+
+def _unchanged_reply(field: str, text: str, restored: str) -> dict:
+    """An update whose text equals the file's: nothing is written or kept."""
+    return {field: _text_sha256(text), "unchanged": True,
+            "note": ("That saved version is" if restored else "The new code is")
+                    + " the same as the file now: nothing was written."}
 
 
 def edit_macro(name: str, old_string: str | None = None, new_string: str | None = None,
@@ -4285,14 +6716,15 @@ def edit_macro(name: str, old_string: str | None = None, new_string: str | None 
     (or edits=[...]: several splices applied in order, ONE load check, ONE
     write), the edited text is load-checked as a copy before it replaces the
     file, expected_sha256 refuses a file someone changed since it was read,
-    and undo is the same call with the strings swapped (a batch: undo_edits)
-    — which is why there's no backup file here, unlike update_macro."""
+    and the file as it was is kept as a saved version, so undo is
+    update_macro(name, restore='previous')."""
     pairs = _edit_list(old_string, new_string, edits)
     for i, (_o, nw) in enumerate(pairs, 1):
         _no_tokens(nw, "new_string" if len(pairs) == 1 else f"edits[{i}].new_string")
-    phrase, base = _require_name(name)
-    macro = _updatable_macro(base, "edit")
-    src = _read_text_any(macro).replace("\r\n", "\n")
+    phrase, base = _lookup_name(name, lambda b: _macro_file(b).exists(), changing=True,
+                                verb="edit")
+    macro = _updatable_macro(base, "edit", _given(name))
+    src = _read_text_strict(macro).replace("\r\n", "\n")      # spliced and written back
     _check_expected_sha(expected_sha256, src, macro, "read_macro_source")
     edited = _splice_all(src, pairs, "read_macro_source")
     _lint_saved_code(edited, macro.name, before=src)
@@ -4301,16 +6733,14 @@ def edit_macro(name: str, old_string: str | None = None, new_string: str | None 
                      f"Those {len(pairs)} edits (checked together)")
                     + " would stop the macro loading, so nothing was written and "
                       "nothing changed:",
-                    against=src, read_tool="read_macro_source")
-    log(f"macro edited | {base}")
-    return {
-        "type": "macro", "phrase": phrase, "base": base, "file": str(macro),
-        "edited": True, "edits_applied": len(pairs),
-        "source_sha256": _text_sha256(edited),
-        "source_length": len(edited),
-        "note": "Live on its next run — macros run fresh each time, so nothing needs reloading.",
-        **_undo_for(src, edited, pairs, "edit_macro"),
-    }
+                    against=src, read_tool="read_macro_source",
+                    hint=_dropped_include_hint(macro, src, edited, "read_macro_source"),
+                    bank=_banker(_MACRO_BACKUPS, base, "previous_source", (macro, "")))
+    log(f"macro edited | {base} | {_sha_change(src, edited)}")
+    # Live on its next run (a macro runs fresh each time). Only the new hash
+    # (expected_sha256 for the next edit): the file as it was is a saved
+    # version, so undo is update_macro(name, restore='previous').
+    return {"source_sha256": _text_sha256(edited), **_lint_reply(edited, before=src)}
 
 
 # ---------------------------------------------------------------------------
@@ -4321,9 +6751,12 @@ def edit_macro(name: str, old_string: str | None = None, new_string: str | None 
 # ---------------------------------------------------------------------------
 LOG_FILES = {
     "activity": ("created.log",
-                 "one line per notable event — automations created/deleted, "
-                 "quarantines, and per-run lines tools write via Log() "
-                 "(Split Pages: 'split-pages | <saved> of <pages> | <file>')"),
+                 "one line per notable event — automations created ('macro', "
+                 "'workflow', 'hotkey', ...), edited or updated (old -> new hash), "
+                 "deleted; every MCP launch ('mcp run | <name> | <mode> | <job "
+                 "id>') and stop_job of one ('stop run'); quarantines; and per-run "
+                 "lines tools write via Log() (Split Pages: 'split-pages | <saved> "
+                 "of <pages> | <file>')"),
     "errors": ("errors.log",
                "uncaught AutoHotkey errors from the resident VoiceKit AND every "
                "macro/body process — script name, message, file+line (the text "
@@ -4334,20 +6767,63 @@ LOG_FILES = {
 }
 
 
-def read_log(log: str = "activity", tail: int = 50, filter: str | None = None) -> dict:
+LOG_TAIL_MAX = 500
+# A log line's leading time stamp: created.log '2026-08-05 22:02 | ...',
+# errors.log '2026-09-01 19:29:40 | ...', workflow-runs.log '... 17:41:21  Base  ...'.
+_LOG_STAMP_RE = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}(?::\d{2})?)(?:\s*\|\s*|\s+)")
+
+
+def _fold_repeats(lines: list[str]) -> list[str]:
+    """Runs of consecutive lines that are the same apart from their time
+    stamp become ONE line — the last of the run — with '(xN since <first
+    stamp>)' after it. A log tail used to be mostly one line twenty times
+    (an edit loop, a watchdog restart every few hours)."""
+    out: list[str] = []
+    run_key, run_first, run_n = None, "", 0
+
+    def flush(last: str):
+        if run_n > 1:
+            out[-1] = f"{last}  (x{run_n} since {run_first})"
+
+    for line in lines:
+        m = _LOG_STAMP_RE.match(line)
+        key = line[m.end():] if m else line
+        if key == run_key:
+            run_n += 1
+            out[-1] = line
+            continue
+        flush(out[-1] if out else "")
+        out.append(line)
+        run_key, run_first, run_n = key, (m.group(1) if m else ""), 1
+    if out:
+        flush(out[-1])
+    return out
+
+
+def read_log(log: str = "activity", tail: int = 20, filter: str | None = None) -> dict:
     """The tail of one of VoiceKit's logs, newest last. `filter` (a
     case-insensitive substring) is applied BEFORE the tail, so
     read_log('activity', 20, 'split-pages') is the last 20 Split Pages runs
-    however much else happened in between."""
+    however much else happened in between. Runs of identical lines (apart
+    from their time stamp) come back as one line with a count
+    (_fold_repeats); `tail` counts those folded lines, and total_lines /
+    matched_lines count the file's real lines."""
     key = (log or "activity").strip().lower()
     if key not in LOG_FILES:
         raise VoiceKitError(
             f"No log called '{log}'. Available: "
             + "; ".join(f"'{k}' ({v[0]})" for k, v in LOG_FILES.items()) + ".")
-    fname, desc = LOG_FILES[key]
+    want = _as_int(tail, 20)
+    if want <= 0:
+        raise VoiceKitError("tail must be 1 or more: it is how many of the newest lines "
+                            "come back (default 20).")
+    fname = LOG_FILES[key][0]
     p = REPO_ROOT / "logs" / fname
-    tail = max(1, min(_as_int(tail, 50), 500))
-    out: dict = {"log": key, "file": str(p), "description": desc}
+    notes = []
+    if want > LOG_TAIL_MAX:
+        notes.append(f"tail={want} was capped at {LOG_TAIL_MAX}.")
+        want = LOG_TAIL_MAX
+    out: dict = {"log": key}
     if not p.exists():
         out["lines"] = []
         out["note"] = (f"logs\\{fname} doesn't exist yet — nothing has been "
@@ -4359,14 +6835,35 @@ def read_log(log: str = "activity", tail: int = 50, filter: str | None = None) -
         needle = str(filter).strip().lower()
         lines = [l for l in lines if needle in l.lower()]
         out["matched_lines"] = len(lines)
-    out["lines"] = lines[-tail:]
-    if len(lines) > tail:
-        out["note"] = (f"Showing the newest {tail} of {len(lines)} "
-                       f"{'matching ' if filter else ''}lines — raise 'tail' "
-                       f"(max 500) for more.")
+    folded = _fold_repeats(lines)
+    out["lines"] = folded[-want:]
+    if len(folded) > want:
+        notes.append(f"Showing the newest {want} of {len(folded)} "
+                     f"{'matching ' if filter else ''}lines (repeats folded) — raise 'tail' "
+                     f"(max {LOG_TAIL_MAX}) for more.")
+    if notes:
+        out["note"] = " ".join(notes)
     return out
 
 
+def _snippet_abbrev_note(fn):
+    """create_snippet joins an abbreviation's spaces away ('/sig two' is
+    saved as '/sigtwo'), exactly as the GUI does (NewAutomation.ahk
+    NewSnippet strips \\s before SnippetValidate). The reply says so in
+    name_note, since typing '/sig two' would never fire it."""
+    @functools.wraps(fn)
+    def wrapper(abbrev, *args, **kwargs):
+        out = fn(abbrev, *args, **kwargs)
+        asked = (abbrev or "").strip() if isinstance(abbrev, str) else ""
+        joined = re.sub(r"\s", "", asked)
+        if isinstance(out, dict) and joined != asked:
+            out["name_note"] = (f"Saved as '{joined}', not '{asked}': an abbreviation can't "
+                                f"hold spaces, so type '{joined}'.")
+        return out
+    return wrapper
+
+
+@_snippet_abbrev_note
 @_serialized
 def create_snippet(abbrev: str, expansion: str) -> dict:
     _no_tokens(expansion, "The expansion")
@@ -4378,6 +6875,12 @@ def create_snippet(abbrev: str, expansion: str) -> dict:
         raise VoiceKitError("The abbreviation can't be empty or contain a colon (:) or a "
                             "backtick (`) — either one breaks the hotstring format and would "
                             "disable every snippet.")
+    # SnippetValidate's "Give it the text to expand into." — checked here so
+    # an empty one never reaches the load check (which only says a hotstring
+    # is missing its opening brace).
+    if not (expansion or "").strip(" \t\r\n"):
+        raise VoiceKitError("The expansion is empty — give the text the abbreviation "
+                            "should type.")
     if expansion.strip() == "{":
         raise VoiceKitError("The expansion can't be just '{' — that's code-block syntax "
                             "in the snippets file (it would break loading entirely).")
@@ -4406,8 +6909,7 @@ def create_snippet(abbrev: str, expansion: str) -> dict:
     _undo_if_parked(rel, snap, was_parked,
                     hint="An abbreviation some other file already defines is the usual cause.")
     log(f"snippet | {abbrev}")
-    return {"type": "snippet", "abbrev": abbrev, "file": str(snip), **rl,
-            "note": rl["reload_note"] + _also_parked_note(rel)}
+    return {"abbrev": abbrev, **_reload_reply(rl, _also_parked_note(rel))}
 
 
 # ---------------------------------------------------------------------------
@@ -5026,6 +7528,8 @@ def _module_step_refusal(m: dict, name: str) -> str:
             f"same name: the key and its Voice Access pairing are kept.")
 
 
+@_phrase_form_create(lambda b: _steps_file(b).exists() or _macro_file(b).exists(),
+                     refuse_loop=True, kind="workflow", replaces="workflow")
 def create_workflow(name: str, steps: list) -> dict:
     phrase, base = _require_name(name)
     if not steps:
@@ -5244,21 +7748,36 @@ def create_workflow(name: str, steps: list) -> dict:
     # Checked as a copy and moved into place, steps file and stub alike
     # (_swap_validated_all): a run started during a replace's load check reads
     # the old workflow whole, never a new steps file behind an unchecked stub.
-    _swap_validated_all([(steps_file, steps_to_text(phrase, steps), None),
-                         (macro, workflow_stub(phrase, base),
-                          "The generated workflow stub failed to load, so nothing was changed:")])
-    _ensure_voice_dir()
+    snap = _swap_validated_all([(steps_file, steps_to_text(phrase, steps), None),
+                                (macro, workflow_stub(phrase, base),
+                                 "The generated workflow stub failed to load, so nothing was "
+                                 "changed:")])
     disp = space_out(base)
     link = VOICE_MACROS / f"{disp}.lnk"
-    if not link.exists():
-        make_shortcut(str(link), str(macro))
-    loop_link = make_loop_shortcut(base, disp)   # companion 'loop <disp>' entry (repeats until stopped)
+    # A shortcut that can't be made puts the old workflow back (or removes
+    # the new one) along with any shortcut this call made.
+    with _undo_unless_finished(snap, link, VOICE_MACROS / f"loop {disp}.lnk",
+                               replaced=snap.prev(steps_file) is not None):
+        _ensure_voice_dir()
+        if not link.exists():
+            make_shortcut(str(link), str(macro))
+        loop_link = make_loop_shortcut(base, disp)   # companion 'loop <disp>' entry (repeats until stopped)
     log(f"workflow | {phrase} | workflows\\{base}.steps.txt")
-    out = {"type": "workflow", "phrase": disp, "steps_file": str(steps_file),
-           "stub": str(macro), "shortcut": str(link), "loop_shortcut": loop_link,
-           "step_count": len(steps), "voice_phrase": f"open {disp}",
-           "loop_voice_phrase": f"open loop {disp}", "replaced": replacing}
-    note = NO_RELOAD_NOTE + " Run it by saying \"open " + disp + "\"."
+    # What the caller needs next: the phrase (its loop is "open loop <name>"),
+    # whether an old workflow was replaced, and what a run will ask for — a
+    # {{Name}} typo shows up here as an input nobody meant, without a second
+    # call. Inputs are read from the steps as stored (read_workflow's rule).
+    out = {"voice_phrase": f"open {disp}"}
+    if replacing:
+        out["replaced"] = True
+    stored = [{"type": s[0], "a": str(s[1]) if len(s) > 1 and s[1] is not None else "",
+               "b": str(s[2]) if len(s) > 2 and s[2] is not None else "",
+               "c": str(s[3]) if len(s) > 3 and s[3] is not None else ""} for s in steps]
+    inputs = _input_labels(stored)
+    out["inputs"] = inputs
+    secret = [l for l in inputs if is_secret_input(l)]
+    if secret:
+        out["secret_inputs"] = secret
     # A replace touches only the steps file and the stub: the companion hotkey
     # (and its hand-made Voice Access pairing) and the Start Menu shortcuts
     # stay. Say which key survived, the way list_automations shows
@@ -5266,9 +7785,8 @@ def create_workflow(name: str, steps: list) -> dict:
     combo = _companion_combos().get(base.lower())
     if combo:
         out["hotkey"] = combo
-        note += (f" Its companion hotkey {combo} was kept." if replacing
-                 else f" It answers to the companion hotkey {combo}.")
-    out["note"] = note
+        out["note"] = (f"Its companion hotkey {combo} was kept." if replacing
+                       else f"It answers to the companion hotkey {combo}.")
     return out
 
 
@@ -5304,7 +7822,19 @@ def body_status(base: str) -> dict | None:
     is seconds since the line was written — a body that died leaves a line
     that simply stops getting newer, which is the distinction a caller needs.
     """
-    f = _body_status_file(base)
+    return _status_line(_body_status_file(base))
+
+
+def _cap_text(s: str, cap: int) -> str:
+    """`s` cut to `cap` characters, ' ...' marking a cut (the dialog scan's
+    wording)."""
+    return s if len(s) <= cap else s[:cap].rstrip() + " ..."
+
+
+def _status_line(f: Path) -> dict | None:
+    """{text, when, age_seconds} from a one-line '<yyyyMMddHHmmss>|<text>'
+    status file (BodyStatus's, and VkStatus's status.txt in a run's
+    folder), or None."""
     if not f.exists():
         return None
     try:
@@ -5314,7 +7844,9 @@ def body_status(base: str) -> dict | None:
     if not raw:
         return None
     stamp, _, text = raw.partition("|")
-    out = {"text": text or raw, "when": stamp}
+    # Capped: VkStatus / BodyStatus write whatever they are given (a page's
+    # text, a joined list), and every reply and listing carries the line.
+    out = {"text": _cap_text(text or raw, ALERT_TEXT_CAP), "when": stamp}
     age = _age_seconds(stamp)
     if age is not None:
         out["age_seconds"] = age
@@ -5329,6 +7861,57 @@ def _body_stop_file(base: str) -> Path:
     return REPO_ROOT / "logs" / f"body-stop-{safe}.flag"
 
 
+def _body_lastrun_file(base: str) -> Path:
+    """logs\\body-lastrun-<Base>.txt — mirrors lib\\_Common.ahk BodyLastRunFile
+    (AutoHotkey's \\w is ASCII, hence re.A). BodySingleInstance writes
+    '<when>|<body mtime>|<press|workflow>' there on every REAL run of a body
+    (never a test or dry run, never a .draft.ahk), both stamps local
+    yyyyMMddHHmmss."""
+    safe = re.sub(r"[^\w\-]", "", base, flags=re.A)
+    return REPO_ROOT / "logs" / f"body-lastrun-{safe}.txt"
+
+
+def _body_lastrun(base: str) -> dict | None:
+    """{when, mtime, via} of the body's last real run, or None."""
+    try:
+        raw = _read_text_any(_body_lastrun_file(base)).strip()
+    except OSError:
+        return None
+    parts = raw.split("|")
+    if len(parts) < 3 or not re.fullmatch(r"\d{14}", parts[0]):
+        return None
+    return {"when": parts[0], "mtime": parts[1], "via": parts[2]}
+
+
+def _lastrun_fields(base: str, with_run: bool = False) -> dict:
+    """not_run_since_edit (True only) for an isolated module whose body has
+    changed since its last real run, or has no record of one: the user's
+    next press is then the first of this code (a test or dry run never
+    counts). with_run adds last_real_run {when, via}."""
+    body = REPO_ROOT / _body_rel(base)
+    try:
+        mtime = datetime.fromtimestamp(int(body.stat().st_mtime))
+    except (OSError, ValueError, OverflowError):
+        return {}
+    rec = _body_lastrun(base)
+    out: dict = {}
+    try:
+        seen = datetime.strptime(rec["mtime"], "%Y%m%d%H%M%S") if rec else None
+    except ValueError:
+        seen = None
+    # Exactly one hour apart still matches: AutoHotkey's FileGetTime turns a
+    # time stamp into local time with today's daylight-saving offset where
+    # Python uses the one of that date (measured 2026-12-23 in winter: a
+    # 1 July 12:00 mtime reads 11:00 in AutoHotkey, 12:00 here;
+    # test_lastrun_stamp_ahk_writes_reads_as_run_in_python runs the real
+    # write). An edit exactly 3600 s after the recorded time is the price.
+    if seen is None or abs((mtime - seen).total_seconds()) not in (0, 3600):
+        out["not_run_since_edit"] = True
+    if with_run and rec is not None:
+        out["last_real_run"] = {"when": rec["when"], "via": rec["via"]}
+    return out
+
+
 def _body_processes() -> list:
     """Every running isolated-module body: [{base, pid, started}].
 
@@ -5337,10 +7920,14 @@ def _body_processes() -> list:
     hand-rolled PowerShell hack matched, but anchored on the path segments
     and the .body.ahk suffix so a coincidental substring can't be caught —
     and on REPO_ROOT, so a same-named body from another VoiceKit tree is
-    never listed (or stopped) as this one's."""
+    never listed (or stopped) as this one's. A _FailedScan when the process
+    scan failed (see _scan_failed)."""
     prefix = re.escape(str(REPO_ROOT))
+    rows = _ahk_processes()
+    if _scan_failed(rows):
+        return rows
     out = []
-    for row in _ahk_processes():
+    for row in rows:
         m = re.search(prefix + r"\\hotkeys\\bodies\\([^\\/:*?\"<>|]+)\.body\.ahk",
                       row["cmd"], re.I)
         if m:
@@ -5508,7 +8095,25 @@ REFERENCES = {
         "Copy into hotkeys\\bodies\\<Base>.body.ahk and edit the CONFIGURE ME "
         "block. Distilled from a real harvest of a few hundred listings.",
     ),
+    "web-table": (
+        "templates/web-table-body.ahk",
+        "Worked body: read a paginated table in place over UIA - header row -> "
+        "column map, rows -> records, Next page and a check that the page really "
+        "turned (row count / first / last row changed, read twice), resumable. "
+        "Copy into hotkeys\\bodies\\<Base>.body.ahk and edit CONFIGURE ME.",
+    ),
 }
+
+# read_reference('common'): only these lib\_Common.ahk functions are meant for
+# automations; the rest of the file is VoiceKit's own (snippet files, the
+# master, the watchdog, generators, deletes). Each must carry a 'Returns '
+# line (test_library_functions_state_what_they_return).
+COMMON_AUTHOR_HELPERS = (
+    "EnsureDir", "Notify", "RunOrActivate", "Log", "RobustMove", "JoinList",
+    "ComSpecPath", "VkTestMode", "VkDryRun", "VkResult", "VkPythonExe", "VkLongPath",
+    "VkStatus", "VkAlert", "VkFinish", "VkFixtureDir", "BodyStatus", "BodyStatusDone",
+    "BodyStatusRead", "BodyStopRequested", "BodySingleInstance",
+)
 
 
 # Library references: a function list GENERATED from the library's source on
@@ -5563,7 +8168,63 @@ LIBRARY_REFERENCES = {
         "- Failure is \"\" / false, never an exception. After a false from "
         "BrowserTypeVerified, never press Enter blind.",
     ),
+    "common": (
+        "lib/_Common.ahk",
+        "The lib\\_Common.ahk helpers meant for automations (progress, alerts and a "
+        "final message, test and dry-run checks, the result channel, fixtures, "
+        "Python, files), generated from the source on each read. Every body and "
+        "code macro includes it; pre-included in run_ahk_snippet.",
+        "Rules that hold for everything below:\n"
+        "- Included by every hotkey body (#Include \"%A_ScriptDir%\\..\\..\\lib\\_Common.ahk\"), "
+        "every code macro (#Include \"%A_ScriptDir%\\..\\lib\\_Common.ahk\"), run_ahk_snippet "
+        "and VoiceKit.ahk itself.\n"
+        "- Only the helpers listed here are meant for automations. The rest of the file "
+        "is VoiceKit's own (the master, the watchdog, generators, deletes): its names are "
+        "still taken at the top level of your code, but they are not an interface.\n"
+        "- A message at the END of a run is VkFinish (it frees the hotkey at once; it ends "
+        "the script without unwinding, so a finally around it never runs: call it last, "
+        "outside any try, cleanup before it or in OnExit); a message mid-run is VkAlert (on "
+        "a run started over the MCP it is recorded, not shown, and answers the box's "
+        "DEFAULT button, as a test run does); progress is VkStatus.",
+        COMMON_AUTHOR_HELPERS,
+    ),
+    "excel": (
+        "lib/Excel.ahk",
+        "Every lib\\Excel.ahk function (attach to Excel, pick a workbook, retry while "
+        "it is busy, read ranges and tables as rows, a hidden instance for fixtures, "
+        "what Excel is doing), generated from the source on each read. Not "
+        "pre-included anywhere: #Include it.",
+        "Rules that hold for everything below:\n"
+        "- Out-of-process only: a body (#Include \"%A_ScriptDir%\\..\\..\\lib\\Excel.ahk\"), a "
+        "macro (\"%A_ScriptDir%\\..\\lib\\Excel.ahk\") or a run_ahk_snippet probe (#Include it by "
+        "its full path) - never VoiceKit.ahk: a busy Excel holds a COM call for seconds. It "
+        "is not in run_ahk_snippet's prelude.\n"
+        "- Nothing throws: a miss is \"\" / 0 / false / an empty array, with a trailing &why. "
+        "An error cell (#N/A, #DIV/0!...) reads as Excel's own text.\n"
+        "- Excel refuses calls while a cell is being edited or a dialog is open: every read "
+        "and write here retries through ExcelTry; ExcelErrorText turns a code into a "
+        "sentence.\n"
+        "- Pick a workbook by its file name (ExcelWorkbook): a synced workbook's FullName "
+        "is a web address.\n"
+        "- A COM write clears Excel's undo history (reported): ask before writing into a "
+        "workbook the user has open. A formula written into an empty table column fills "
+        "the whole column when AutoCorrect.AutoFillFormulasInLists is on (measured on in a "
+        "new hidden instance): read the setting.\n"
+        "- Test only on ExcelHidden + an ExcelFixture workbook under %TEMP%, and ExcelQuit "
+        "it in a finally - never the user's Excel. Not with VkFinish inside that try: "
+        "VkFinish skips finally blocks.\n"
+        "- dump_uia_tree shows Excel's cells by address, not their values: read them "
+        "here (ExcelGrid).",
+    ),
 }
+
+
+def _library_entry(key: str) -> tuple:
+    """(rel, description, preamble, only) for a LIBRARY_REFERENCES key — an
+    entry's optional 4th element `only` is the tuple of function names the
+    reference is limited to (None: every public function)."""
+    rel, desc, preamble, *rest = LIBRARY_REFERENCES[key]
+    return rel, desc, preamble, (rest[0] if rest else None)
 
 _DEF_RE = re.compile(r"^([A-Za-z_]\w*)\(")
 _BANNER_RE = re.compile(r"^-{3,}\s*(.*?)\s*-*$")
@@ -5699,19 +8360,36 @@ def _returns_sentence(doc: str) -> str:
     return " ".join(out)
 
 
-def _library_reference(rel: str, preamble: str) -> tuple:
-    """(text, function_count) for a library file: every top-level function
-    definition in file order — its signature exactly as written, a
+def _library_reference(rel: str, preamble: str, parts: list | None = None,
+                       only: tuple | None = None, brief: list | None = None) -> tuple:
+    """(text, function_count) for a library file: every public top-level
+    function definition in file order — its signature exactly as written, a
     '-> <what it returns>' line taken from the doc's 'Returns ...' sentence
     (_returns_sentence), then the whole comment block directly above it —
     with section banners ('; ---- x ----') as headings and loose comment
     blocks between functions kept as notes. The file's '; ====' header is
-    left out (the preamble says the rules)."""
+    left out (the preamble says the rules), and so is every _private
+    function: it is the file's own plumbing, not something to call (2026-12:
+    UIA.ahk's reference had grown 28 of them).
+
+    `only`, when given, limits the reference to the functions it names
+    (caseless), in file order with no headings and no loose notes (lib\\_Common.ahk's author helpers; the rest of
+    that file is VoiceKit's own).
+
+    `parts`, when given, receives the same text cut into pieces, in order:
+    ("preamble", "", text), then ("head", title, text) for each heading
+    (with the note under it) and ("def", name, text) for each definition
+    (with any loose note after it) — what read_reference(find=) filters.
+    `brief`, when given, receives one line per piece after the preamble, in
+    the same order: '== title ==' for a heading, the signature and its '->'
+    sentence on one line for a definition (read_reference(brief=True))."""
     path = REPO_ROOT / rel
     lines = _lf(_read_text_any(path)).split("\n")
     out = [f"lib\\{Path(rel).name} — generated from the source when read, so it "
            f"matches this install exactly.", "", preamble, ""]
     count, block = 0, []
+    marks: list = []                           # (index in out, kind, name) where a piece starts
+    lines_of: list = []                        # the brief line of each mark
 
     def flush_loose(blk):
         # A comment block NOT directly above a definition: a banner (heading)
@@ -5725,10 +8403,16 @@ def _library_reference(rel: str, preamble: str) -> tuple:
         if first and "vtable" in first.group(1).lower():
             # (Outside the f-string: a backslash in one is a syntax error
             # before Python 3.12.)
-            title = re.sub(r"\s*\([^)]*vtable[^)]*\)", "", first.group(1))
-            out.extend(["", f"== {title} =="])
+            title = re.sub(r"\s*\([^)]*vtable[^)]*\)|\s*\(\d{4}-\d{2}-\d{2}\)$", "",
+                           first.group(1))
+            add_head(title)
             return
         emit_block(blk, as_doc=False)
+
+    def add_head(title):
+        marks.append((len(out), "head", title))
+        lines_of.append(f"== {title} ==")
+        out.extend(["", f"== {title} =="])
 
     def emit_block(blk, as_doc):
         # Banner lines become headings, in place; the rest is text — a note
@@ -5742,13 +8426,15 @@ def _library_reference(rel: str, preamble: str) -> tuple:
                 text_lines.clear()
                 if t and as_doc:
                     docs.append(t)
-                elif t:
+                elif t and only is None:
                     out.extend([t, ""])
         for b in blk:
             bm = _BANNER_RE.match(b.lstrip()[1:].strip())
             if bm:
                 text_done()
-                out.extend(["", f"== {bm.group(1) or 'section'} =="])
+                # A trailing date in parentheses is history, not a heading.
+                title = re.sub(r"\s*\(\d{4}-\d{2}-\d{2}\)$", "", bm.group(1)) or "section"
+                add_head(title)
             else:
                 text_lines.append(b)
         text_done()
@@ -5776,8 +8462,13 @@ def _library_reference(rel: str, preamble: str) -> tuple:
                 body = sum(_ahk_brace_delta(lines[x]) for x in range(i, last + 1))
             doc = emit_block(block, as_doc=True) if block else ""
             block = []
+            if name.startswith("_"):           # private: its banners stay, the rest goes
+                continue
             sig = f"{name}({params})" + (f" => {arrow}" if arrow else "")
+            ret = _returns_sentence(doc) if doc and not (arrow and not params.strip()) else ""
             count += 1
+            marks.append((len(out), "def", name))
+            lines_of.append(sig + (f"  -> {ret}" if ret else ""))
             if arrow and not params.strip():
                 # A constant: its group's comment reads as a lead-in, then
                 # one compact line per value.
@@ -5788,7 +8479,6 @@ def _library_reference(rel: str, preamble: str) -> tuple:
                 if out[-1] != "":
                     out.append("")
                 out.append(sig)
-                ret = _returns_sentence(doc) if doc else ""
                 if ret:
                     out.append("    -> " + ret)
                 if doc:
@@ -5798,41 +8488,308 @@ def _library_reference(rel: str, preamble: str) -> tuple:
             flush_loose(block)
             block = []
     flush_loose(block)
-    text = re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip() + "\n"
+    ends = [m[0] for m in marks[1:]] + [len(out)]
+    pre = "\n".join(out[:marks[0][0]] if marks else out)
+    pieces = [(kind, nm, "\n".join(out[start:end]), bl)
+              for (start, kind, nm), end, bl in zip(marks, ends, lines_of)]
+    if only is not None:
+        # Keep the named functions, in file order and without headings: the
+        # file's sections are its own layout (lib\_Common.ahk's Log sits
+        # under "Snippets", BodyStatus under "Watchdog decisions"), which
+        # would mislabel a helper picked out of them.
+        want = {n.casefold() for n in only}
+        pieces = [p for p in pieces if p[0] == "def" and p[1].casefold() in want]
+        count = sum(1 for p in pieces if p[0] == "def")
+        text = "\n".join([pre] + [p[2] for p in pieces])
+    else:
+        text = "\n".join(out)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip() + "\n"
+    if parts is not None:
+        parts.append(("preamble", "", pre))
+        parts.extend((kind, nm, t) for kind, nm, t, _bl in pieces)
+    if brief is not None:
+        brief.extend(bl for _k, _n, _t, bl in pieces)
     return text, count
 
 
+def _guides() -> dict:
+    """mcp\\guides.py's GUIDES: name -> (description, text). Imported when
+    first needed, so the writer still loads (and says what is missing) in a
+    copy that lacks the file."""
+    try:
+        import guides
+    except ImportError as e:
+        raise VoiceKitError(f"The guides are missing from this install (mcp\\guides.py): {e}")
+    return guides.GUIDES
+
+
 def _reference_names() -> list:
-    return sorted(set(REFERENCES) | set(LIBRARY_REFERENCES))
+    return sorted(set(REFERENCES) | set(LIBRARY_REFERENCES) | set(_guides())
+                  | {SESSION_REFERENCE[0]})
 
 
-def read_reference(name: str = "") -> dict:
-    """A worked example to copy, a library's generated function reference, or
-    the catalogue when asked for nothing."""
+def _ref_tidy(text: str) -> str:
+    return re.sub(r"\n{3,}", "\n\n", text).strip() + "\n"
+
+
+def _library_find(rel: str, preamble: str, find: str, only: tuple | None = None,
+                  brief: bool = False) -> dict:
+    """The part of a library reference that mentions `find` (caseless): its
+    preamble, then each definition whose signature or comment contains it,
+    under the heading of its section; when `find` is exactly one function's
+    name, only that function, with the others that mention it named in
+    "also". {"code", "functions", "of"[, "also"]} — or, when nothing
+    matches, {"functions": 0, "of", "close"} with a few near names. With
+    `brief`, each kept piece is its one brief line (the match is still made
+    on the whole text, comments included)."""
+    parts: list = []
+    blines: list = []
+    _text, count = _library_reference(rel, preamble, parts, only=only, brief=blines)
+    f = find.casefold()
+    exact = any(kind == "def" and nm.casefold() == f for kind, nm, _t in parts)
+    # The preamble (the rules for every function) is left out of a find:
+    # a caller looking up several helpers would pay for it on each one.
+    # A find that only the preamble holds returns it alone ("rules" below).
+    keep, head, head_kept, hits, also = [], None, False, 0, []
+    for (kind, nm, text), bl in zip(parts[1:], blines):
+        shown = bl if brief else text
+        if kind == "head":
+            head, head_kept = shown, False
+        elif f in text.casefold():
+            if exact and nm.casefold() != f:
+                also.append(nm)
+                continue
+            if head is not None and not head_kept:
+                keep.append(("\n" + head) if brief and keep else head)
+                head_kept = True
+            keep.append(shown)
+            hits += 1
+    if hits:
+        got = {"code": _ref_tidy("\n".join(keep)), "functions": hits, "of": count}
+        if also:
+            got["also"] = also
+        return got
+    if f in parts[0][2].casefold():
+        return {"code": _ref_tidy(parts[0][2]), "functions": 0, "of": count, "rules": True}
+    import difflib
+    names = [nm for kind, nm, _t in parts if kind == "def"]
+    low = {n.lower(): n for n in names}
+    close = [low[n] for n in difflib.get_close_matches(f, list(low), n=6, cutoff=0.4)]
+    if not close:
+        close = [n for n in names if n.lower().startswith(f[:3])][:6]
+    return {"functions": 0, "of": count, "close": close}
+
+
+def _guide_find(text: str, find: str) -> tuple:
+    """(text, sections matched, sections in all) — a guide's lead (the text
+    before its first '== ' heading) plus each '== ' section holding `find`
+    (caseless)."""
+    blocks = re.split(r"(?m)^(?=== )", text)
+    lead, sections = blocks[0], blocks[1:]
+    hits = [s for s in sections if find.casefold() in s.casefold()]
+    return _ref_tidy(lead + "\n" + "\n".join(hits)), len(hits), len(sections)
+
+
+def _reference_chars(kind: str, key: str) -> int:
+    """How long a reference's text is when read whole (0 when its file is
+    missing) — the catalogue says it so a caller knows what a read costs."""
+    try:
+        if kind == "guide":
+            return len(_guides()[key][1])
+        if kind == "library":
+            rel, _desc, preamble, only = _library_entry(key)
+            return len(_library_reference(rel, preamble, only=only)[0])
+        if kind == "session":
+            return len(server_instructions())
+        return len(_read_text_any(REPO_ROOT / REFERENCES[key][0]))
+    except (OSError, VoiceKitError):
+        return 0
+
+
+# read_reference('instructions'): the session instructions this server
+# sends at connect, for a client that never showed them (2026-12 field
+# feedback: they did not arrive over a remote-device bridge, and a project's
+# own copy of them had drifted a version behind).
+SESSION_REFERENCE = (
+    "instructions",
+    "The session instructions this server sends at connect (taken names, quoting, "
+    "paths, tests). Read them when your client shows none, e.g. through a bridge.")
+
+
+def _brief_guide(text: str) -> str:
+    """A guide's brief form: its section headings, one per line."""
+    return "\n".join(re.findall(r"(?m)^== .*? ==\s*$", text)) + "\n"
+
+
+def _brief_guide_hits(text: str, find: str, width: int = 160) -> str:
+    """brief + find on a guide: each '== ' section that holds `find`
+    (caseless), its heading then '  ' + its first line holding it, cut at
+    `width` characters. "" when no section does. A hit that spans a line
+    break (find is matched across the whole section) shows the line it
+    starts on."""
+    out = []
+    for block in re.split(r"(?m)^(?=== )", text)[1:]:
+        low = block.casefold()
+        at = low.find(find.casefold())
+        if at < 0:
+            continue
+        head, _, body = block.partition("\n")
+        start = block.rfind("\n", 0, at) + 1
+        end = block.find("\n", at)
+        line = " ".join(block[start:end if end >= 0 else len(block)].split())
+        if at < len(head):          # the heading itself matched
+            line = ""
+        if len(line) > width:
+            line = line[:width - 4] + " ..."
+        out.append(head.strip() + (f"\n  {line}" if line else ""))
+    return ("\n".join(out) + "\n") if out else ""
+
+
+def read_reference(name: str = "", find: str = "", brief: bool = False) -> dict:
+    """A worked example to copy, a library's generated function reference, a
+    guide (the rules for one kind of job, mcp\\guides.py), the session
+    instructions, or the catalogue when asked for nothing. `find` (a
+    caseless substring) narrows a library reference to the functions that
+    mention it, a guide to the sections that do and the instructions to the
+    paragraphs that do; an example is always whole. `brief` (2026-12 field
+    feedback: read_reference('uia') is about 70 KB) gives a library one line
+    per function — the signature and its '->' sentence — and a guide its
+    section headings; it is ignored, with a note, for an example and the
+    instructions."""
+    find = (find or "").strip()
+    brief = bool(brief)
     if not (name or "").strip():
-        cat = [{"name": k, "kind": "example", "description": v[1]}
-               for k, v in REFERENCES.items()]
+        cat = [{"name": k, "kind": "guide", "description": v[0]}
+               for k, v in _guides().items()]
+        cat += [{"name": k, "kind": "example", "description": v[1]}
+                for k, v in REFERENCES.items()]
         cat += [{"name": k, "kind": "library", "description": v[1]}
                 for k, v in LIBRARY_REFERENCES.items()]
+        cat.append({"name": SESSION_REFERENCE[0], "kind": "session",
+                    "description": SESSION_REFERENCE[1]})
+        for c in cat:
+            c["chars"] = _reference_chars(c["kind"], c["name"])
         return {"references": cat,
-                "note": "Call again with a name to get the code (an example) or the "
-                        "function reference (a library)."}
+                "note": "Call again with a name: a guide is the rules for one kind of job, "
+                        "an example is code to copy, a library is every function's "
+                        "signature and return value. A library reference is large ('chars'; "
+                        "'uia' is the biggest): pass find='<text>' to get only the functions "
+                        "whose signature or comment contains it (find='UiaClick'), or "
+                        "brief=True for one line per function (a guide: its headings). find "
+                        "narrows a guide to its matching sections too."}
     key = name.strip().lower()
+    ignored = []
+    if key == SESSION_REFERENCE[0]:
+        text = server_instructions()
+        out = {"name": key, "kind": "session", "version": VERSION}
+        if find:
+            paras = text.split("\n\n")
+            hits = [p for p in paras if find.casefold() in p.casefold()]
+            out.update(find=find, paragraphs=len(hits), of=len(paras))
+            text = _ref_tidy("\n\n".join(hits)) if hits else ""
+        note = ("The instructions this server sends each session at connect, generated "
+                "from this install just now.")
+        if find and not text:
+            note = f"No paragraph of the instructions mentions '{find}'."
+        if brief:
+            note += " (brief is ignored for the instructions.)"
+        out["note"] = note
+        if text:
+            out.update(chars=len(text), code=text)
+        return out
+    guides = _guides()
+    if key in guides:
+        desc, text = guides[key]
+        out = {"name": key, "kind": "guide", "description": desc}
+        if brief and not find:
+            heads = _brief_guide(text)
+            return {**out, "brief": True, "chars": len(heads), "code": heads,
+                    "note": f"The '{key}' guide's sections; find='<a heading's words>' "
+                            f"reads one, or call without brief for the whole guide "
+                            f"({len(text)} characters)."}
+        if not find:
+            return {**out, "chars": len(text), "code": text}
+        part, hits, total = _guide_find(text, find)
+        if brief:
+            # Review 2026-12-23: brief with find gave bare headings, and a
+            # bare newline when nothing matched. Each matching heading now
+            # carries the first line that holds `find`; no match = no code.
+            part = _brief_guide_hits(text, find)
+            out["brief"] = True
+        out.update(find=find, sections=hits, of=total)
+        if part.strip():
+            out.update(chars=len(part), code=part)
+        if not hits:
+            titles = re.findall(r"(?m)^== (.*?) ==\s*$", text)
+            out["note"] = (f"Nothing matched: no section of the '{key}' guide mentions "
+                           f"'{find}'" + ("" if brief else " — 'code' is just its opening")
+                           + f". Its sections: {'; '.join(titles)}.")
+        elif brief:
+            out["note"] = (f"Each section that mentions '{find}', with its first line that "
+                           f"does; drop brief to read those sections whole.")
+        return out
     if key in LIBRARY_REFERENCES:
-        rel, desc, preamble = LIBRARY_REFERENCES[key]
+        rel, desc, preamble, only = _library_entry(key)
         path = REPO_ROOT / rel
         if not path.exists():
             raise VoiceKitError(f"The '{key}' reference is missing from this install ({rel}).")
-        text, count = _library_reference(rel, preamble)
+        if key == "excel":
+            where = ("Not pre-included anywhere: #Include it (a body from ..\\..\\lib\\, a "
+                     "macro from ..\\lib\\).")
+        else:
+            where = "Pre-included in run_ahk_snippet; a body #Includes it from ..\\..\\lib\\."
+        note = ("Generated from the library source just now. Under each "
+                "signature, '->' is what it returns (the empty / failure "
+                "value and any &out-param included). Signatures are "
+                "exactly as defined: ':=' marks an optional parameter, '&' a "
+                "ByRef out-param (pass &var, e.g. UiaFindAll(hwnd, \"OK\", 3000, "
+                "0, &why)). " + where)
+        if only is not None:
+            note += (" Only the helpers meant for automations are listed; the file's "
+                     "other functions are VoiceKit's own.")
+        if find:
+            # No description, file or rules preamble here: the catalogue and a
+            # whole read say them, and a caller looking up several helpers
+            # would pay for them on every call.
+            got = _library_find(rel, preamble, find, only=only, brief=brief)
+            out = {"name": key, "kind": "library", "functions": got["functions"],
+                   "of": got["of"]}
+            if brief:
+                out["brief"] = True
+            if got.get("rules"):
+                out.update(chars=len(got["code"]), code=got["code"],
+                           note=f"The rules that hold for every function in the '{key}' "
+                                f"reference (no function matched '{find}'). " + note)
+                return out
+            if not got["functions"]:
+                close = ", ".join(got["close"]) or "none"
+                out["note"] = (f"No function in the '{key}' reference mentions '{find}' in its "
+                               f"signature or comment. Close names: {close}. Try a shorter "
+                               f"find, or none for the whole reference.")
+                return out
+            if got.get("also"):
+                lead = f"Only {find}; also mentioning it: {', '.join(got['also'])}. "
+                out["also"] = got["also"]
+            else:
+                lead = f"Only the {got['functions']} of {got['of']} functions that mention '{find}'. "
+            rules = (f"'->' is what it returns. The rules that hold for every function: "
+                     f"read_reference('{key}', find='rules that hold') (once is enough).")
+            out.update(chars=len(got["code"]), code=got["code"], note=lead + rules)
+            return out
+        if brief:
+            blines: list = []
+            _text, count = _library_reference(rel, preamble, only=only, brief=blines)
+            code = _ref_tidy("\n".join(("\n" + b) if b.startswith("== ") and i else b
+                                       for i, b in enumerate(blines)))
+            return {"name": key, "kind": "library", "brief": True, "functions": count,
+                    "chars": len(code), "code": code,
+                    "note": "One line per function: its signature, then '->' what it returns. "
+                            "The comments and the rules that hold for every function: "
+                            f"read_reference('{key}', find='<name>') / find='rules that "
+                            "hold'. " + where}
+        text, count = _library_reference(rel, preamble, only=only)
         return {"name": key, "kind": "library", "description": desc, "file": str(path),
-                "functions": count, "code": text,
-                "note": ("Generated from the library source just now. Under each "
-                         "signature, '->' is what it returns (the empty / failure "
-                         "value and any &out-param included). Signatures are "
-                         "exactly as defined: ':=' marks an optional parameter, '&' a "
-                         "ByRef out-param (pass &var, e.g. UiaFindAll(hwnd, \"OK\", 3000, "
-                         "0, &why)). Pre-included in run_ahk_snippet; a body "
-                         "#Includes it from ..\\..\\lib\\.")}
+                "functions": count, "chars": len(text), "code": text, "note": note}
     if key not in REFERENCES:
         raise VoiceKitError(
             f"No reference called '{name}'. Available: "
@@ -5841,12 +8798,20 @@ def read_reference(name: str = "") -> dict:
     path = REPO_ROOT / rel
     if not path.exists():
         raise VoiceKitError(f"The '{key}' reference is missing from this install ({rel}).")
-    return {"name": key, "description": desc, "file": str(path),
-            "code": _read_text_any(path),
-            "note": ("Copy this into hotkeys\\bodies\\<Base>.body.ahk (create the "
-                     "module first with create_hotkey_module, then edit_hotkey_module "
-                     "or a full replace), and change the CONFIGURE ME block. Its "
-                     "#Include paths are already right for that folder.")}
+    code = _read_text_any(path)
+    note = ("Copy this into hotkeys\\bodies\\<Base>.body.ahk (create the "
+            "module first with create_hotkey_module, then edit_hotkey_module "
+            "or a full replace), and change the CONFIGURE ME block. Its "
+            "#Include paths are already right for that folder.")
+    if find:
+        ignored.append(f"find='{find}'")
+    if brief:
+        ignored.append("brief")
+    if ignored:
+        note += (f" ({' and '.join(ignored)} {'is' if len(ignored) == 1 else 'are'} ignored "
+                 f"for an example: it is always returned whole.)")
+    return {"name": key, "kind": "example", "description": desc, "file": str(path),
+            "chars": len(code), "code": code, "note": note}
 
 
 def read_module_status(name: str) -> dict:
@@ -5857,12 +8822,35 @@ def read_module_status(name: str) -> dict:
     and either alone misleads: a fresh-looking line from a body that died at
     3 a.m. reads as progress, and a running body with no line reads as
     nothing happening. This joins them and says which case it is."""
-    _phrase, base, _module = _require_module(name, "checked")
-    procs = [p for p in _body_processes() if p["base"].lower() == base.lower()]
+    rows = _body_processes()
+    # A running body answers to its own name first, and a body or registry
+    # line left behind by a deleted module is still that module's: neither
+    # falls through to the name without 'open '.
+    base = _running_body(name, rows)
+    if not base:
+        def is_left(b: str) -> bool:
+            return b.lower() not in RESERVED_MODULE_BASES and (
+                _module_file(b).exists() or (REPO_ROOT / _body_rel(b)).exists()
+                or _module_registered(b))
+        try:
+            base = _require_module(name, "checked", changing=False)[1]
+        except VoiceKitError:
+            b = _lookup_name(name, is_left, changing=False)[1]
+            if not is_left(b):
+                raise
+            base = b
+    if _scan_failed(rows):
+        raise VoiceKitError(f"Couldn't check whether '{base}' is running (the process check "
+                            f"didn't answer) — try again in a moment.")
+    procs = [p for p in rows if p["base"].lower() == base.lower()]
     st = body_status(base)
-    out = {"name": space_out(base), "base": base, "running": bool(procs),
-           "pids": [p["pid"] for p in procs], "status": st}
+    # No echoed name (base is the resolved one) and no empty pids list.
+    out = {"base": base, "running": bool(procs), "status": st}
+    # The last REAL run (a press or a workflow's module step, never a test
+    # or dry run), and whether the body changed since (C4, 2026-12-23).
+    out.update(_lastrun_fields(base, with_run=True))
     if procs:
+        out["pids"] = [p["pid"] for p in procs]
         out["started_at"] = procs[0]["started"]
         age = _age_seconds(procs[0]["started"])
         if age is not None:
@@ -5899,8 +8887,12 @@ def list_running() -> dict:
     long, and the latest BodyStatus line it published); stop_module ends it.
     Before this, 'is it still going?' meant hand-rolled Win32_Process
     pattern-matching from a shell."""
+    rows = _body_processes()
+    if _scan_failed(rows):
+        raise VoiceKitError("Couldn't list the running modules (the process check didn't "
+                            "answer) — try again in a moment.")
     running = []
-    for p in _body_processes():
+    for p in rows:
         e = {"name": space_out(p["base"]), "base": p["base"], "pid": p["pid"],
              "started_at": p["started"]}
         age = _age_seconds(p["started"])
@@ -5918,16 +8910,42 @@ def list_running() -> dict:
             e["dialog"] = d
             e["note"] = _dialog_note(d)
             blocked.append(e["name"])
-    note = ("Nothing running. Only isolated module bodies appear here — "
-            "isolate=False modules run inside the resident VoiceKit."
-            if not running else
-            "stop_module stops one; a body that checks BodyStopRequested() "
-            "in its loop exits cleanly, anything else is force-killed "
-            "after the grace period.")
+    # A note only when it says something about THIS answer (how stop_module
+    # stops a body is in its own description).
+    out: dict = {"running": running}
+    # The automations this server (or an earlier run of it) launched and
+    # that still run: read_job / stop_job take their job_id.
+    runs = []
+    for jid in _job_ids():
+        meta = _job_meta(jid)
+        if _job_kind(meta) == "automation" and meta.get("pid") and _job_running(jid, meta):
+            runs.append({"job_id": jid, "name": meta.get("name", ""),
+                         "mode": meta.get("mode", ""), "pid": meta["pid"],
+                         "started": meta.get("started", "")})
+    if runs:
+        out["runs"] = runs
+    if not running and not runs:
+        out["note"] = ("Nothing running (only isolated module bodies and MCP-launched runs "
+                       "show here; an isolate=False module runs inside the resident VoiceKit).")
     if blocked:
-        note = (f"{', '.join(blocked)}: sitting on a dialog (see its 'dialog') — "
-                f"its key does nothing until that is closed or stop_module ends it. " + note)
-    return {"running": running, "note": note}
+        out["note"] = (f"{', '.join(blocked)}: sitting on a dialog (see its 'dialog') — "
+                       f"its key does nothing until that is closed or stop_module ends it.")
+    return out
+
+
+def _running_body(name: str, rows) -> str:
+    """The base of a running module body (from a _body_processes scan) that
+    answers to `name` as given — its base is the name with only whitespace
+    and letter case differing — or "". A failed scan finds none."""
+    if _scan_failed(rows):
+        return ""
+    lit = re.sub(r"\s", "", _given(name)).lower()
+    if not lit or lit in RESERVED_MODULE_BASES:
+        return ""
+    for p in rows:
+        if str(p.get("base", "")).lower() == lit:
+            return p["base"]
+    return ""
 
 
 STOP_KILL_WAIT_S = 5        # stop_module: how long a force-killed body may take to go
@@ -5945,8 +8963,36 @@ def stop_module(name: str, grace_s: int = 5) -> dict:
     leak into the module's next run. A process that is still there at the
     end (one this server may not end, e.g. running elevated) is reported
     with stopped=False and still_running, never as stopped."""
-    phrase, base = _require_name(name)
-    procs = [p for p in _body_processes() if p["base"].lower() == base.lower()]
+    def is_module(b: str) -> bool:
+        return b.lower() not in RESERVED_MODULE_BASES and (
+            _module_file(b).exists() or (REPO_ROOT / _body_rel(b)).exists()
+            or _module_registered(b))
+
+    # The running bodies first: a body whose base is the name as given is
+    # stopped whether or not its module file or registry lines are still
+    # there, and the reply names it as the process does.
+    rows = _body_processes()
+    running = _running_body(name, rows)
+    if running:
+        base = running
+        phrase = space_out(base)
+    else:
+        phrase, base = _lookup_name(name, is_module, changing=True, verb="stop",
+                                    module_tool=True)
+        if is_module(base):                 # as the files spell it ('OpenZq', not 'Openzq')
+            base = _resolve_existing_base(base, "hotkey_module")
+    if _scan_failed(rows):
+        raise VoiceKitError(f"Couldn't check whether '{base}' is running (the process check "
+                            f"didn't answer), so nothing was stopped — try again in a moment.")
+    procs = [p for p in rows if p["base"].lower() == base.lower()]
+    if not procs and not is_module(base):
+        # A body that IS running is stopped even when its module file is
+        # gone; with none, a name that is no module is named as such.
+        raise VoiceKitError(
+            f"'{_given(name)}' isn't a hotkey module, so there is no body to stop — "
+            f"only an isolated hotkey module runs as its own process (list_running "
+            f"shows what does).{_near_miss(base, 'hotkey_module')}"
+            + (f" {_phrase_module_note(name, 'stop')}" if _modules_by_phrase(name) else ""))
     if not procs:
         raise VoiceKitError(
             f"'{base}' has no body process running — list_running shows what does. "
@@ -5998,7 +9044,10 @@ def stop_module(name: str, grace_s: int = 5) -> dict:
     def _alive_blind() -> list:
         if not blind:
             return []
-        listed = {int(p["pid"]) for p in _body_processes()}
+        rows = _body_processes()
+        if _scan_failed(rows):
+            return list(blind)      # the scan can't say they're gone: still running
+        listed = {int(p["pid"]) for p in rows}
         return [p for p in blind if p in listed]
 
     def _handle_alive(h) -> bool:
@@ -6108,7 +9157,8 @@ def _run_uia_probe(args: list, timeout: int = 30) -> str:
     redirect (the same trap AhkValidate works around). An "error=..." line in
     the report is an answer; a nonzero exit or a missing report is a failure.
     """
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+    # The vk-probe- prefix makes the folder readable (privacy._TEMP_READABLE).
+    with tempfile.TemporaryDirectory(prefix="vk-probe-", ignore_cleanup_errors=True) as d:
         out = Path(d) / "probe.txt"
         so, se = Path(d) / "probe-stdout.txt", Path(d) / "probe-stderr.txt"
         # A bounded child like any other (_run_bounded): a cancelled request
@@ -6184,10 +9234,38 @@ DUMP_MAX_DEPTH = 100     # cap on dump_uia_tree's max_depth (was 25 until
                          # The node budget, time cap and max_lines bound the walk.
 
 
+DUMP_SHOW_MODES = ("names", "values", "lengths")
+_DUMP_TYPE_RE = re.compile(r"[A-Za-z]{1,30}|\d{5}")
+
+
+def _dump_control_types(control_types) -> str:
+    """dump_uia_tree's control_types as the probe's comma list ("" = every
+    type). Each entry is a type name (letters) or a 5-digit id; the probe
+    refuses an unknown name by its position. An error names the entry's
+    position, never its text (an argument error never echoes a value)."""
+    if control_types is None:
+        return ""
+    if isinstance(control_types, str) or not isinstance(control_types, (list, tuple)):
+        raise VoiceKitError("control_types is a list of control type names, e.g. "
+                            "['Button', 'Edit'].")
+    out = []
+    for i, t in enumerate(control_types, 1):
+        t = t.strip() if isinstance(t, str) else ""
+        if not _DUMP_TYPE_RE.fullmatch(t):
+            raise VoiceKitError(f"control_types entry {i} is not a control type: a name "
+                                f"such as 'Button' or 'DataItem' (letters only), or a "
+                                f"5-digit id such as 50000.")
+        out.append(t)
+    return ",".join(out)
+
+
 def dump_uia_tree(window: str | None = None, max_depth: int = 8,
-                  name_filter: str | None = None, max_lines: int = 300,
+                  name_filter: str | None = None, max_lines: int = 150,
                   root_id: str | None = None, root_name: str | None = None,
-                  positions: bool = False, visible_only: bool = False) -> dict:
+                  positions: bool = False, visible_only: bool = False,
+                  include_browser_ui: bool = False, named_only: bool = False,
+                  control_types: list | None = None, start_line: int = 1,
+                  show: str = "names") -> dict:
     """A window's UIA tree as an indented text outline — 'what am I looking at'.
 
     Read-only, same probe as inspect_focus. `window` is an AutoHotkey WinTitle
@@ -6224,20 +9302,68 @@ def dump_uia_tree(window: str | None = None, max_depth: int = 8,
     filter like name_filter: the walk and the fingerprint are unchanged, and
     a visible_only dump that lists nothing says the element may simply be
     scrolled out of view.
+
+    The outline is indented ONE space per level (the probe writes two; the
+    second was about a third of a typical reply).
+
+    2026-12 field feedback (a Chrome dump that was 119 lines of the
+    browser's own toolbar and bookmarks, URLs with session keys included;
+    hand-written length/checksum snippets; repeating a capped dump):
+    - include_browser_ui=False (the default) starts a real web browser's
+      dump at the page's Document (`scope` 'page', `root` the Document), and
+      root_id / root_name are searched inside the page; True dumps the whole
+      window as before. No page in the tree is an error in page mode, a note
+      with include_browser_ui (the probe looks twice, 600 ms apart). Not a
+      browser (Electron apps included): no change.
+    - named_only, control_types, start_line and show are LINE options like
+      name_filter: the walk, the counts and the fingerprint are the same
+      with them. start_line continues a dump cut at max_lines (`next_line`,
+      only when it was cut). show='values' appends each element's value
+      (page content: masking covers paths in it, not names or figures);
+      show='lengths' prints every value and every name as [N chars] except
+      the names of the types in DUMP_LENGTHS_KEEP (the program's own
+      captions); the probe redacts the tree, and window_title and the root
+      line are made lengths here too, whatever the probe sent. It hides
+      content, not structure: types, AutomationIds and those captions stay.
+      name_filter / root_name are refused with it. A password box never
+      shows its value.
     """
     max_depth = max(1, min(_as_int(max_depth, 8), DUMP_MAX_DEPTH))
-    max_lines = max(1, min(_as_int(max_lines, 300), 2000))
+    max_lines = max(1, min(_as_int(max_lines, 150), 2000))
+    start_line = max(1, min(_as_int(start_line, 1), 10_000_000))
+    show = (show or "names").strip().lower() if isinstance(show, str) else ""
+    if show not in DUMP_SHOW_MODES:
+        raise VoiceKitError("show is 'names' (the default), 'values' or 'lengths'.")
+    types = _dump_control_types(control_types)
     root_id = (root_id or "").strip()
     root_name = (root_name or "").strip()
     for what, v in (("root_id", root_id), ("root_name", root_name)):
         if "\n" in v or "\r" in v:
             raise VoiceKitError(f"{what} is one line: an automation id or an exact name.")
-    # The probe's argument contract (mcp\uia_probe.ahk, tree mode):
-    # window, max_depth, max_lines, name_filter, root_id, root_name,
-    # positions 0|1, visible_only 0|1.
+    # A window title comes back masked ('<file#..> - Excel', privacy
+    # TEXT_FIELDS): handed back as `window` (or as root_name, which can be a
+    # title too) it must still find the window.
+    if window and "<" in window:
+        window = privacy.expand_tokens(window, REPO_ROOT)
+    if "<" in root_name:
+        root_name = privacy.expand_tokens(root_name, REPO_ROOT)
+    # The probe refuses these too (a match would confirm a hidden name);
+    # refused here first, in its words, so no probe has to be trusted.
+    if show == "lengths" and (name_filter or "").strip():
+        raise VoiceKitError("name_filter can't be used with show='lengths': it would match "
+                            "the names that mode hides (use control_types, or show='names')")
+    if show == "lengths" and root_name:
+        raise VoiceKitError("root_name can't be used with show='lengths': it would match "
+                            "the names that mode hides (use root_id, or show='names')")
+    # The probe's argument contract (mcp\uia_probe.ahk, tree mode), every
+    # position always sent: window, max_depth, max_lines, name_filter,
+    # root_id, root_name, positions 0|1, visible_only 0|1,
+    # include_browser_ui 0|1 (sent at all = the page check runs), named_only
+    # 0|1, control types (comma list), start_line, show.
     txt = _run_uia_probe(
         ["tree", window or "", max_depth, max_lines, name_filter or "",
-         root_id, root_name, 1 if positions else 0, 1 if visible_only else 0])
+         root_id, root_name, 1 if positions else 0, 1 if visible_only else 0,
+         1 if include_browser_ui else 0, 1 if named_only else 0, types, start_line, show])
     header, _, tree = txt.partition("\n\n")
     rec = _parse_kv(header)
     if "error" in rec:
@@ -6250,7 +9376,10 @@ def dump_uia_tree(window: str | None = None, max_depth: int = 8,
            "cut_at_depth": _as_int(rec.get("cut_at_depth"), 0),
            "budget_hit": rec.get("budget_hit") == "1",
            "fingerprint": rec.get("fingerprint", ""),
-           "tree": tree.rstrip("\n")}
+           "tree": re.sub(r"(?m)^( +)", lambda m: " " * (len(m.group(1)) // 2),
+                          tree.rstrip("\n"))}
+    if rec.get("scope") == "page":
+        out["scope"] = "page"
     if rec.get("root"):
         out["root"] = rec["root"]
     elif root_id or root_name:
@@ -6259,19 +9388,56 @@ def dump_uia_tree(window: str | None = None, max_depth: int = 8,
         raise VoiceKitError("The UIA probe didn't report the root element it started from "
                             "(mcp\\uia_probe.ahk is older than root_id/root_name) — this "
                             "dump would be the whole window, not that subtree.")
+    if show == "lengths":
+        _dump_lengths_header(out)
     if rec.get("time_hit") == "1":
         out["time_hit"] = True
         out["fingerprint"] = ""     # not reproducible — see the note
+    lines_hit = rec.get("lines_hit") == "1"
+    if lines_hit:
+        out["next_line"] = start_line + out["lines"]
     note = _dump_note(out, max_depth, max_lines, name_filter,
-                      lines_hit=rec.get("lines_hit") == "1",
-                      visible_only=bool(visible_only))
+                      lines_hit=lines_hit, visible_only=bool(visible_only),
+                      control_types=types, start_line=start_line, show=show,
+                      page_why=rec.get("page_why", ""),
+                      lines_known="lines_hit" in rec)
     if note:
         out["note"] = note
     return out
 
 
+# The control types whose names show='lengths' keeps: the program's own
+# captions (lib\UIA.ahk _UiaDumpKeepsName, which the probe applies).
+DUMP_LENGTHS_KEEP = ("Button", "SplitButton", "MenuItem", "Menu", "MenuBar", "ToolBar",
+                     "CheckBox", "RadioButton", "Header", "HeaderItem", "ScrollBar")
+
+
+def _dump_lengths_header(out: dict) -> None:
+    """show='lengths': the header's own text as lengths too, whatever the
+    probe sent (review 2026-12-23: the window title went out in clear while
+    the tree's Window line showed it as [N chars]). window_title becomes
+    '[N chars]', and the root line's name does unless its type keeps one."""
+    t = out.get("window_title", "")
+    if t and not re.fullmatch(r"\[\d+ chars\]", t):
+        out["window_title"] = f"[{len(t)} chars]"
+    root = out.get("root", "")
+    m = re.match(r'^(\S+) "(.*)"((?: <id=[^>]*>)?)$', root)
+    if m and m.group(1) not in DUMP_LENGTHS_KEEP:
+        out["root"] = f"{m.group(1)} [{len(m.group(2))} chars]{m.group(3)}"
+    elif not m and root.split(" ", 1)[0] not in DUMP_LENGTHS_KEEP:
+        # Another shape (an id with '>', positions after it): everything
+        # from its first quote to its last goes as a length, never in clear.
+        root = re.sub(r'".*"', lambda q: f"[{len(q.group()) - 2} chars]", root, flags=re.S)
+        if '"' in root:                 # an unclosed quote: from it to the end
+            i = root.index('"')
+            root = f"{root[:i]}[{len(root) - i - 1} chars]"
+        out["root"] = root
+
+
 def _dump_note(out: dict, max_depth: int, max_lines: int, name_filter: str | None,
-               lines_hit: bool = False, visible_only: bool = False) -> str:
+               lines_hit: bool = False, visible_only: bool = False,
+               control_types: str = "", start_line: int = 1, show: str = "names",
+               page_why: str = "", lines_known: bool = True) -> str:
     """The plain-words verdict on how complete a dump_uia_tree walk was.
 
     Empty when nothing was cut. The reason this exists (2026-10-12): a dump
@@ -6279,13 +9445,36 @@ def _dump_note(out: dict, max_depth: int, max_lines: int, name_filter: str | Non
     dump came back with zero lines and no warning, which read as "the field
     isn't there". A subtree dump (out['root']) speaks of that subtree, and
     an empty visible_only dump never says "not there" — offscreen elements
-    were walked and only hidden from the listing."""
+    were walked and only hidden from the listing. A browser window whose
+    tree has no page yet (page_why, the probe's fixed sentence) says so
+    first: a complete walk of the browser's own UI is not the page (2026-12
+    feedback: 278 nodes, cut 0, no note, and no page in them)."""
     parts = []
+    if page_why:
+        parts.append(f"The page is missing from this walk, however complete it looks: "
+                     f"{page_why.rstrip('.')}.")
     cut, nodes = out.get("cut_at_depth", 0), out.get("nodes", 0)
     incomplete = bool(cut or out.get("budget_hit") or out.get("time_hit"))
     where = (f"under {out['root']}" if out.get("root") else "in the tree")
-    if out.get("lines", 0) == 0 and (name_filter or visible_only):
+    # The probe sends no count of matching lines, so past start_line=1 an
+    # empty listing can't tell "fewer than N matched" from "none matched",
+    # and after a cut walk it can't say the listing ends (review 2026-12-23).
+    if out.get("lines", 0) == 0 and start_line > 1 and not lines_hit:
+        filtered = bool(name_filter or visible_only or control_types)
+        if incomplete:
+            parts.append(f"Nothing was listed from start_line={start_line} in what was "
+                         f"walked — the walk was INCOMPLETE (below), so the listing may go "
+                         f"on past it.")
+        elif filtered:
+            parts.append(f"Nothing was listed from start_line={start_line}: fewer than "
+                         f"{start_line} lines pass these filters, perhaps none at all — "
+                         f"start_line=1 tells which.")
+        else:
+            parts.append(f"Nothing at start_line={start_line}: with these arguments the "
+                         f"listing ends before it.")
+    elif out.get("lines", 0) == 0 and (name_filter or visible_only or control_types):
         what = (f"name_filter {name_filter!r} matched nothing" if name_filter else
+                "Nothing of the types in control_types was listed" if control_types else
                 "Nothing was listed")
         if visible_only:
             what += (" VISIBLE" if name_filter else " (visible_only)")
@@ -6320,9 +9509,37 @@ def _dump_note(out: dict, max_depth: int, max_lines: int, name_filter: str | Non
     elif out.get("budget_hit") and out.get("fingerprint"):
         parts.append(f"The fingerprint covers only those first {nodes} nodes — a change "
                      f"further on won't show in it.")
-    if lines_hit or out.get("lines", 0) >= max_lines:
-        parts.append("Output hit the max_lines cap — raise max_lines, lower "
-                     "max_depth, or set name_filter to narrow it.")
+    narrow = ("name_filter (a name to look for), control_types, named_only, root_id / "
+              "root_name (start at one element), or a lower max_depth")
+    if lines_hit and out.get("next_line"):
+        parts.append(f"Output hit max_lines={max_lines}: continue with "
+                     f"start_line={out['next_line']} and the same arguments (a different "
+                     f"fingerprint means the page changed and lines may have shifted), or "
+                     f"narrow it: {narrow}."
+                     + (" Continuing is unreliable here: the walk stopped early, so the "
+                        "next call may list other lines." if out.get("time_hit") else ""))
+    elif lines_hit:
+        parts.append(f"Output hit max_lines={max_lines}, so later lines were cut. Narrow "
+                     f"it: {narrow} — or raise max_lines.")
+    elif not lines_known and out.get("lines", 0) >= max_lines:
+        # Only a probe that doesn't report lines_hit: a listing that exactly
+        # fills max_lines can't be told from a cut one (review 2026-12-23).
+        parts.append(f"Output reached max_lines={max_lines}, so later lines may have been "
+                     f"cut. Narrow it: {narrow} — or raise max_lines.")
+    # Excel's grid (2026-12 feedback: 357 lines of cell addresses, no
+    # values): its DataItems are the cells on screen, named by address.
+    # Whether Excel's cells report a value over UIA is not measured here, so
+    # the sentence says what the dump showed, not what Excel can do.
+    if str(out.get("window_exe", "")).casefold() == "excel.exe" and \
+            re.search(r"(?m)^ *DataItem\b", out.get("tree", "")):
+        if show != "values":
+            parts.append("Excel lists only the cells on screen, named by their address — "
+                         "a dump shows no contents (show='values' adds what UI Automation "
+                         "reports as a cell's value). Read a workbook over COM instead: "
+                         "read_reference('excel').")
+        elif not re.search(r"(?m)^ *DataItem\b.* = ", out.get("tree", "")):
+            parts.append("Excel's cells reported no values over UI Automation. Read the "
+                         "workbook over COM instead: read_reference('excel').")
     return " ".join(parts)
 
 
@@ -6340,77 +9557,107 @@ def _companion_combos(entries: list | None = None) -> dict:
     return out
 
 
-def list_automations() -> dict:
+LIST_KINDS = {"workflow": "workflows", "launch_macro": "launch_macros",
+              "ai_action": "ai_actions", "hotkey_module": "hotkey_modules",
+              "snippet": "snippets", "tool": "voicekit_tools"}
+# A body's status line older than this is left out of the listing (it read
+# as current beside this week's, 2026-12-23); read_module_status shows any age.
+STATUS_LIST_MAX_AGE_S = 7 * 24 * 3600
+
+
+def list_automations(kind: str | None = None, name_contains: str | None = None) -> dict:
     """Everything sayable/typable, in the same categories the Voice Kit home
-    window shows: workflows (+ loop phrase), launch macros (+ what they open),
-    AI actions (+ prompt preview), hotkey modules (+ combo), snippets
-    (+ expansion), and VoiceKit's own tools. An automation the user gave a
+    window shows: workflows, launch macros (+ what they open or do), AI
+    actions (+ prompt preview), hotkey modules (+ combo, and not_loaded when
+    one isn't wired in), snippets (+ expansion), and VoiceKit's own tools,
+    compact (LIST_NOTE says once how each is said). An automation the user gave a
     companion hotkey (the home window's Hotkey button) carries it as
-    "hotkey" on its own entry — the companion module isn't listed twice."""
+    "hotkey" on its own entry — the companion module isn't listed twice.
+
+    kind (a LIST_KINDS key) keeps one category; name_contains keeps the
+    entries whose name, base, voice phrase or abbreviation holds it (case
+    ignored). A filtered reply leaves out a category with no match, and one
+    that matched nothing says so with close names (the 'is this name free'
+    check). A hotkey module's status line shows only when under
+    STATUS_LIST_MAX_AGE_S old; not_run_since_edit marks a body changed since
+    its last real run (_lastrun_fields)."""
+    if kind is not None and kind not in LIST_KINDS:
+        raise VoiceKitError("kind is one of " + ", ".join(LIST_KINDS) + ".")
+    want_kind = kind        # `kind` is each macro's own kind below
     entries = get_bridge_map()["entries"]
     combos = {e["file"]: e for e in entries}
     # Companion hotkeys fold into their automation's entry (mirrors the
     # home window) instead of listing as modules of their own.
     companion_combo = _companion_combos(entries)
 
-    def _with_hotkey(entry: dict) -> dict:
-        combo = companion_combo.get(entry["base"].lower())
+    def _with_hotkey(entry: dict, base: str) -> dict:
+        combo = companion_combo.get(base.lower())
         if combo:
             entry["hotkey"] = combo
         return entry
+
+    # Each entry carries only what can't be worked out from its name: 'base'
+    # (the file stem) when it isn't the name without spaces, 'voice_phrase'
+    # when it isn't the rule LIST_NOTE states once. The read_* tools give
+    # the file.
+    def _entry(base: str) -> dict:
+        disp = space_out(base)
+        e = {"name": disp}
+        if base != disp.replace(" ", ""):
+            e["base"] = base
+        return e
 
     macros_dir = REPO_ROOT / "macros"
     launch, workflows, ai_actions, tools = [], [], [], []
     for f in sorted(macros_dir.glob("*.ahk")):
         base = f.stem
-        disp = space_out(base)
         _path, txt, kind = _macro_info(base)
+        entry = _entry(base)
         if kind == "tool":
-            say = "open voice kit" if base.lower() == "voicekithome" else f"open {disp}"
-            tools.append(_with_hotkey(
-                {"name": disp, "base": base, "voice_phrase": say, "file": str(f)}))
+            if base.lower() == "voicekithome":
+                entry["voice_phrase"] = "open voice kit"
+            tools.append(_with_hotkey(entry, base))
             continue
         if kind == "workflow_stub":
-            workflows.append(_with_hotkey(
-                {"name": disp, "base": base, "file": str(f),
-                 "voice_phrase": f"open {disp}",
-                 "loop_voice_phrase": f"open loop {disp}"}))
+            workflows.append(_with_hotkey(entry, base))
             continue
         if kind == "ai_action":
             preview = _lf(_read_text_any(_prompt_file(base))).strip()
-            ai_actions.append(_with_hotkey(
-                {"name": disp, "base": base, "file": str(f),
-                 "voice_phrase": f"open {disp}",
-                 "prompt_preview": preview[:120]}))
+            entry["prompt_preview"] = preview[:120]
+            ai_actions.append(_with_hotkey(entry, base))
             continue
         # The kind is explicit now. It used to be inferable only from a
         # MISSING 'opens' field, which left a full interactive application
         # (Split Pages) reading as just another one-line opener.
-        entry = {"name": disp, "base": base, "file": str(f),
-                 "voice_phrase": f"open {disp}", "kind": kind}
+        entry["kind"] = kind
         if kind == "opens":
             entry["opens"] = _OPENS_RE.search(txt).group(1).strip()
         else:
-            desc = _macro_description(txt)
+            desc = _macro_summary(txt)
             if desc:
                 entry["description"] = desc
-        launch.append(_with_hotkey(entry))
+        launch.append(_with_hotkey(entry, base))
 
     hotkeys = []
     combos_lower = {k.lower(): e for k, e in combos.items()}
-    for f in sorted((REPO_ROOT / "hotkeys").glob("*.ahk")):
-        if f.stem.lower() in ("_index", "snippets") or f.stem.lower().endswith(".default"):
-            continue    # VoiceKit's own files (and their shipped defaults)
-        if f.name.lower().endswith(COMPANION_SUFFIX):
-            continue    # a companion — already folded into its automation above
-        entry = {"name": space_out(f.stem), "base": f.stem, "file": str(f)}
+    mods = index_modules()
+    active = [m.lower() for m in mods["active"]]
+    parked = [m.lower() for m in mods["quarantined"]]
+    for f in _hotkey_module_files():
+        entry = _entry(f.stem)
         bm = combos_lower.get(f"hotkeys\\{f.stem}.ahk".lower())
         if bm:
             entry["combo"] = bm["combo"]
-            entry["voice_phrase"] = bm["phrase"]
+            if bm["phrase"] != entry["name"]:
+                entry["voice_phrase"] = bm["phrase"]
+        # A module file that isn't wired in must not look like a working one.
+        entry.update(_module_wiring(f.stem, active, parked, combos_lower))
         st = body_status(f.stem)
-        if st:
+        if st and st.get("age_seconds", 0) < STATUS_LIST_MAX_AGE_S:
             entry["status"] = st        # what a long-running body last reported
+        entry.update(_lastrun_fields(f.stem))
+        if _draft_file(f.stem).exists():
+            entry["has_draft"] = True     # code no press runs yet (enable_module)
         hotkeys.append(entry)
 
     snippets = []
@@ -6420,20 +9667,95 @@ def list_automations() -> dict:
             m = re.match(r"^:\*?[^:]*:(.+?)::(.*)$", line.strip())
             if m:
                 exp = m.group(2).strip()
-                snippets.append({"abbrev": m.group(1),
-                                 "dynamic": exp in ("{", ""),
-                                 "expansion_preview": "" if exp in ("{", "") else exp[:80]})
+                s = {"abbrev": m.group(1)}
+                if exp in ("{", ""):
+                    s["dynamic"] = True          # a code block: no text to preview
+                else:
+                    s["expansion_preview"] = exp[:80]
+                snippets.append(s)
 
-    return {"workflows": workflows, "launch_macros": launch, "ai_actions": ai_actions,
-            "hotkey_modules": hotkeys, "snippets": snippets, "voicekit_tools": tools}
+    out = {"note": LIST_NOTE, "workflows": workflows, "launch_macros": launch,
+           "ai_actions": ai_actions, "hotkey_modules": hotkeys, "snippets": snippets,
+           "voicekit_tools": tools}
+    if want_kind is not None or (name_contains or "").strip():
+        out = _list_filtered(out, want_kind, (name_contains or "").strip())
+        hotkeys = out.get("hotkey_modules", [])
+    if any("not_loaded" in h or "unregistered" in h for h in hotkeys):
+        out["note"] += (" A hotkey module with not_loaded does nothing when its key is "
+                        "pressed (unregistered: press_hotkey can't find its key); "
+                        "read_hotkey_module says how to wire it in.")
+    gone = missing_module_files_problem()
+    if gone:
+        out["note"] += " " + gone
+    return out
+
+
+def _list_filtered(out: dict, kind: str | None, needle: str) -> dict:
+    """list_automations' reply cut to `kind` and to the entries whose name,
+    base, voice_phrase or snippet abbreviation holds `needle` (caseless). A
+    category with nothing left is left out; nothing left at all says so,
+    with close names when a needle was given."""
+    low = needle.lower()
+    # Also with the spaces taken out on both sides, so the spelling a file,
+    # the bridge map or a log line shows ('InvoiceScrape', the file stem)
+    # finds 'Invoice Scrape' (review 2026-12-23).
+    squashed = re.sub(r"\s+", "", low)
+
+    def hit(e: dict) -> bool:
+        vals = [str(e.get(k, "")).lower() for k in ("name", "base", "voice_phrase", "abbrev")]
+        return any(low in v or (squashed and squashed in re.sub(r"\s+", "", v)) for v in vals)
+
+    keys = [LIST_KINDS[kind]] if kind else list(LIST_KINDS.values())
+    cut = {"note": out["note"]}
+    for k in keys:
+        rows = [e for e in out[k] if not low or hit(e)]
+        if rows:
+            cut[k] = rows
+    if len(cut) == 1:
+        what = f" of kind {kind}" if kind else ""
+        close = ""
+        if low:
+            try:
+                close = _close_matches(clean_phrase(needle).replace(" ", ""), "any")
+            except Exception:           # noqa: BLE001 — a suggestion is optional
+                close = ""
+        cut["note"] = "Nothing" + what + (" has that in its name." if low else " exists.") \
+            + close
+    return cut
+
+
+# list_automations' one statement of how every entry is said, so no entry
+# needs to repeat it.
+LIST_NOTE = ("Say a workflow, launch macro, AI action or tool as \"open <name>\" (a "
+             "workflow's loop: \"open loop <name>\"); a hotkey module by the phrase paired "
+             "to its combo in Voice Access (its name unless voice_phrase says otherwise). "
+             "voice_phrase appears only where the phrase differs.")
+
+# Header lines the generators write (create_launch_macro, New Automation),
+# which say nothing about what a macro does.
+_GENERATED_HEADER_RE = re.compile(
+    r"^(?:.*\s{2,}\((?:created|workflow, saved) [^)]*\)|Trigger by voice:.*|"
+    r"Runs top to bottom.*|\(or its companion hotkey.*|Opens:.*)$", re.I)
+
+
+def _macro_summary(txt: str, cap: int = 160) -> str:
+    """One line on what a hand-written macro does, for the listing: its
+    '; About:' line when it has one, else the first header line that isn't
+    one a generator writes (name and date, 'Trigger by voice:', 'Runs top to
+    bottom'), cut at `cap`. "" when the header holds only generated lines."""
+    lines = _macro_description(txt, cap=100_000).splitlines()
+    about = next((ln[6:].strip() for ln in lines if ln.lower().startswith("about:")), None)
+    s = about if about is not None else \
+        next((ln for ln in lines if not _GENERATED_HEADER_RE.match(ln)), "")
+    return s if len(s) <= cap else s[:cap].rstrip() + " …"
 
 
 def read_workflow(name: str) -> dict:
     base = _workflow_base(name)
     steps_file = _steps_file(base)
     if not steps_file.exists():
-        raise VoiceKitError(f"No workflow named '{base}' (looked for "
-                            f"{steps_file.name}).{_near_miss(base)}")
+        raise VoiceKitError(f"No workflow named '{_given(name)}' (looked for "
+                            f"{steps_file.name}).{_near_miss(base, 'workflow')}")
     steps = []
     for line in _read_text_any(steps_file).splitlines():
         line = line.strip()
@@ -6460,8 +9782,14 @@ def read_workflow(name: str) -> dict:
     # ask labels, then every {{Name}} no step sets (lib\Workflow.ahk
     # WfAskLabels; test_input_labels_match_the_engine pins the two together).
     inputs = _input_labels(steps)
-    out = {"base": base, "name": space_out(base), "steps": steps, "inputs": inputs,
-           "secret_inputs": [l for l in inputs if is_secret_input(l)]}
+    # Named as the steps file spells it; base only when it isn't the name
+    # without spaces (list_automations' rule).
+    base = _disk_base(steps_file, base)
+    out = {"name": space_out(base)}
+    if base != space_out(base).replace(" ", ""):
+        out["base"] = base
+    out.update({"steps": steps, "inputs": inputs,
+                "secret_inputs": [l for l in inputs if is_secret_input(l)]})
     if hid:
         out["note"] = ("A password's suggested answer is never shown, so it reads (hidden). "
                        "Leave it empty if you send these steps back: a password is asked on the "
@@ -6725,7 +10053,7 @@ def _workflow_uses_selected_file(base: str) -> bool:
 
 
 def run_automation(name: str, wait_seconds: int = 0, args: list | None = None,
-                   test: bool = False, dry_run: bool = False) -> dict:
+                   test: bool = False, dry_run: bool = False, background: bool = False) -> dict:
     """Trigger any spoken automation (workflow, launch macro, AI action, or
     VoiceKit tool) by launching its macro — the same thing Voice Access does
     when the user says 'open <name>', including the working directory (the
@@ -6778,8 +10106,8 @@ def run_automation(name: str, wait_seconds: int = 0, args: list | None = None,
     files is refused without args (test or not — from here it would act on
     whatever the user has selected; dry_run=True is fine when it has no
     inputs), and so are
-    'loop <name>', run_workflow_batch (except a source dry_run, which
-    launches nothing) and press_hotkey on its companion hotkey.
+    'loop <name>', run_workflow_batch (except a dry_run, rows or source,
+    which launches nothing) and press_hotkey on its companion hotkey.
 
     dry_run=True (implies test=True) — the same quiet run under
     lib\\DryRunShim.ahk: keystrokes, clicks, mouse moves and control writes
@@ -6799,11 +10127,25 @@ def run_automation(name: str, wait_seconds: int = 0, args: list | None = None,
     own folder. Refused for a module that runs inside VoiceKit (isolate=
     False), for a body that is already running, and without test/dry_run
     (press_hotkey triggers a module for real)."""
-    phrase, base = _require_name(name)
+    given = _given(name)
+    name = _run_lookup_name(name)
+    took = _fallback_note(given, name) if name != given else ""
+
+    def noted(r: dict) -> dict:             # the reply says when 'open ' was dropped
+        if took and isinstance(r, dict):
+            r["name_note"] = took
+        return r
+
+    phrase, base = _as_given(name)          # a literal 'Zq!' runs Zq!.ahk, not Zq.ahk
     argv = _run_args(args)
     arg_tokens = _input_tokens(argv)        # remembered past the call (_remember_tokens)
     dry_run = bool(dry_run)
     test = bool(test) or dry_run
+    background = bool(background)
+    if background and not test:
+        raise VoiceKitError("background=True is for test and dry runs. A real run is already in "
+                            "the background with wait_seconds=0: its job_id is in the reply "
+                            "(read_job / stop_job).")
     macro = _macro_file(base)
     if macro.exists():
         if test and base.lower() == "workflowstudio":
@@ -6816,10 +10158,18 @@ def run_automation(name: str, wait_seconds: int = 0, args: list | None = None,
         # guards this; do the same headlessly by refusing rather than clobbering).
         # Deliberately NOT anchored on REPO_ROOT: here a false "running" only
         # refuses a launch, while a false "not running" destroys a session.
-        if base.lower() == "workflowstudio" and _ahk_script_running("WorkflowStudio.ahk",
-                                                                    anchored=False):
-            raise VoiceKitError("Workflow Studio is already open — launching it again would discard "
-                                "any unsaved recorded steps. Ask the user to save or close it first.")
+        # A failed scan (None) refuses too: it may be open.
+        if base.lower() == "workflowstudio":
+            studio = _ahk_script_running("WorkflowStudio.ahk", anchored=False)
+            if studio is None:
+                raise VoiceKitError("Couldn't check whether Workflow Studio is already open (the "
+                                    "process check didn't answer), so it wasn't launched — "
+                                    "launching over an open one would discard any unsaved "
+                                    "recorded steps. Try again in a moment.")
+            if studio:
+                raise VoiceKitError("Workflow Studio is already open — launching it again would "
+                                    "discard any unsaved recorded steps. Ask the user to save or "
+                                    "close it first.")
         is_workflow = _steps_file(base).exists()
         if argv and not is_workflow:
             # What a masked response showed (a privacy token, %USERPROFILE%)
@@ -6836,7 +10186,7 @@ def run_automation(name: str, wait_seconds: int = 0, args: list | None = None,
                     f"{{{{selected_files}}}} in the workflow to take several.")
         wf_steps = read_workflow(base)["steps"] if is_workflow else []
         if test:
-            _refuse_untestable(macro, base, is_workflow)
+            _refuse_untestable(macro, base, is_workflow, dry_run)
             # A TEST run (not a dry run) really waits, renames and moves: a
             # Wait for a new file step on Downloads would pick up a real file.
             if is_workflow and not dry_run and _test_moves_real_files(wf_steps):
@@ -6855,34 +10205,32 @@ def run_automation(name: str, wait_seconds: int = 0, args: list | None = None,
         # script using relative paths behaves the same here as by voice.
         if test:
             r = _test_run(macro, argv, wait_seconds, is_workflow, space_out(base),
-                          tokens=arg_tokens, dry_run=dry_run)
+                          tokens=arg_tokens, dry_run=dry_run, background=background,
+                          base=base, since=since)
+            if background:
+                if argv:
+                    r["args"] = argv
+                return noted(r)
         else:
             r = _launch_and_report([AHK_EXE, str(macro), *argv], space_out(base), str(macro),
-                                   wait_seconds, cwd=str(macro.parent), tokens=arg_tokens)
+                                   wait_seconds, cwd=str(macro.parent), tokens=arg_tokens,
+                                   base=base, mode="run", is_workflow=is_workflow, since=since)
         if argv:
             r["args"] = argv
         # A workflow's generated stub always exits 0, so its exit code says
         # nothing — but the engine records what the run did. Non-workflow
         # macros (AI actions, tools) leave no record and report as before.
         if is_workflow:
-            test_note = r.get("note", "")
-            r = _attach_outcome(r, base, since)
-            if test and (r.get("uncaught_error") or r.get("load_errors") or r.get("timed_out")
-                         or r.get("cancelled")):
-                # The run never finished on its own: what test mode saw is
-                # the answer ("nothing recorded yet" would invite a wait for
-                # a run that was killed).
-                r["ok"] = False
-                r["note"] = test_note
-            # The run record's note replaces the dry-run note: keep the line
-            # that says what a dry run did NOT do to this workflow's files.
-            if dry_run and _DRY_WORKFLOW_NOTE not in r.get("note", ""):
-                r["note"] = (r.get("note", "") + " " + _DRY_WORKFLOW_NOTE).strip()
-        return r
+            r = _workflow_test_outcome(r, base, since) if test else _attach_outcome(r, base, since)
+        if test:
+            _record_test_run(space_out(base), base, "dry_run" if dry_run else "test",
+                             is_workflow, since, r, arg_tokens)
+        return noted(r)
     # An isolated hotkey module, by name: its body under the test shims.
     mod_base = _run_module_target(name, base)
     if mod_base:
-        return _run_module_test(mod_base, argv, wait_seconds, test, dry_run, arg_tokens)
+        return noted(_run_module_test(mod_base, argv, wait_seconds, test, dry_run, arg_tokens,
+                                      background=background))
     # 'loop <name>': the workflow's loop companion (same target as its
     # 'loop <name>.lnk' — lib\LoopRunner.ahk resolves the steps file itself).
     if phrase.lower().startswith("loop ") and phrase[5:].strip():
@@ -6908,69 +10256,153 @@ def run_automation(name: str, wait_seconds: int = 0, args: list | None = None,
             r = _launch_and_report(
                 [AHK_EXE, str(REPO_ROOT / "lib" / "LoopRunner.ahk"), wf_base],
                 f"loop {space_out(wf_base)}", str(REPO_ROOT / "lib" / "LoopRunner.ahk"),
-                wait_seconds, cwd=str(REPO_ROOT))
+                wait_seconds, cwd=str(REPO_ROOT), base=wf_base, mode="loop",
+                is_workflow=True, since=since)
             if not r.get("finished"):
                 r["note"] = ("Looping until stopped — the floating Stop Looping button, "
                              "saying 'click stop looping', or Ctrl+Alt+Shift+X ends it; "
                              "it also stops itself if a step fails.")
-            return _attach_outcome(r, wf_base, since, exit_codes=True)
-        raise VoiceKitError(f"No workflow named '{wf_base}' to loop — "
-                            f"list_automations shows what exists.{_near_miss(wf_base)}")
-    raise VoiceKitError(f"No automation named '{base}' to run — "
-                        f"list_automations shows what exists.{_near_miss(base)}")
+            return noted(_attach_outcome(r, wf_base, since, exit_codes=True))
+        raise VoiceKitError(f"No workflow named '{space_out(wf_base)}' to loop — "
+                            f"list_automations shows what exists."
+                            f"{_near_miss(wf_base, 'workflow')}")
+    raise VoiceKitError(f"No automation named '{given}' to run — "
+                        f"list_automations shows what exists.{_near_miss(base, 'any')}")
+
+
+def _run_answers(name: str) -> bool:
+    """Whether run_automation has something to run for `name` exactly as
+    given: a macro, an isolated-or-not hotkey module (by name or voice
+    phrase), or a workflow's 'loop <name>'."""
+    try:
+        phrase, base = _as_given(name)
+    except VoiceKitError:
+        return False
+    if _macro_file(base).exists() or _run_module_target(name, base):
+        return True
+    rest = _prefix_rest(phrase, "loop")
+    return bool(rest) and _steps_file(to_base(rest)).exists()
+
+
+def _run_lookup_name(name: str) -> str:
+    """The name run_automation acts on: as given when something answers to
+    it (a real 'Open Pad' wins), else without a leading 'open ' — the voice
+    phrase list_automations shows ('open Email', 'open loop Email')."""
+    n = _given(name)
+    rest = _prefix_rest(n, "open")
+    # Not as given when it is ANY automation (_exists_as_anything), even
+    # one there is nothing to run for: the not-found error then says what.
+    if not rest or _run_answers(n) or _exists_as_anything(n):
+        return n
+    try:
+        _require_name(rest)
+    except VoiceKitError:
+        return n
+    # 'open loop X' with both a 'Loop X' automation and workflow X: the
+    # phrase means either one, so neither is run.
+    inner = _prefix_rest(rest, "loop")
+    if inner:
+        try:
+            own = _as_given(rest)[1]
+            wf = _as_given(inner)[1]
+        except VoiceKitError:
+            own = wf = ""
+        if own and wf and _macro_file(own).exists() and _steps_file(wf).exists():
+            loop_name, wf_name = space_out(own), space_out(wf)
+            raise VoiceKitError(
+                f"'{n}' could mean two automations: the launch macro '{loop_name}' "
+                f"(run_automation('{loop_name}') runs it) or the loop of workflow "
+                f"'{wf_name}', which can't be started by name while that macro exists — "
+                f"rename one of them (run_workflow_batch('{wf_name}', rows=...) feeds the "
+                f"workflow's loop rows). Nothing was run.")
+    return rest
 
 
 def _launch_and_report(cmd: list, launched: str, file: str, wait_seconds: int,
-                       cwd: str | None = None, tokens: tuple = ()) -> dict:
+                       cwd: str | None = None, tokens: tuple = (), *, base: str = "",
+                       mode: str = "run", is_workflow: bool = False, since: str = "") -> dict:
     # cwd: what the voice shortcut would use (a macro's own folder; the repo
     # root for a loop) — without it a launch ran in the MCP server's cwd.
     # NOT a _ProcTree: this is the user's automation, launched the way their
     # voice shortcut launches it, and it must outlive this server and any
-    # cancelled request.
+    # cancelled request. It is a RUN RECORD in the jobs folder (see "Run
+    # records"): read_job / stop_job know it by its job_id.
     result = {"launched": launched, "file": file}
     wait_seconds, capped = _cap_wait(
         wait_seconds, "wait_seconds", 0,
-        "pass 0 (fire-and-forget) and poll — read_workflow_sheet for a batch "
-        "or loop, list_processes for anything else")
+        "pass 0 and poll — read_job(job_id) for a run, read_workflow_sheet for a batch or loop")
     if capped:
         result["wait_capped"] = capped
-    if wait_seconds <= 0:
-        # Fire-and-forget: exactly as before. No std handle is redirected,
-        # so none is inherited (redirecting just one would hand the child
-        # the server's other two — the MCP protocol pipe among them).
-        _remember_tokens(subprocess.Popen(cmd, cwd=cwd).pid, tokens)
-        result["finished"] = False
-        result["note"] = "Running on the desktop now; a failing step shows a popup naming it."
-        return result
-    # A run we wait on gets the result channel (VkResult -> `result`) and a
-    # stdout: all THREE std handles are given, stdout/stderr to files, so a
-    # macro's FileAppend(x, "*") works — a launched macro has no console,
-    # and that call used to crash it. Still not in a job: it outlives a
-    # timeout (its files then stay in its run folder until pruned).
-    folder = _new_run_dir()
+    # Every launch gets the result channel (VkResult -> `result`, VkStatus,
+    # VkAlert) and a stdout: all THREE std handles are given, stdout/stderr
+    # to files — redirecting just one would hand the child the server's
+    # other two, the MCP protocol pipe among them — so a macro's
+    # FileAppend(x, "*") works (a launched macro has no console, and that
+    # call used to crash it).
+    jid, folder = _new_job_dir("automation")
     env = _run_env(VOICEKIT_RESULT_FILE=str(folder / "result.txt"),
                    VOICEKIT_RUN_SCRIPT=_run_script(file))
-    with open(folder / "stdout.txt", "wb") as fo, open(folder / "stderr.txt", "wb") as fe:
-        proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                                stdout=fo, stderr=fe)
+    try:
+        with open(folder / "stdout.txt", "wb") as fo, open(folder / "stderr.txt", "wb") as fe:
+            proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                                    stdout=fo, stderr=fe)
+    except BaseException:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
     _remember_tokens(proc.pid, tokens)
+    entry = _record_run(jid, folder, proc, launched=launched, base=base, mode=mode,
+                        is_workflow=is_workflow, since=since, file=file, cwd=cwd, tokens=tokens)
+    if wait_seconds <= 0:
+        result["finished"] = False
+        result["job_id"] = jid
+        result["note"] = ("Running on the desktop now; a failing step shows a popup naming it. "
+                          f"read_job('{jid}') reports how it ends; stop_job('{jid}') ends it.")
+        return result
     try:
         rc = proc.wait(timeout=wait_seconds)
+    except subprocess.TimeoutExpired:
+        rc = None
+    if rc is not None:
         result["finished"] = True
         result["exit_code"] = rc
         result["note"] = ("Finished cleanly." if rc == 0 else
                           f"Exited with code {rc} — something in it failed.")
         _attach_run_outputs(result, folder)
-        shutil.rmtree(folder, ignore_errors=True)
-    except subprocess.TimeoutExpired:
-        result["finished"] = False
-        # It keeps running (it is the user's automation, not ours to
-        # kill) — but say exactly which processes are still going, so a
-        # caller never mistakes them for its own work later.
-        result["still_running"] = _tree_of(proc.pid)
-        result["note"] = (f"Still running after {wait_seconds}s and left running — a long "
-                          "automation, a window it's waiting for, or a failing step showing "
-                          "its popup. still_running lists its processes (pid + image).")
+        st = _status_line(folder / "status.txt")
+        if st:
+            result["status"] = st
+        _read_alerts(folder, result)
+        with entry["lock"]:
+            _write_json_once(folder / "exit.json", {"state": "exited", "exit_code": rc,
+                                                    "ended": _now_text(),
+                                                    "ended_epoch": time.time()})
+            if st:
+                # status.txt goes below: the record keeps the last line, so
+                # read_job still says how far a failed run got.
+                rec = _read_json(folder / "exit.json")
+                if rec is not None:
+                    rec["status"] = st
+                    _write_json(folder / "exit.json", rec)
+        # The reply carried them: no second copy of its values sits in %TEMP%.
+        for f in _RUN_FILES:
+            try:
+                (folder / f).unlink(missing_ok=True)
+            except OSError:
+                pass
+        return result
+    result["finished"] = False
+    result["job_id"] = jid
+    # It keeps running (it is the user's automation, not ours to kill) —
+    # but say exactly which processes are still going, so a caller never
+    # mistakes them for its own work later, and what it is waiting on.
+    result["still_running"] = _tree_of(proc.pid)
+    _run_live_fields(result, folder,
+                     [p["pid"] for p in result["still_running"]] or [proc.pid], is_workflow)
+    dl = result.get("dialog") or (result.get("dialogs") or [None])[0]
+    result["note"] = ((_run_dialog_note(dl, jid) + " ") if dl else "") + (
+        f"Still running after {wait_seconds}s and left running; read_job('{jid}') reports how "
+        f"it ends (exit code, VkResult values, its status line, a dialog it waits on) and "
+        f"stop_job('{jid}') ends it.")
     return result
 
 
@@ -7135,9 +10567,11 @@ def _warn_dialog_line(source: str) -> str:
     return ""
 
 
-def _refuse_untestable(macro: Path, base: str, is_workflow: bool) -> None:
+def _refuse_untestable(macro: Path, base: str, is_workflow: bool,
+                       dry_run: bool = False) -> None:
     """What test mode can't run quietly — refused before anything launches,
-    each with why and what to do instead."""
+    each with why and what to do instead (dry_run: the call asked for a dry
+    run, so the advice names dry runs)."""
     low = base.lower()
     if low == "workflowstudio":
         raise VoiceKitError(
@@ -7171,9 +10605,16 @@ def _refuse_untestable(macro: Path, base: str, is_workflow: bool) -> None:
                     f"user has selected. The user can run it by voice ('open {space_out(base)}'), or test "
                     f"a copy whose inputs are set steps{watch} with run_automation('<copy>', "
                     f"args=['<a sample file under %TEMP%>'], test=True).")
+            # Every way named here either launches nothing or says plainly
+            # that it really runs: a batch types and clicks on the desktop.
+            nm = space_out(base)
             raise VoiceKitError(
-                asked + f"Feed the inputs as a row instead: run_workflow_batch("
-                f"'{space_out(base)}', rows=[{{...}}]) — a batch runs quietly and reports per row.")
+                asked + f"To check rows of answers without running anything: "
+                f"run_workflow_batch('{nm}', rows=[{{...}}], dry_run=True). To "
+                f"{'dry-run' if dry_run else 'test'} the steps, save a copy with set steps in "
+                f"place of the inputs and run_automation('<copy>', "
+                f"{'dry_run' if dry_run else 'test'}=True). run_workflow_batch without "
+                f"dry_run really runs it on the desktop, one pass per row.")
         return
     try:
         source = macro.read_text(encoding="utf-8-sig", errors="replace")
@@ -7189,20 +10630,74 @@ def _refuse_untestable(macro: Path, base: str, is_workflow: bool) -> None:
             f"update_macro / edit_macro change it.")
 
 
-_WITHHELD_TEXT = ("(withheld — the workflow engine's popup text can carry filled-in values; "
-                  "`run` says what happened, with values as written)")
+_WITHHELD_TEXT = "(withheld: it can hold filled-in values; `run` says what happened)"
 
-# What a dry run does NOT stop — said in every dry-run reply, even one that
-# logged no action (a script whose only effects are these got no warning).
-_DRY_NOT_COVERED = ("Not covered (these really happen, if the script does them): what it "
-                    "Run()s, file and clipboard writes, window commands (WinActivate, "
-                    "WinClose...), PostMessage/SendMessage, and its own COM/DllCall.")
-# ...and for a workflow, what its own steps do under a dry run (2026-11-10):
-# the engine logs a file step (one `actions` entry: fn + step number) and
-# does nothing — but a capture step's command line really runs.
-_DRY_WORKFLOW_NOTE = ("In a workflow, waitfile / renamefile / movefile steps are logged (fn + "
-                      "step) and not done — nothing is waited for, renamed or moved; a capture "
-                      "step's command still runs.")
+# What a dry run does NOT stop, as one short sentence — the reply's general
+# warning when a script's source can't tell which of these it does (the full
+# explanation is read_reference('testing')).
+_DRY_NOT_COVERED = ("Not covered (these really happen): Run, file and clipboard writes, window "
+                    "commands, PostMessage/SendMessage, its own COM/DllCall.")
+# ...and for a workflow whose steps include them (2026-11-10): the engine
+# logs a file step (one `actions` entry: fn + step number) and does nothing.
+_DRY_WORKFLOW_NOTE = ("Its waitfile / renamefile / movefile steps were logged, not done: nothing "
+                      "was waited for, renamed or moved.")
+# What a macro's or body's own source shows it does that a dry run doesn't
+# stop (_dry_not_covered). A match in a comment or a string only adds a
+# warning, which is the safe side.
+_DRY_EFFECTS = (
+    ("Run", re.compile(r"\bRun(?:Wait|OrActivate|Ahk)?\b")),
+    ("file writes", re.compile(
+        r"\b(?:FileAppend|FileDelete|FileMove|FileCopy|FileRecycle\w*|FileSet\w+|FileOpen|"
+        r"FileCreateShortcut|FileInstall|Dir(?:Create|Delete|Move|Copy)|Ini(?:Write|Delete)|"
+        r"Reg(?:Write|Delete\w*)|Download|RobustMove)\b")),
+    ("clipboard writes", re.compile(r"\bA_Clipboard\s*:=|\bClip[A-Z]\w*\s*\(")),
+    ("window commands", re.compile(r"\bWin(?:Activate|Close|Kill|Minimize\w*|Maximize|Restore|"
+                                   r"Move|Hide|Show|Redraw|Set\w+)\b|\bProcessClose\b")),
+    ("PostMessage/SendMessage", re.compile(r"\b(?:PostMessage|SendMessage)\b")),
+    ("its own COM/DllCall", re.compile(r"\b(?:ComObject\w*|ComCall|DllCall)\b")),
+)
+# The steps of a workflow that really act under a dry run.
+_DRY_REAL_STEPS = (("run", "run steps start their programs"),
+                   ("capture", "capture steps run their commands"),
+                   ("close", "close steps close their windows"),
+                   ("move", "move steps move their windows"),
+                   ("module", "a module step's body still does its own Run, file and window "
+                              "work"))
+
+
+def _dry_not_covered(script: Path, is_workflow: bool) -> str:
+    """The dry-run warning for THIS script: what it does that a dry run
+    doesn't stop, when its source can tell — "" when it shows none of it
+    and includes nothing but lib\\_Common.ahk — or the short general
+    warning when it can't tell (unreadable, or other #Included code)."""
+    if is_workflow:
+        try:
+            steps = read_workflow(script.stem)["steps"]
+        except Exception:      # noqa: BLE001 — no steps to read: say it all
+            return _DRY_NOT_COVERED
+        types = {_ahk_caseless(s.get("type", "")) for s in steps}
+        bits = []
+        if types & {"waitfile", "renamefile", "movefile"}:
+            bits.append(_DRY_WORKFLOW_NOTE)
+        real = [txt for t, txt in _DRY_REAL_STEPS if t in types]
+        if any(_ahk_caseless(s.get("type", "")) == "focus" and str(s.get("b", "")).strip()
+               for s in steps):
+            real.append("a focus step launches its program when the window is missing")
+        if real:
+            bits.append("Really done even in a dry run: " + "; ".join(real) + ".")
+        return " ".join(bits)
+    try:
+        src = script.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return _DRY_NOT_COVERED
+    code = re.sub(r"(?m)(^|\s);.*$", r"\1", src)
+    found = [label for label, rx in _DRY_EFFECTS if rx.search(code)]
+    other_inc = [ln for ln in re.findall(r"(?im)^\s*#Include\b(.*)$", code)
+                 if not re.search(r"(?i)\\_Common\.ahk\W*$", ln.strip())]
+    if not found:
+        return _DRY_NOT_COVERED if other_inc else ""
+    return (f"Not covered, and this script does it: {', '.join(found)} — that really happens"
+            f"{' (and whatever its #Included code does)' if other_inc else ''}.")
 
 # A workflow's module step runs a body under the same shim and test log; an
 # uncaught error THERE is the body's, not the run's (TestShim's record names
@@ -7224,9 +10719,7 @@ TEST_LOG_CAP_RECORDS = 5000         # test-log records parsed per run (dialogs +
 _WORKFLOW_ACTION_FIELDS = ("fn", "button", "count", "x", "y", "x2", "y2", "coordmode",
                            "relative", "updown", "process", "type", "index", "setting",
                            "clipboard_len", "step")
-_WITHHELD_ACTIONS = ("A workflow's typed text, control text and clipboard are withheld (they "
-                     "are filled-in values) — keys_len / text_len / clipboard_len give their "
-                     "lengths; `run` says which step did what, with values as written.")
+_WITHHELD_ACTIONS = ("Typed text is withheld (it holds filled-in values): *_len are lengths.")
 
 
 def _dry_action(rec: dict, is_workflow: bool) -> dict:
@@ -7248,7 +10741,8 @@ def _dry_action(rec: dict, is_workflow: bool) -> dict:
 
 
 def _test_run(macro: Path, argv: list[str], wait_seconds, is_workflow: bool,
-              launched: str, tokens: tuple = (), dry_run: bool = False) -> dict:
+              launched: str, tokens: tuple = (), dry_run: bool = False,
+              background: bool = False, base: str = "", since: str = "") -> dict:
     """run_automation(test=True): the macro under lib\\TestShim.ahk, bounded
     and killed on timeout (see the section comment). dry_run=True loads
     lib\\DryRunShim.ahk instead — it #Includes TestShim itself, because
@@ -7263,6 +10757,9 @@ def _test_run(macro: Path, argv: list[str], wait_seconds, is_workflow: bool,
                                 f"missing — reinstall VoiceKit (Install-VoiceKit.cmd) to restore it.")
     shim = shims[-1]
     asked = _as_int(wait_seconds, 0)
+    if background:
+        return _test_run_background(macro, argv, asked, is_workflow, launched, tokens, dry_run,
+                                    shim, base or macro.stem, since)
     if asked > 0:
         wait, capped = _cap_wait(asked, "wait_seconds", 0, "test a shorter piece, or run it "
                                  "without test=True (fire-and-forget) and poll")
@@ -7281,11 +10778,33 @@ def _test_run(macro: Path, argv: list[str], wait_seconds, is_workflow: bool,
     except OSError as e:
         shutil.rmtree(folder, ignore_errors=True)
         raise VoiceKitError(f"Couldn't start AutoHotkey for the test run: {e}") from None
-    res: dict = {"launched": launched, "file": str(macro), "test": True,
+    try:
+        return _test_report(folder, r, macro, is_workflow, dry_run, launched, wait, capped)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def _test_report(folder: Path, r: dict, macro: Path, is_workflow: bool, dry_run: bool,
+                 launched: str, wait: int, capped: str, bg: bool = False,
+                 ended_by: str = "") -> dict:
+    """A test or dry run's reply from its folder (result / stdout / stderr /
+    test-log) and _run_bounded's answer `r` — the same for a foreground run
+    and a background one read later (bg: its lifetime, not a call, ended it;
+    ended_by: what ended it instead, e.g. stop_job)."""
+    log_p = folder / "test-log.txt"
+    # Only what tells the caller something: no echo of test=True, no false
+    # timed_out or empty killed / result / dialogs / actions, and no `file`
+    # for a workflow (its macro is the generated stub, never edited by hand —
+    # the steps are the source: read_workflow / create_workflow).
+    res: dict = {"launched": launched,
+                 **({} if is_workflow else {"file": str(macro)}),
                  **({"dry_run": True} if dry_run else {}),
                  "finished": r["exit_code"] is not None, "exit_code": r["exit_code"],
-                 "timed_out": r["timed_out"], "killed": r["killed"],
                  "duration_s": r["duration_s"]}
+    if r["timed_out"]:
+        res["timed_out"] = True
+    if r["killed"]:
+        res["killed"] = r["killed"]
     if capped:
         res["wait_capped"] = capped
     if r["left_running"]:
@@ -7295,7 +10814,6 @@ def _test_run(macro: Path, argv: list[str], wait_seconds, is_workflow: bool,
     if r["cancelled"]:
         res["cancelled"] = True
     warnings = _attach_run_outputs(res, folder)
-    res.setdefault("result", [])
     # stderr is a load error only when it IS one: AutoHotkey exits 2 and
     # writes '<file> (<line>) : ==> ...' (measured). A macro's own
     # FileAppend(x, "**") goes to the same file after a clean load — that is
@@ -7316,7 +10834,6 @@ def _test_run(macro: Path, argv: list[str], wait_seconds, is_workflow: bool,
         log_text = log_p.read_bytes().decode("utf-8-sig", "replace")
     except OSError:
         log_text = ""
-    shutil.rmtree(folder, ignore_errors=True)
     dialogs, uncaught, actions, module_errors = [], None, [], []
     n_dialogs = n_actions = parsed = 0
     for line in log_text.split("\n"):
@@ -7360,6 +10877,8 @@ def _test_run(macro: Path, argv: list[str], wait_seconds, is_workflow: bool,
                 err["script"] = Path(script).name
                 module_errors.append(err)
             else:
+                if "file" in err and _same_path(str(err["file"]), macro):
+                    del err["file"]           # the run's own script: `file` says it once
                 uncaught = err
             continue
         n_dialogs += 1
@@ -7374,14 +10893,18 @@ def _test_run(macro: Path, argv: list[str], wait_seconds, is_workflow: bool,
             # The engine's failure popup can hold a filled-in {{value}} or a
             # capture's stderr tail — LOCAL-only text by the engine's own
             # rule (WfRunFail's `detail`); the run record says what failed.
+            # Its options (icon, always-on-top flag) tell the caller nothing.
             d["text"] = _WITHHELD_TEXT
             d.pop("default", None)
+            d.pop("options", None)
         dialogs.append(d)
-    res["dialogs"] = dialogs
+    if dialogs:
+        res["dialogs"] = dialogs
     if n_dialogs > len(dialogs):
         res["dialogs_truncated"] = f"{n_dialogs} records in all — the first {len(dialogs)} are shown."
     if dry_run:
-        res["actions"] = actions
+        if actions:
+            res["actions"] = actions
         if n_actions > len(actions):
             res["actions_truncated"] = (f"{n_actions} actions in all — the first "
                                         f"{len(actions)} are shown.")
@@ -7392,14 +10915,19 @@ def _test_run(macro: Path, argv: list[str], wait_seconds, is_workflow: bool,
     if module_errors:
         res["module_errors"] = module_errors[:DIALOG_CAP_RECORDS]
     res["ok"] = (r["exit_code"] == 0 and not uncaught and not load_errors
-                 and not r["timed_out"] and not r["cancelled"])
+                 and not r["timed_out"] and not r["cancelled"] and not ended_by)
+    st = _status_line(folder / "status.txt")
+    if st:
+        res["status"] = st                       # its last VkStatus line
     notes = []
-    if r["cancelled"]:
+    if ended_by:
+        notes.append(ended_by)
+    elif r["cancelled"]:
         notes.append("The request was cancelled, so the run and everything it started were ended.")
     elif r["timed_out"]:
         notes.append(f"Killed after {wait} s with everything it had started (killed lists them) "
-                     f"— a test run never outlives its call. A window test mode can't hide (a "
-                     f"Gui) or a long wait is the usual cause.")
+                     f"— a {'background test run never outlives its lifetime' if bg else 'test run never outlives its call'}. "
+                     f"A window test mode can't hide (a Gui) or a long wait is the usual cause.")
         if r["possibly_left_running"]:
             notes.append(COM_STRAY_NOTE)
     elif load_errors:
@@ -7408,6 +10936,8 @@ def _test_run(macro: Path, argv: list[str], wait_seconds, is_workflow: bool,
         at = f" at line {uncaught['line']}" if uncaught.get("line") else ""
         notes.append(f"An uncaught error ended it (uncaught_error: "
                      f"{uncaught.get('message', '')}{at}); no error dialog was shown.")
+    elif is_workflow:
+        pass        # a stub exits 0 whatever its steps did: the run record says how it went
     elif r["exit_code"]:
         notes.append(f"Exited with code {r['exit_code']}.")
     else:
@@ -7416,22 +10946,103 @@ def _test_run(macro: Path, argv: list[str], wait_seconds, is_workflow: bool,
         notes.append(f"A module step's body hit an uncaught error ({len(module_errors)}; "
                      f"module_errors gives its script, type and line) — that step failed, "
                      f"and `run` says which.")
-    if dialogs:
-        notes.append(f"{len(dialogs)} dialog(s)/notification(s) suppressed — `dialogs` lists "
-                     f"them with what each returned to the macro.")
+    if dialogs and not is_workflow:
+        # (A workflow's dialog is the engine's failure popup: `run` says it.)
+        notes.append(f"{len(dialogs)} dialog(s) suppressed (`dialogs`: what each returned).")
     if dry_run:
-        notes.append((f"Dry run: {n_actions} keyboard/mouse/control/UIA action(s) logged instead "
-                      f"of sent (`actions`) — nothing was typed or clicked. A step that checks "
-                      f"an action's effect (a read-back, a wait for a window) sees the screen "
-                      f"unchanged." if n_actions else
-                      "Dry run: it made no keyboard/mouse/control/UIA action at all.")
-                     + " " + _DRY_NOT_COVERED
-                     + (" " + _DRY_WORKFLOW_NOTE if is_workflow else ""))
+        # One short sentence; the full list of what a dry run doesn't stop
+        # is in read_reference('testing'). Only the warnings that apply to
+        # THIS script are added when its source can tell (_dry_not_covered).
+        notes.append(" ".join(s for s in (
+            (f"Dry run: {n_actions} keyboard/mouse/control/UIA action(s) logged in `actions`, "
+             f"none sent." if n_actions else
+             "Dry run: it made no keyboard/mouse/control/UIA action at all."),
+            _dry_not_covered(macro, is_workflow)) if s))
     if r["left_running"]:
         notes.append(f"It left {len(r['left_running'])} process(es) running (left_running) — "
                      f"something it Run() on purpose, which test mode doesn't stop.")
-    res["note"] = " ".join(notes)
+    if notes:
+        res["note"] = " ".join(notes)
     return res
+
+
+BACKGROUND_TEST_LIFETIME_S = 600     # a background test run's lifetime when wait_seconds is 0
+
+
+def _test_run_background(macro: Path, argv: list[str], asked: int, is_workflow: bool,
+                         launched: str, tokens: tuple, dry_run: bool, shim: Path, base: str,
+                         since: str) -> dict:
+    """run_automation(test/dry_run, background=True): the same quiet run as
+    a background JOB (a _ProcTree: caller-supplied code stays in a job
+    object), ended at its lifetime — wait_seconds, or 600 s for 0. read_job
+    returns the report _test_report makes once it has ended."""
+    lifetime = min(asked if asked > 0 else BACKGROUND_TEST_LIFETIME_S, JOB_MAX_LIFETIME_S)
+    mode = "dry_run" if dry_run else "test"
+    jid, d = _new_job_dir("test_run")
+    env = _run_env(VOICEKIT_TEST="1", VOICEKIT_TEST_LOG=str(d / "test-log.txt"),
+                   VOICEKIT_RESULT_FILE=str(d / "result.txt"),
+                   VOICEKIT_RUN_SCRIPT=_run_script(macro))
+    try:
+        job = _start_job(AHK_EXE, ["/ErrorStdOut=UTF-8", "/include", str(shim), str(macro), *argv],
+                         str(macro.parent), env, None, lifetime, tokens,
+                         meta_extra={"kind": "test_run", "name": launched, "mode": mode,
+                                     "macro": str(macro), "is_workflow": bool(is_workflow),
+                                     "dry_run": bool(dry_run), "base": base, "since": since},
+                         job=(jid, d))
+    except OSError as e:
+        raise VoiceKitError(f"Couldn't start AutoHotkey for the test run: {e}") from None
+    log(f"mcp run | {launched} | {mode} background | {jid}")
+    what = "dialogs, result, uncaught_error" + (", actions" if dry_run else "")
+    return {"launched": launched, **({"dry_run": True} if dry_run else {}), "job_id": jid,
+            "pid": job["pid"], "started": job["started"], "lifetime_s": lifetime,
+            "note": (f"A quiet {'dry' if dry_run else 'test'} run in the background: "
+                     f"read_job('{jid}') returns its report ({what}) once it has ended; "
+                     f"stop_job('{jid}') ends it. Killed after {lifetime} s at the latest. "
+                     + _AWAKE_NOTE)}
+
+
+def _background_test_report(d: Path, meta: dict, ex: dict) -> dict:
+    """_finished_report's maker for a background test run."""
+    state = ex.get("state", "")
+    t0, t1 = meta.get("started_epoch"), ex.get("ended_epoch")
+    r = {"exit_code": ex.get("exit_code"), "timed_out": state == "killed", "cancelled": False,
+         "killed": ex.get("killed") or [], "left_running": [], "possibly_left_running": [],
+         "duration_s": round(t1 - t0, 2) if isinstance(t0, (int, float)) and
+         isinstance(t1, (int, float)) else None}
+    is_wf = bool(meta.get("is_workflow"))
+    res = _test_report(d, r, Path(str(meta.get("macro", ""))), is_wf, bool(meta.get("dry_run")),
+                       str(meta.get("name", "")), _as_int(meta.get("lifetime_s")), "", bg=True,
+                       ended_by="Stopped by stop_job." if state == "stopped" else "")
+    if is_wf and meta.get("base"):
+        res = _workflow_test_outcome(res, str(meta["base"]), str(meta.get("since", "")))
+    res.pop("launched", None)               # the record's `name` says it
+    res.pop("finished", None)               # its `state` says it
+    if res.get("duration_s") is None:
+        res.pop("duration_s", None)
+    return res
+
+
+def _workflow_test_outcome(r: dict, base: str, since: str) -> dict:
+    """A workflow's test or dry run: the engine's own record says how it
+    went (_attach_outcome), and the test run's note keeps only what the
+    record can't say."""
+    test_note = r.get("note", "")
+    r = _attach_outcome(r, base, since)
+    if (r.get("uncaught_error") or r.get("load_errors") or r.get("timed_out")
+            or r.get("cancelled")):
+        # The run never finished on its own: what test mode saw is the
+        # answer ("nothing recorded yet" would invite a wait for a run that
+        # was killed).
+        r["ok"] = False
+        r["note"] = test_note
+    elif r.get("run") and test_note:
+        # `run` says how it went; the test run's own note adds only what
+        # `run` can't (the dry-run sentence, module errors).
+        r["note"] = test_note
+    elif not r.get("run"):
+        r["note"] = (test_note + f" No run record was written; read_log('runs', "
+                     f"filter='{base}') shows its steps.").strip()
+    return r
 
 
 # ---------------------------------------------------------------------------
@@ -7491,7 +11102,7 @@ def _body_mutex_held(base: str) -> bool:
 
 
 def _run_module_test(base: str, argv: list[str], wait_seconds, test: bool, dry_run: bool,
-                     tokens: tuple) -> dict:
+                     tokens: tuple, background: bool = False) -> dict:
     """run_automation(<module name>, test=True | dry_run=True): the isolated
     module's body under the shims (see the section comment)."""
     disp = space_out(base)
@@ -7512,15 +11123,32 @@ def _run_module_test(base: str, argv: list[str], wait_seconds, test: bool, dry_r
     # The body's own guards would end the test instance at once and read as a
     # clean pass: BodySingleInstance exits 0 when the mutex is taken, and
     # #SingleInstance Ignore leaves quietly (Force would kill the user's run).
-    if _body_mutex_held(base) or any(p["base"].lower() == base.lower()
-                                     for p in _body_processes()):
+    held = _body_mutex_held(base)
+    bodies = [] if held else _body_processes()
+    if _scan_failed(bodies):
+        raise VoiceKitError(
+            f"Couldn't check whether '{disp}' is running (the process check didn't answer), so "
+            f"it wasn't test-run — a test of a running body would exit at once and look like a "
+            f"pass. Try again in a moment.")
+    if held or any(p["base"].lower() == base.lower() for p in bodies):
         raise VoiceKitError(
             f"'{disp}' is running right now (list_running shows it). A test run of the same "
             f"body would exit at once on its single-instance guard and look like a pass. "
             f"Wait for it to finish, or stop_module('{disp}') first.")
     argv = [expand_user_paths(a) for a in argv]
     _refuse_untestable(body, base, False)
-    r = _test_run(body, argv, wait_seconds, False, disp, tokens=tokens, dry_run=dry_run)
+    # A draft, while there is one, is what a test or dry run tries (C1): the
+    # code no press runs yet. Its BodySingleInstance(<Base>) is the body's
+    # mutex, so the running-body refusal above covers it too.
+    draft = _draft_file(base)
+    script = draft if draft.exists() else body
+    since = datetime.now().strftime("%Y%m%d%H%M%S")
+    r = _test_run(script, argv, wait_seconds, False, disp, tokens=tokens, dry_run=dry_run,
+                  background=background, base=base, since=since)
+    if not background:
+        _record_test_run(disp, base, "dry_run" if dry_run else "test", False, since, r, tokens)
+    if script is draft:
+        r["draft"] = True
     r["module"] = True
     key = _module_bridge_key(base)
     if key:
@@ -7589,11 +11217,18 @@ def read_run_record(base: str) -> dict:
     return {}
 
 
-def _run_trace(base: str, limit: int = 60) -> list[str]:
-    """The tail of logs\\workflow-runs.log covering this workflow's last run —
-    from its final '---- run started' marker on. This is the per-step evidence
-    that otherwise has to be reconstructed from clipboard contents and window
-    titles after the fact."""
+TRACE_LINES = 20       # trace lines a run report carries (read_log('runs') has the rest)
+
+
+def _run_trace(base: str, limit: int = TRACE_LINES) -> list[str]:
+    """The part of logs\\workflow-runs.log covering this workflow's last run —
+    from its final '---- run started' marker on — shaped for a reply: each
+    line starts with its time only (the date and the base were the same 32
+    characters on every line), the start marker is left out (steps_total
+    says the count), and so is the closing '---- run failed' line when a
+    FAILED line already says why. At most `limit` lines: the first failure
+    and the last steps, with one line saying how many were left out and
+    which read_log call has them all."""
     if not _runs_log().exists():
         return []
     try:
@@ -7604,7 +11239,25 @@ def _run_trace(base: str, limit: int = 60) -> list[str]:
     for i, line in enumerate(lines):
         if "---- run started" in line:
             start = i
-    return lines[start:][-limit:]
+    head = re.compile(r"^\d{4}-\d{2}-\d{2} (\d{2}:\d{2}:\d{2})  " + re.escape(base) + "  ")
+    shaped: list[str] = []
+    for line in lines[start:]:
+        m = head.match(line)
+        body = line[m.end():] if m else line
+        if body.startswith("---- run started"):
+            continue
+        if body.startswith("---- run failed") and any("FAILED at step" in s for s in shaped):
+            continue
+        shaped.append(f"{m.group(1)}  {body}" if m else body)
+    limit = max(3, limit)
+    if len(shaped) <= limit:
+        return shaped
+    tail = shaped[-(limit - 2):]
+    first_fail = next((s for s in shaped[:-(limit - 2)] if "FAILED at step" in s), None)
+    keep = [first_fail] if first_fail else []
+    cut = len(shaped) - len(tail) - len(keep)
+    return keep + [f"... {cut} line(s) left out; read_log('runs', filter='{base}') has all "
+                   f"of them"] + tail
 
 
 def _run_report(base: str, since: str = "") -> dict:
@@ -7619,13 +11272,13 @@ def _run_report(base: str, since: str = "") -> dict:
     if since and rec.get("started", "") < since:
         return {}
     outcome = rec.get("outcome", "")
+    # ok rides once, at the top of the reply (_attach_outcome); the log's
+    # path is no use to a caller — read_log('runs', filter=base) reads it.
     out = {
         "outcome": outcome,
-        "ok": outcome == "ok",
         "what_happened": _RUN_OUTCOMES.get(outcome, outcome),
         "steps_total": _as_int(rec.get("steps_total")),
         "started": rec.get("loop_started_text") or rec.get("started_text", ""),
-        "log": str(_runs_log()),
     }
     if _as_int(rec.get("failed_step")):
         out["failed_step"] = _as_int(rec.get("failed_step"))
@@ -7666,18 +11319,22 @@ def _attach_outcome(r: dict, base: str, since: str, exit_codes: bool = False) ->
     lib\\LoopRunner.ahk does — a generated workflow stub always exits 0)."""
     run = _run_report(base, since)
     if run and run.get("outcome") != "running":
+        # `run` says what happened, once (what_happened, the failing step and
+        # its reason). The launch's own note goes: for a workflow stub it was
+        # "Finished cleanly." even when a step failed (a stub exits 0).
         r["run"] = run
-        r["ok"] = run["ok"]
-        r["note"] = _run_note(run)
+        r["ok"] = run["outcome"] == "ok"
+        r.pop("note", None)
         return r
     if exit_codes and r.get("finished") and isinstance(r.get("exit_code"), int):
         outcome, note = _LOOP_EXIT.get(r["exit_code"], ("error", f"Exited with code {r['exit_code']}."))
         r["ok"] = outcome == "ok"
         r["outcome"] = outcome
-        r["note"] = f"{note} (No run record was written — check {_runs_log()}.)"
+        r["note"] = (f"{note} (No run record was written; read_log('runs', filter='{base}') "
+                     f"shows its steps.)")
     elif not r.get("finished"):
-        r["note"] = (r.get("note", "") + f" Nothing recorded yet; when it ends, "
-                     f"its outcome lands in {_runs_ini()}.").strip()
+        r["note"] = (r.get("note", "") + f" Nothing recorded yet: read_workflow_sheet("
+                     f"'{space_out(base)}') shows last_run once it ends.").strip()
     return r
 
 
@@ -8361,14 +12018,14 @@ def _batch_target(name: str, preview: bool = False) -> tuple[str, list[str], lis
     feed, or a clear refusal. A secret input (is_secret_input — a password)
     is never fed: the loop asks for it once, on the user's screen, before
     the first row (lib\\WorkflowLoop.ahk WfLoopFillSecrets), so the batch
-    file never holds it. preview: a source batch's dry_run, which launches
-    nothing — a workflow that uses the selection and renames or moves files
+    file never holds it. preview: a batch's dry_run (rows or source), which
+    launches nothing — a workflow that uses the selection and renames or moves files
     may be previewed."""
     base = _workflow_base(name)
     steps_file = _steps_file(base)
     if not steps_file.exists():
-        raise VoiceKitError(f"No workflow named '{base}' (looked for "
-                            f"{steps_file.name}).{_near_miss(base)}")
+        raise VoiceKitError(f"No workflow named '{_given(name)}' (looked for "
+                            f"{steps_file.name}).{_near_miss(base, 'workflow')}")
     steps = read_workflow(base)["steps"]
     if not preview and _changes_selected_files(steps):
         raise VoiceKitError(_selection_change_refusal(base, "a batch", steps))
@@ -8396,7 +12053,8 @@ def _launch_batch(base: str, batch: Path, n: int, wait_seconds: int,
     r = _launch_and_report(
         [AHK_EXE, str(REPO_ROOT / "lib" / "LoopRunner.ahk"), base, str(batch)],
         f"loop {space_out(base)} — batch of {n} row(s)",
-        str(REPO_ROOT / "lib" / "LoopRunner.ahk"), wait_seconds, cwd=str(REPO_ROOT))
+        str(REPO_ROOT / "lib" / "LoopRunner.ahk"), wait_seconds, cwd=str(REPO_ROOT),
+        base=base, mode="batch", is_workflow=True, since=since)
     r["rows"] = n
     collects = _workflow_labels(base, "collect")
     if collects:
@@ -8480,19 +12138,31 @@ def run_workflow_batch(name: str, rows: list | None = None, wait_seconds: int = 
                             "source (a CSV / Excel file path).")
     if rows is not None:
         given = [k for k, v in source_args.items() if v] + \
-            [k for k, v in (("header", header is not True), ("skip_blank", skip_blank is not True),
-                            ("dry_run", bool(dry_run))) if v]
+            [k for k, v in (("header", header is not True),
+                            ("skip_blank", skip_blank is not True)) if v]
         if given:
-            raise VoiceKitError(f"{', '.join(given)} only apply with source=; with rows=, "
-                                f"filter the rows yourself.")
-        return _run_batch_rows(name, rows, wait_seconds)
-    return _run_batch_source(name, str(source), wait_seconds, sheet or "", cell_range or "",
-                             bool(header), columns, require, skip_if_filled, bool(skip_blank),
-                             date_format or "", bool(dry_run), preview_rows)
+            raise VoiceKitError(
+                f"{_and_list(given).replace(chr(39), '')} only "
+                f"{'applies' if len(given) == 1 else 'apply'} to a source file; with rows=, "
+                f"leave {'it' if len(given) == 1 else 'them'} out and pass only the rows you "
+                f"want run.")
+        out = _run_batch_rows(name, rows, wait_seconds, dry_run=bool(dry_run))
+    else:
+        out = _run_batch_source(name, str(source), wait_seconds, sheet or "", cell_range or "",
+                                bool(header), columns, require, skip_if_filled,
+                                bool(skip_blank), date_format or "", bool(dry_run), preview_rows)
+    took = _workflow_fallback_note(name, _workflow_base(name))
+    if took and isinstance(out, dict):
+        out["name_note"] = took
+    return out
 
 
-def _run_batch_rows(name: str, rows: list, wait_seconds: int) -> dict:
-    base, labels, secrets = _batch_target(name)
+def _run_batch_rows(name: str, rows: list, wait_seconds: int, dry_run: bool = False) -> dict:
+    """rows=: every row is checked before anything is written or launched.
+    dry_run: the same checks, then the plan — nothing is written or launched
+    (a workflow that renames or moves the selected files may be previewed,
+    as with a source dry run)."""
+    base, labels, secrets = _batch_target(name, preview=dry_run)
     if not isinstance(rows, list) or not rows:
         raise VoiceKitError("Give at least one row of inputs (a list of objects, "
                             f"each answering: {', '.join(labels)}).")
@@ -8522,9 +12192,48 @@ def _run_batch_rows(name: str, rows: list, wait_seconds: int) -> dict:
             raise VoiceKitError(f"Row {i + 1} has no values — every input "
                                 f"({', '.join(labels)}) is blank. Drop the row or fill it in.")
         clean_rows.append(vals)
+    # A key that answers no input is ignored by the loop — usually a typo of
+    # a label, so the reply names it (the key only, never its value).
+    known = {l.lower() for l in labels} | set(secret_of)
+    ignored = list(dict.fromkeys(str(k).strip() for row in rows for k in row
+                                 if str(k).strip().lower() not in known))
+    if dry_run:
+        return _batch_rows_preview(base, labels, secrets, len(clean_rows), ignored)
     _refuse_if_loop_running()
     batch = _write_batch_csv(labels, clean_rows)
-    return _launch_batch(base, batch, len(clean_rows), wait_seconds, secrets)
+    r = _launch_batch(base, batch, len(clean_rows), wait_seconds, secrets)
+    if ignored:
+        r["ignored_keys"] = ignored
+    return r
+
+
+def _batch_rows_preview(base: str, labels: list[str], secrets: list[str], n: int,
+                        ignored: list[str]) -> dict:
+    """run_workflow_batch(rows=..., dry_run=True): the rows passed every check
+    a launch makes; this is the plan. Nothing is written or launched, and
+    the values are not echoed back (the caller sent them)."""
+    out: dict = {"dry_run": True, "launched": False, "passes": n,      # no echoed name
+                 "each_row_answers": labels}
+    if ignored:
+        out["ignored_keys"] = ignored
+    note = (f"Dry run: nothing was launched. The rows are valid: {n} pass(es) would run, one "
+            f"per row, in order.")
+    if ignored:
+        note += " ignored_keys answer no input and would be ignored — check their spelling."
+    collects = _workflow_labels(base, "collect")
+    if collects:
+        out["collects"] = collects
+    if _loop_running():
+        note += " A loop is running right now, so a real run would be refused."
+    if _changes_selected_files(read_workflow(base)["steps"]):
+        note += (" A real run would be refused: this workflow uses the file selected in File "
+                 "Explorer and renames or moves files.")
+    if secrets:
+        out["asks_on_screen"] = list(secrets)
+        note += " In a real run: " + _asks_note(secrets)
+    note += " Without dry_run the batch really runs on the desktop: it types and clicks."
+    out["note"] = note
+    return out
 
 
 def _secret_value_refusal(label: str, row: int) -> str:
@@ -8700,6 +12409,10 @@ def _run_batch_source(name, source, wait_seconds, sheet, cell_range, header, col
     r = _launch_batch(base, batch, len(runs), wait_seconds, asks)
     r.pop("rows", None)
     out.update(r)
+    if out.get("results_land") and out.get("results_note"):
+        # One note on where collected values go and how to read them back
+        # (results_land stays on a dry run, which has no results_note).
+        out["results_note"] = out.pop("results_land") + " " + out["results_note"]
     run = r.get("run") or {}
     done = run.get("passes_done")
     if resume and isinstance(done, int) and 0 <= done < len(runs) and run.get("outcome") != "ok":
@@ -8709,28 +12422,40 @@ def _run_batch_source(name, source, wait_seconds, sheet, cell_range, header, col
     return out
 
 
-def _running_loops() -> list[str]:
+def _running_loops() -> list[str] | None:
     """Workflow bases of THIS tree's running loops / batches
-    (lib\\LoopRunner.ahk <Base> [batch.csv]); "?" when the base can't be read."""
+    (lib\\LoopRunner.ahk <Base> [batch.csv]); "?" when the base can't be read.
+    None when the process scan failed."""
+    procs = _ahk_processes()
+    if _scan_failed(procs):
+        return None
     out = []
-    for p in _ahk_processes():
+    for p in procs:
         if _script_matches(p["cmd"], "lib\\LoopRunner.ahk"):
             m = re.search(r'(?i)\\lib\\LoopRunner\.ahk"?\s+"?([^"\s]+)', p["cmd"])
             out.append(m.group(1) if m else "?")
     return out
 
 
-def _loop_running() -> bool:
+def _loop_running() -> bool | None:
     """True while a loop / batch (lib\\LoopRunner.ahk) is running — the poll
-    signal for batches too long to block on (see max_wait_s)."""
-    return bool(_running_loops())
+    signal for batches too long to block on (see max_wait_s). None when the
+    process scan failed."""
+    loops = _running_loops()
+    return None if loops is None else bool(loops)
 
 
 def _refuse_if_loop_running() -> None:
     """LoopRunner is #SingleInstance Force: launching a loop while one runs
     REPLACES it, cutting that run short (its completed rows are journaled,
-    but the rest of the batch never runs). So refuse, naming the loop."""
+    but the rest of the batch never runs). So refuse, naming the loop — and
+    refuse when the process scan failed, since one may be running."""
     loops = _running_loops()
+    if loops is None:
+        raise VoiceKitError(
+            "Couldn't check whether a loop is already running (the process check didn't "
+            "answer), so nothing was started — starting a second loop would cut a running one "
+            "short. Try again in a moment.")
     if loops:
         names = ", ".join(f"'{space_out(b)}'" if b != "?" else "one" for b in loops)
         raise VoiceKitError(
@@ -8740,7 +12465,10 @@ def _refuse_if_loop_running() -> None:
             f"Stop Looping button or Ctrl+Alt+Shift+X), then try again.")
 
 
-def read_workflow_sheet(name: str) -> dict:
+SHEET_ROWS_CAP = 1000      # rows= of read_workflow_sheet: the most it returns per file
+
+
+def read_workflow_sheet(name: str, rows: int = 50) -> dict:
     """A workflow's data files, parsed: the inputs sheet
     (workflows\\<Base>.inputs.csv — ask columns plus any collect columns runs
     have filled in) and, if present, <Base>.results.csv (the overflow file
@@ -8751,12 +12479,21 @@ def read_workflow_sheet(name: str) -> dict:
     — the header alone decides) keeps its place, but every filled cell of it
     reads "(hidden)" and an empty one stays empty, so a caller can still see
     which rows leave it for the loop to ask; each file lists those columns
-    as hidden_columns."""
+    as hidden_columns.
+
+    rows: how many rows of each file come back — the most recent ones
+    (rows_total counts them all; up to SHEET_ROWS_CAP). A row is an object
+    keyed by column; an empty cell is left out except in an input's column
+    (so a row passes back to run_workflow_batch(rows=) as it is) and a
+    password column (whose empty cell means the loop asks)."""
+    want = max(1, min(_as_int(rows, 50), SHEET_ROWS_CAP))
     base = _workflow_base(name)
     if not _steps_file(base).exists():
-        raise VoiceKitError(f"No workflow named '{base}'.{_near_miss(base)}")
-    out: dict = {"base": base, "name": space_out(base), "loop_running": _loop_running()}
+        raise VoiceKitError(f"No workflow named '{_given(name)}'."
+                            f"{_near_miss(base, 'workflow')}")
+    out: dict = {"base": base, "loop_running": _loop_running()}     # base: the resolved name
     hidden_any = False
+    input_cols = {_ahk_caseless(l) for l in _input_labels(read_workflow(base)["steps"])}
     for key, fname in (("sheet", f"{base}.inputs.csv"), ("results", f"{base}.results.csv")):
         p = REPO_ROOT / "workflows" / fname
         if not p.exists():
@@ -8767,17 +12504,22 @@ def read_workflow_sheet(name: str) -> dict:
         recs = list(csv.reader(io.StringIO(_read_text_any(p), newline="")))
         header = [h.strip() for h in recs[0]] if recs else []
         hidden = [i for i, h in enumerate(header) if is_secret_input(h)]
-        rows = []
-        for rec in recs[1:]:
-            if not any(c.strip() for c in rec):
-                continue
+        keep_empty = {i for i, h in enumerate(header)
+                      if i in hidden or _ahk_caseless(h) in input_cols}
+        recs = [rec for rec in recs[1:] if any(c.strip() for c in rec)]
+        kept = []
+        for rec in recs[-want:]:          # the most recent rows
             rec = rec + [""] * (len(header) - len(rec))
             for i in hidden:
                 if rec[i] != "":
                     rec[i] = SECRET_SHOWN
-            rows.append(dict(zip(header, rec)))
-        out[key] = {"file": str(p), "columns": header, "rows": rows,
+            kept.append({h: rec[i] for i, h in enumerate(header)
+                         if h and (rec[i] != "" or i in keep_empty)})
+        out[key] = {"file": str(p), "columns": header, "rows_total": len(recs), "rows": kept,
                     "hidden_columns": list(dict.fromkeys(header[i] for i in hidden))}
+        if len(recs) > len(kept):
+            out[key]["rows_note"] = (f"The last {len(kept)} of {len(recs)} rows; pass "
+                                     f"rows={min(len(recs), SHEET_ROWS_CAP)} to see more.")
         hidden_any = hidden_any or bool(hidden)
     # What the last run did, when this workflow has a run record — "the sheet
     # is empty" and "the sheet is stale" need the same evidence to tell apart.
@@ -8803,15 +12545,26 @@ def read_workflow_sheet(name: str) -> dict:
         if not run:
             out["note"] = ("No data, and no record of this workflow ever running on this machine. "
                            "The sheet appears once inputs are batched or a run collects values.")
-        elif not run["ok"]:
-            out["note"] = (f"No data because the last run didn't finish. {_run_note(run)} "
-                           f"Step-by-step trace: {_runs_log()}.")
+        elif run["outcome"] != "ok":
+            out["note"] = "No data because the last run didn't finish (last_run says why)."
         elif not _workflow_labels(base, "collect"):
             out["note"] = ("The last run finished, but this workflow has no collect steps, "
                            "so it never produces data. Add one to capture a value.")
         else:
             out["note"] = ("The last run finished but saved nothing — its collect steps came "
                            "back empty. Check that they point at the right selection or box.")
+    if out["loop_running"]:
+        # The loop writes its results when it ends: what is here now is not
+        # the batch's answer yet, and last_run may be an earlier run's.
+        out["note"] = ("A loop is still running, so this data is not final: the results are "
+                       "written when it ends. Read again once loop_running is false. "
+                       + out.get("note", "")).strip()
+    for key in ("sheet", "results"):        # a file that isn't there is simply left out
+        if out[key] is None:
+            del out[key]
+    took = _workflow_fallback_note(name, base)
+    if took:
+        out["name_note"] = took
     return out
 
 
@@ -8869,15 +12622,13 @@ def max_wait_s() -> int:
         return hit[1]
     val = MAX_WAIT_S
     try:
-        import configparser
-        cp = configparser.RawConfigParser(strict=False)
-        cp.read_string(_read_text_any(ini))
-        sect = next((s for s in cp.sections() if s.strip().lower() == "mcp"), None)
-        if sect:
-            n = _as_int((cp.get(sect, "maxwaitseconds", fallback="") or "").strip().strip('"'), 0)
-            if n > 0:
-                val = max(MAX_WAIT_LIMITS[0], min(n, MAX_WAIT_LIMITS[1]))
-    except Exception:           # noqa: BLE001 — a bad settings file means the default
+        # privacy.read_ini: the one lenient reader (IniRead's rules), so a
+        # junk line elsewhere in the shared file doesn't drop this setting.
+        sect = privacy.read_ini(ini)[0].get("mcp") or {}
+        n = _as_int((sect.get("maxwaitseconds", "") or "").strip().strip('"'), 0)
+        if n > 0:
+            val = max(MAX_WAIT_LIMITS[0], min(n, MAX_WAIT_LIMITS[1]))
+    except OSError:             # an unreadable settings file means the default
         val = MAX_WAIT_S
     _MCP_SETTINGS_CACHE["max_wait"] = (stamp, val)
     return val
@@ -8917,8 +12668,7 @@ def _cap_timeout(seconds, default: int, longer: str) -> tuple[int, str]:
 
 
 _CREATE_SUSPENDED = 0x00000004
-_CREATE_NO_WINDOW = 0x08000000
-_CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+_CREATE_BREAKAWAY_FROM_JOB = 0x01000000    # (_CREATE_NO_WINDOW is near the top)
 _PROCESS_SET_QUOTA = 0x0100
 _PROCESS_SUSPEND_RESUME = 0x0800
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
@@ -9390,7 +13140,8 @@ def _run_bounded(cmd: list, timeout_s: float, *, cwd: str, out_path: Path, err_p
 COM_STRAY_NOTE = ("possibly_left_running: COM servers started while it ran (e.g. EXCEL.EXE "
                   "for Excel.Application). Windows starts those itself (DcomLaunch), outside "
                   "the program's process tree, so the timeout couldn't end them — a hidden "
-                  "one can still hold a workbook open. Check them with list_processes and "
+                  "one can still hold a workbook open. Check them with list_processes(name="
+                  "'<image>') and "
                   "end them with run_process('taskkill', ['/PID', '<pid>', '/F']) if they "
                   "are this run's.")
 
@@ -9793,8 +13544,12 @@ def run_process(exe: str, args: list | None = None, cwd: str | None = None,
             raise VoiceKitError(f"Couldn't start {os.path.basename(path)}: {e}") from None
         stdout, n_out, cut_out = _read_capped(out_p)
         stderr, n_err, cut_err = _read_capped(err_p)
-    res = {"exe": path, "cwd": run_dir, "exit_code": r["exit_code"], "stdout": stdout,
-           "stderr": stderr, "timed_out": r["timed_out"], "killed": r["killed"],
+    # stderr and killed only when there is something in them.
+    # exe is the program as resolved (which one ran); the folder is the
+    # caller's own cwd or the documented %TEMP% default, so not repeated.
+    res = {"exe": path, "exit_code": r["exit_code"], "stdout": stdout,
+           **({"stderr": stderr} if stderr else {}), "timed_out": r["timed_out"],
+           **({"killed": r["killed"]} if r["killed"] else {}),
            "duration_s": r["duration_s"]}
     for key, n, cut in (("stdout", n_out, cut_out), ("stderr", n_err, cut_err)):
         if cut:
@@ -9861,11 +13616,12 @@ def _now_text() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-def _start_job(path: str, argv: list, cwd: str | None, env: dict, stdin_bytes: bytes | None,
-               lifetime_s, tokens: tuple = (), meta_extra: dict | None = None) -> dict:
-    lifetime = JOB_DEFAULT_LIFETIME_S if lifetime_s is None else max(0, _as_int(lifetime_s, 0))
-    lifetime = min(lifetime, JOB_MAX_LIFETIME_S)
-    _prune_jobs(JOB_KEEP_MAX - 1)
+def _new_job_dir(kind: str = "process") -> tuple[str, Path]:
+    """(id, folder) for a new record of `kind` in the jobs folder: lifetimes
+    that ran out are enforced and old records pruned first, keeping room
+    for this one among its own kind (_prune_jobs)."""
+    _enforce_orphan_lifetimes()
+    _prune_jobs(room_for=kind)
     root = _jobs_dir()
     root.mkdir(parents=True, exist_ok=True)
     while True:
@@ -9873,9 +13629,20 @@ def _start_job(path: str, argv: list, cwd: str | None, env: dict, stdin_bytes: b
         d = root / jid
         try:
             d.mkdir()
-            break
+            return jid, d
         except FileExistsError:
             continue
+
+
+def _start_job(path: str, argv: list, cwd: str | None, env: dict, stdin_bytes: bytes | None,
+               lifetime_s, tokens: tuple = (), meta_extra: dict | None = None,
+               job: tuple | None = None) -> dict:
+    """A background job (see the section comment). `job` is an (id, folder)
+    from _new_job_dir when the caller had to write into the folder first (a
+    test run's log, a snippet's script); meta_extra's `kind` says what it is."""
+    lifetime = JOB_DEFAULT_LIFETIME_S if lifetime_s is None else max(0, _as_int(lifetime_s, 0))
+    lifetime = min(lifetime, JOB_MAX_LIFETIME_S)
+    jid, d = job or _new_job_dir((meta_extra or {}).get("kind", "process"))
     out_p, err_p = d / "stdout.txt", d / "stderr.txt"
     fin = None
     if stdin_bytes:
@@ -9895,9 +13662,12 @@ def _start_job(path: str, argv: list, cwd: str | None, env: dict, stdin_bytes: b
     # exe is the FULL path: the reply's path pass then sees (and masks) a
     # program that lives in a client folder; tokens are what its inputs
     # carried, re-expanded by every later read (_recall_tokens).
+    # server_pid / server_created: the server whose watcher enforces the
+    # lifetime; another server leaves the job alone while that one lives.
     meta = {"id": jid, "pid": tree.pid, "created": tree.created, "exe": path,
             "started": _now_text(), "started_epoch": time.time(), "lifetime_s": lifetime,
-            "cwd": cwd or str(d), "tokens": list(tokens)}
+            "cwd": cwd or str(d), "tokens": list(tokens),
+            "server_pid": os.getpid(), "server_created": _process_created(os.getpid())}
     meta.update(meta_extra or {})       # what started it (ensure_python_env: its env folder)
     _write_json(d / "meta.json", meta)
     entry = {"tree": tree, "lock": threading.RLock(), "stopped": False, "released": False,
@@ -9906,14 +13676,43 @@ def _start_job(path: str, argv: list, cwd: str | None, env: dict, stdin_bytes: b
         _JOBS[jid] = entry
     threading.Thread(target=_watch_job, args=(jid, entry), daemon=True,
                      name=f"voicekit-job-{jid}").start()
-    return {"job_id": jid, "pid": tree.pid, "exe": path, "started": meta["started"],
-            "lifetime_s": lifetime, "folder": str(d), "cwd": meta["cwd"],
-            "note": (f"Running in the background. read_job('{jid}') shows its state and the "
-                     f"tail of its output; stop_job('{jid}') ends it and everything it "
-                     f"started. " + (f"It is ended after {lifetime} s at the latest. "
-                                     if lifetime else "It has no time limit. ")
-                     + "It isn't tied to this server: it keeps running across a server "
-                       "restart (then its exit code can't be known).")}
+    out = {"job_id": jid, "pid": tree.pid, "exe": path, "started": meta["started"],
+           "lifetime_s": lifetime, "folder": str(d)}
+    if not _same_path(meta["cwd"], d):
+        out["cwd"] = meta["cwd"]              # said only when it isn't the job's folder
+    out["note"] = (f"read_job('{jid}') shows its state and output; stop_job('{jid}') ends its "
+                   f"tree. " + (f"Ended after {lifetime} s at the latest. " if lifetime else
+                                "No time limit. ")
+                   + "It outlives a server restart (its exit code then can't be known). "
+                   + (_AWAKE_NOTE if lifetime else _AWAKE_NOTE_NO_LIMIT.format(jid=jid)))
+    return out
+
+
+# B9 (2026-12-23 feedback: a 20-minute job died when the laptop went to
+# sleep). While a background job runs, its watcher thread asks Windows to
+# keep the system awake: ES_CONTINUOUS | ES_SYSTEM_REQUIRED, released when
+# the job ends (and by Windows when the thread or this server ends). Not
+# ES_DISPLAY_REQUIRED (the screen may still turn off), and never for the
+# user's own runs (_watch_run): their power settings decide. A closed lid
+# or Start > Sleep still sleeps the PC.
+_ES_CONTINUOUS = 0x80000000
+_ES_SYSTEM_REQUIRED = 0x00000001
+_AWAKE_NOTE = "While it runs the PC doesn't go to sleep on its own (a closed lid still sleeps it)."
+_AWAKE_NOTE_NO_LIMIT = ("The PC doesn't go to sleep on its own until it ends or stop_job('{jid}') "
+                        "ends it (a closed lid still sleeps it).")
+
+
+def _set_exec_state(flags: int) -> int:
+    """kernel32 SetThreadExecutionState for the calling thread: the previous
+    state, 0 when the call failed (a seam: tests record the calls)."""
+    try:
+        api = _jobapi()
+        k, u32 = api["k"], api["ctypes"].c_uint32
+        k.SetThreadExecutionState.restype = u32
+        k.SetThreadExecutionState.argtypes = (u32,)
+        return int(k.SetThreadExecutionState(flags) or 0)
+    except Exception:           # noqa: BLE001 -- a courtesy: never fails a job
+        return 0
 
 
 def _watch_job(jid: str, entry: dict) -> None:
@@ -9923,12 +13722,23 @@ def _watch_job(jid: str, entry: dict) -> None:
     tree, lifetime = entry["tree"], entry["lifetime"]
     deadline = entry["t0"] + lifetime if lifetime else None
     exit_p = entry["dir"] / "exit.json"
+    entry["awake"] = _set_exec_state(_ES_CONTINUOUS | _ES_SYSTEM_REQUIRED)
+    held = [True]
+
+    def wake_off():
+        if held:
+            held.clear()
+            _set_exec_state(_ES_CONTINUOUS)      # this thread no longer holds the PC awake
     try:
         try:
             rc = tree.proc.wait(timeout=None if deadline is None
                                 else max(0.0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
             rc = None
+        # The hold is for the job's MAIN program only: what it leaves
+        # running (a Notepad, a dev server) may live for days, and must not
+        # override the user's sleep setting all that time.
+        wake_off()
         with entry["lock"]:
             if entry["stopped"]:
                 return
@@ -9965,6 +13775,8 @@ def _watch_job(jid: str, entry: dict) -> None:
             time.sleep(1.0)
     except Exception:               # noqa: BLE001 — a watcher must never take the server down
         pass
+    finally:
+        wake_off()
 
 
 def _job_ids() -> list[str]:
@@ -9975,36 +13787,253 @@ def _job_ids() -> list[str]:
                   reverse=True)
 
 
-def _job_running(jid: str) -> bool:
-    """True while the job's tree has anything running (main or leftovers)."""
+# How long past its lifetime a job another server started is left alone, so
+# that server's own watcher (which ends the whole job object) acts first.
+_JOB_ORPHAN_GRACE_S = 5
+
+
+# The most one call spends ending such jobs (read_job, stop_job and a new
+# job run it first); what is left is ended by the next call.
+_JOB_ORPHAN_BUDGET_S = 4.0
+
+
+def _filetime_stamp(ticks: int) -> str:
+    """FILETIME ticks (UTC) -> local yyyyMMddHHmmss, the form a process scan's
+    `started` has, so the two can be compared."""
+    try:
+        utc = datetime(1601, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=ticks // 10)
+        return utc.astimezone().strftime("%Y%m%d%H%M%S")
+    except (OverflowError, ValueError, OSError):
+        return ""
+
+
+def _end_exact_process(pid: int, created: int = 0, started: str = "",
+                       wait_ms: int = 1000) -> bool:
+    """End THAT process and no other: its creation time is read from the
+    same handle that ends it, and must equal `created` (FILETIME ticks) or,
+    for a process known only from a scan, `started` (yyyyMMddHHmmss) — so a
+    pid reused by an unrelated program is left alone. True when this call
+    ended it; False when it wasn't there any more, couldn't be identified,
+    or couldn't be ended."""
+    import ctypes
+    from ctypes import wintypes
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.OpenProcess.restype = wintypes.HANDLE
+    k.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    k.CloseHandle.argtypes = (wintypes.HANDLE,)
+    k.GetProcessTimes.restype = wintypes.BOOL
+    k.GetProcessTimes.argtypes = (wintypes.HANDLE,) + (ctypes.POINTER(ctypes.c_uint64),) * 4
+    k.TerminateProcess.argtypes = (wintypes.HANDLE, wintypes.UINT)
+    k.WaitForSingleObject.restype = wintypes.DWORD
+    k.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    h = k.OpenProcess(_SYNCHRONIZE | _PROCESS_TERMINATE | _PROCESS_QUERY_LIMITED_INFORMATION,
+                      False, int(pid))
+    if not h:
+        return False
+    try:
+        t = [ctypes.c_uint64() for _ in range(4)]
+        if not k.GetProcessTimes(h, *[ctypes.byref(x) for x in t]):
+            return False
+        if created:
+            if t[0].value != created:
+                return False            # the pid now belongs to another process
+        elif not started or _filetime_stamp(t[0].value) != started[:14]:
+            return False                # can't tell it is the same one: leave it
+        if not k.TerminateProcess(h, 1):
+            return False
+        return k.WaitForSingleObject(h, max(0, int(wait_ms))) == 0
+    finally:
+        k.CloseHandle(h)
+
+
+def _write_json_once(path: Path, obj: dict) -> bool:
+    """Write a JSON record only if none is there yet (a record another server
+    just wrote wins). The text goes to a temp file first and is linked into
+    place, so a reader never sees half a record. False when one existed."""
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(obj, indent=1), encoding="utf-8")
+        try:
+            os.link(tmp, path)
+            return True
+        except FileExistsError:
+            return False
+        except OSError:
+            # No hard links on this volume: exclusive create instead.
+            try:
+                with open(path, "x", encoding="utf-8") as f:
+                    f.write(json.dumps(obj, indent=1))
+                return True
+            except FileExistsError:
+                return False
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _enforce_orphan_lifetimes() -> list[str]:
+    """End background jobs whose lifetime ran out while no watcher was there
+    to enforce it — the server that started them restarted (clients restart
+    servers routinely), so a 1-hour job would otherwise run until someone
+    called stop_job. Run lazily from read_job, stop_job and every new job.
+
+    Only a job with no exit record, not started by this server, whose owning
+    server (meta server_pid + server_created) is gone — a live owner's
+    watcher enforces the lifetime itself, on its own monotonic clock —
+    whose pid still runs THAT process (creation time recorded and matching),
+    and whose started time + lifetime (+ a short grace) has passed by the
+    wall clock, the only clock two servers share. It is ended from its pid
+    and the descendants one process scan finds (each started after its
+    parent; each ended only if its creation time still matches), never with
+    taskkill /T, which follows parent-pid links a reused pid can fake. The
+    reason is recorded unless an exit record appeared meanwhile. At most
+    _JOB_ORPHAN_BUDGET_S per call. Returns the ids ended."""
+    now = time.time()
+    t0 = time.monotonic()
+    ended = []
+    for jid in _job_ids():
+        if time.monotonic() - t0 > _JOB_ORPHAN_BUDGET_S:
+            break
+        if jid in _JOBS:
+            continue
+        d = _jobs_dir() / jid
+        if (d / "exit.json").exists():
+            continue
+        meta = _read_json(d / "meta.json") or {}
+        life = _as_int(meta.get("lifetime_s"), 0)
+        start = meta.get("started_epoch")
+        pid, created = _as_int(meta.get("pid")), _as_int(meta.get("created"))
+        if (not life or not pid or not created or not isinstance(start, (int, float))
+                or now < start + life + _JOB_ORPHAN_GRACE_S):
+            continue
+        owner = _as_int(meta.get("server_pid"))
+        if owner and owner != os.getpid() and _same_process_alive(owner,
+                                                                   meta.get("server_created")):
+            continue
+        if not _same_process_alive(pid, created):
+            continue
+        image = _image_name(pid)
+        # The descendants first, from one scan (bounded short: this runs
+        # inside another call), so they are known before the root goes.
+        rows = _cim_processes(timeout_s=5)
+        kids: dict = {}
+        for r in rows:
+            kids.setdefault(r["ppid"], []).append(r)
+        root = next((r for r in rows if r["pid"] == pid), None)
+        tree, todo, seen = [], ([root] if root else []), set()
+        while todo:
+            r = todo.pop(0)
+            if r["pid"] in seen:
+                continue
+            seen.add(r["pid"])
+            if r is not root:
+                tree.append(r)
+            todo += [c for c in kids.get(r["pid"], []) if c["started"] >= r["started"]]
+        if (d / "exit.json").exists():
+            continue                    # its owner recorded the end meanwhile
+        killed = []
+        if _end_exact_process(pid, created=created):
+            killed.append({"pid": pid, "image": image})
+        for r in tree:
+            if _end_exact_process(r["pid"], started=r["started"], wait_ms=200):
+                killed.append({"pid": r["pid"], "image": r["name"]})
+        try:
+            _write_json_once(d / "exit.json", {
+                "state": "killed", "exit_code": None, "ended": _now_text(),
+                "ended_epoch": time.time(), "killed": killed,
+                "reason": f"Its lifetime ({life} s) ran out after the server that started it "
+                          f"had restarted or stopped, so it was ended from its pid and the "
+                          f"processes it started."})
+        except OSError:
+            pass
+        ended.append(jid)
+    return ended
+
+
+# --- Run records (2026-12-23 field feedback) ----------------------------------
+# Eighteen MCP launches in one session left nothing behind: no id, no line in
+# the activity log, and a run that outlived its wait could be neither read nor
+# stopped. Every MCP launch is now a RECORD in the jobs folder, next to the
+# background jobs and read by the same read_job / stop_job:
+#   kind 'process'    run_process(background=True), ensure_python_env (as before)
+#   kind 'automation' run_automation / a loop / a batch (_launch_and_report), and
+#                     a foreground test or dry run (a two-file record). The
+#                     user's own automation is a plain process, NEVER in a
+#                     Windows job object: it must outlive this server.
+#   kind 'test_run'   run_automation(test/dry_run, background=True), a job
+#   kind 'snippet'    run_ahk_snippet(background=True), a job
+# A run's folder is its result channel: result.txt (VkResult), status.txt
+# (VkStatus, one line), alerts.txt (VkAlert / VkFinish, JSON lines), stdout /
+# stderr. A run the call waited out deletes them (the reply carried them);
+# one that outlived its wait keeps them for read_job.
+RUN_KEEP_MAX = 100                  # run records kept, apart from the 50 process jobs
+_RUN_KINDS = ("automation", "test_run", "snippet")
+_RUN_FILES = ("result.txt", "stdout.txt", "stderr.txt", "status.txt", "alerts.txt",
+              "test-log.txt")
+ALERT_CAP_RECORDS = 20              # VkAlert / VkFinish messages returned per run
+ALERT_TEXT_CAP = 2000               # characters of one
+# What stop_job never ends: an editor holding unsaved steps, VoiceKit itself.
+_UNSTOPPABLE_SCRIPTS = ("workflowstudio.ahk", "voicekit.ahk", "voicekitlauncher.ahk")
+_AHK_IMAGES = ("autohotkey64.exe", "autohotkey32.exe", "autohotkey.exe",
+               "autohotkeyux.exe", "autohotkeyu64.exe", "autohotkeyu32.exe")
+STOP_SCAN_S = 5                     # stop_job's process scan bound (reserved from grace_s)
+EXIT_RECORD_GIVE_UP_S = 10.0        # an ended job with no exit.json by then reads 'exited'
+
+
+def _job_meta(jid: str) -> dict:
+    return _read_json(_jobs_dir() / jid / "meta.json") or {}
+
+
+def _job_kind(meta: dict) -> str:
+    k = str(meta.get("kind") or "process")
+    return k if k in _RUN_KINDS else "process"
+
+
+def _job_running(jid: str, meta: dict | None = None) -> bool:
+    """True while the job's tree has anything running (main or leftovers);
+    for an automation record, while its process runs."""
     entry = _JOBS.get(jid)
-    if entry and not entry["released"]:
+    if entry and entry.get("tree") is not None and not entry["released"]:
         return bool(entry["tree"].processes())
-    meta = _read_json(_jobs_dir() / jid / "meta.json") or {}
+    if entry and entry.get("proc") is not None:
+        return entry["proc"].poll() is None
+    meta = _job_meta(jid) if meta is None else meta
+    if _job_kind(meta) != "process" and (_jobs_dir() / jid / "exit.json").exists():
+        return False
     return _same_process_alive(meta.get("pid"), meta.get("created"))
 
 
-def _prune_jobs(keep: int = JOB_KEEP_MAX) -> None:
+def _prune_jobs(keep: int = JOB_KEEP_MAX, room_for: str | None = None) -> None:
     """Finished job folders older than JOB_KEEP_DAYS go, and never more than
-    `keep` folders stay (oldest finished first; _start_job keeps room for the
-    one it is about to make). A running job's folder is never touched."""
+    `keep` process jobs and RUN_KEEP_MAX run records stay (oldest finished
+    first; room_for keeps room in that kind's group for the one about to be
+    made). A running job's folder is never touched."""
     ids = sorted(_job_ids())                       # oldest first (ids start with a stamp)
-    finished = [j for j in ids if not _job_running(j)]
+    metas = {j: _job_meta(j) for j in ids}
+    finished = [j for j in ids if not _job_running(j, metas[j])]
     now = time.time()
     victims = set()
     for j in finished:
         d = _jobs_dir() / j
-        newest = max((p.stat().st_mtime for p in d.iterdir() if p.is_file()),
-                     default=d.stat().st_mtime)
+        try:
+            newest = max((p.stat().st_mtime for p in d.iterdir() if p.is_file()),
+                         default=d.stat().st_mtime)
+        except OSError:
+            continue
         if now - newest > JOB_KEEP_DAYS * 86400:
             victims.add(j)
-    over = len(ids) - len(victims) - keep
-    for j in finished:
-        if over <= 0:
-            break
-        if j not in victims:
-            victims.add(j)
-            over -= 1
+    for is_proc, cap in ((True, keep), (False, RUN_KEEP_MAX)):
+        group = {j for j in ids if (_job_kind(metas[j]) == "process") == is_proc}
+        room = 1 if room_for and (_job_kind({"kind": room_for}) == "process") == is_proc else 0
+        over = len(group - victims) - (cap - room)
+        for j in finished:
+            if over <= 0:
+                break
+            if j in group and j not in victims:
+                victims.add(j)
+                over -= 1
     for j in victims:
         shutil.rmtree(_jobs_dir() / j, ignore_errors=True)
         with _JOBS_LOCK:
@@ -10019,46 +14048,215 @@ def _require_job(job_id) -> str:
     return jid
 
 
-def _job_status(jid: str) -> dict:
+def _handle_created(proc) -> int:
+    """The creation time of a process this server started, read from the
+    Popen's own handle (still valid after a quick exit), else by pid."""
+    h = getattr(proc, "_handle", None)
+    if h:
+        try:
+            api = _jobapi()
+            ct = api["ctypes"]
+            times = [ct.c_uint64() for _ in range(4)]
+            if api["k"].GetProcessTimes(int(h), *[ct.byref(t) for t in times]):
+                return int(times[0].value)
+        except Exception:           # noqa: BLE001
+            pass
+    return _process_created(getattr(proc, "pid", 0))
+
+
+def _record_run(jid: str, d: Path, proc, *, launched: str, base: str, mode: str,
+                is_workflow: bool, since: str, file: str, cwd: str | None,
+                tokens: tuple) -> dict:
+    """meta.json for an automation run this server just started, its entry,
+    the watcher that writes exit.json when it ends, and the activity line."""
+    meta = {"id": jid, "kind": "automation", "name": launched, "mode": mode, "base": base,
+            "is_workflow": bool(is_workflow), "since": since, "file": str(file),
+            "pid": proc.pid, "created": _handle_created(proc), "started": _now_text(),
+            "started_epoch": time.time(), "lifetime_s": 0, "cwd": cwd or "",
+            "tokens": list(tokens), "server_pid": os.getpid(),
+            "server_created": _process_created(os.getpid())}
+    _write_json(d / "meta.json", meta)
+    entry = {"proc": proc, "kind": "automation", "lock": threading.RLock(), "stopped": False,
+             "released": True, "dir": d}
+    with _JOBS_LOCK:
+        _JOBS[jid] = entry
+    threading.Thread(target=_watch_run, args=(jid, entry), daemon=True,
+                     name=f"voicekit-run-{jid}").start()
+    log(f"mcp run | {launched} | {mode} | {jid}")
+    return entry
+
+
+def _watch_run(jid: str, entry: dict) -> None:
+    """Record how an automation run ended (exit.json, once). No lifetime and
+    no tree: it is the user's automation, not this server's to end."""
+    try:
+        rc = entry["proc"].wait()
+        with entry["lock"]:
+            if not entry["stopped"]:
+                _write_json_once(entry["dir"] / "exit.json",
+                                 {"state": "exited", "exit_code": rc, "ended": _now_text(),
+                                  "ended_epoch": time.time()})
+    except Exception:               # noqa: BLE001 — a watcher must never take the server down
+        pass
+
+
+def _record_test_run(launched: str, base: str, mode: str, is_workflow: bool, since: str,
+                     res: dict, tokens: tuple) -> None:
+    """The two-file record a FOREGROUND test or dry run leaves (meta + how it
+    ended): read_job() lists it beside the other launches. Its logs are gone
+    already — the reply carried them."""
+    try:
+        jid, d = _new_job_dir("automation")
+        dur = float(res.get("duration_s") or 0)
+        _write_json(d / "meta.json", {
+            "id": jid, "kind": "automation", "name": launched, "mode": mode, "base": base,
+            "is_workflow": bool(is_workflow), "since": since, "pid": 0, "created": 0,
+            "started": datetime.fromtimestamp(time.time() - dur).strftime("%Y-%m-%d %H:%M:%S"),
+            "started_epoch": time.time() - dur, "lifetime_s": 0, "tokens": list(tokens)})
+        state = ("cancelled" if res.get("cancelled") else
+                 "killed" if res.get("timed_out") else "exited")
+        _write_json(d / "exit.json", {"state": state, "exit_code": res.get("exit_code"),
+                                      "ok": bool(res.get("ok")), "ended": _now_text(),
+                                      "ended_epoch": time.time()})
+        log(f"mcp run | {launched} | {mode} | {jid}")
+    except OSError:
+        pass
+
+
+def _read_alerts(folder: Path, result: dict) -> None:
+    """`alerts`: what the script raised with VkAlert / VkFinish on an MCP run
+    (alerts.txt, one JSON object per line: {title, text[, final]}), capped."""
+    vals, total = _read_json_lines(folder / "alerts.txt", ALERT_CAP_RECORDS)
+    out = []
+    for v in vals:
+        if not isinstance(v, dict):
+            v = {"text": str(v)}
+        # Both capped (a title is a dialog's title: the dialog scan's cap).
+        a = {"title": _cap_text(str(v.get("title", "")), _DIALOG_TEXT_CAP),
+             "text": _cap_text(str(v.get("text", "")), ALERT_TEXT_CAP)}
+        if not a["title"]:
+            del a["title"]
+        if v.get("final"):
+            a["final"] = True
+        out.append(a)
+    if out:
+        result["alerts"] = out
+        if total > len(out):
+            result["alerts_truncated"] = f"{total} in all — the first {len(out)} are shown."
+
+
+def _run_live_fields(result: dict, folder: Path, pids: list, is_workflow: bool) -> None:
+    """A run that is still going: its last VkStatus line, the alerts so far,
+    and a dialog it sits on (only these pids' — never another program's)."""
+    st = _status_line(folder / "status.txt")
+    if st:
+        result["status"] = st
+    _read_alerts(folder, result)
+    dialogs = _process_dialogs(pids)
+    for dl in dialogs:
+        dl.pop("pid", None)
+        if is_workflow:
+            # The engine's failure popup carries WfRunFail's LOCAL-only
+            # detail (a filled-in value, a capture's stderr): `run` says
+            # what failed.
+            dl["text"] = _WITHHELD_TEXT
+            dl.pop("failing_line", None)
+    if len(dialogs) == 1:
+        result["dialog"] = dialogs[0]
+    elif dialogs:
+        result["dialogs"] = dialogs
+
+
+def _run_dialog_note(d: dict, jid: str) -> str:
+    what = {"error": "an error dialog", "warning": "a warning dialog"}.get(d.get("kind"),
+                                                                          "a dialog")
+    return (f"It is waiting on {what} ({d.get('title') or 'untitled'!r}) on the user's screen "
+            f"— a click there, or stop_job('{jid}'), ends it.")
+
+
+def _job_status(jid: str, brief: bool = False) -> dict:
     """One job's state from its files plus, when this server started it, its
-    live tree."""
+    live tree (or process). brief: the listing's cheap form (no dialog scan,
+    no workflow record, no finished report)."""
     d = _jobs_dir() / jid
-    meta = _read_json(d / "meta.json") or {}
+    meta = _job_meta(jid)
     _recall_tokens(meta.get("tokens"))
+    kind = _job_kind(meta)
     ex = _read_json(d / "exit.json")
     entry = _JOBS.get(jid)
-    out: dict = {"job_id": jid, "exe": meta.get("exe", "?"), "pid": meta.get("pid"),
-                 "started": meta.get("started", "")}
-    notes = []
-    if entry:
-        main_running = entry["tree"].proc.poll() is None
-        alive = [] if entry["released"] else entry["tree"].processes()
+    if kind == "process":
+        out: dict = {"job_id": jid, "exe": meta.get("exe", "?"), "pid": meta.get("pid"),
+                     "started": meta.get("started", "")}
     else:
-        main_running = _same_process_alive(meta.get("pid"), meta.get("created"))
+        out = {"job_id": jid, "kind": kind}
+        if meta.get("name"):
+            out["name"] = meta["name"]
+        if meta.get("mode") and kind == "automation":
+            out["mode"] = meta["mode"]
+        if meta.get("pid"):
+            out["pid"] = meta["pid"]
+        out["started"] = meta.get("started", "")
+    notes = []
+    tree = entry.get("tree") if entry else None
+    proc = entry.get("proc") if entry else None
+    if tree is not None:
+        main_running = tree.proc.poll() is None
+        alive = [] if entry["released"] else tree.processes()
+    elif proc is not None:
+        main_running = proc.poll() is None
+        alive = []
+    else:
+        main_running = (not (kind != "process" and ex)
+                        and _same_process_alive(meta.get("pid"), meta.get("created")))
         alive = ([{"pid": meta.get("pid"), "image": os.path.basename(str(meta.get("exe", "?")))}]
-                 if main_running else [])
+                 if main_running and kind == "process" else [])
     t_start = meta.get("started_epoch")
+    gave_up = False
+    if not main_running and not ex and entry and not entry.get("stopped"):
+        # Exited this instant: its watcher writes exit.json right after the
+        # wait returns. Give it a moment — a report is made only from a
+        # complete exit record (one cached without an exit code stayed
+        # 'not ok' for good, review 2026-12-23). A watcher that never
+        # writes it (a failed write) is given up on EXIT_RECORD_GIVE_UP_S
+        # after the end was first seen: 'exited', never 'exiting' for good.
+        seen = entry.setdefault("ended_seen", time.monotonic())
+        deadline = min(time.monotonic() + 2.0, seen + EXIT_RECORD_GIVE_UP_S)
+        while ex is None and time.monotonic() < deadline:
+            time.sleep(0.05)
+            ex = _read_json(d / "exit.json")
+        gave_up = ex is None and time.monotonic() >= seen + EXIT_RECORD_GIVE_UP_S
     if main_running:
         out["state"] = "running"
         out["exit_code"] = None
         if not entry:
             notes.append("Started by an earlier run of this server: it is still running, but "
-                         "its exit code won't be known and its lifetime limit is no longer "
-                         "enforced (stop_job still ends it).")
+                         "its exit code won't be known (stop_job still ends it" +
+                         ("; its lifetime limit is checked whenever read_job, stop_job or a "
+                          "new job runs)." if kind != "automation" else ")."))
     elif ex:
         out["state"] = ex.get("state", "exited")
         out["exit_code"] = ex.get("exit_code")
         out["ended"] = ex.get("ended", "")
         if ex.get("reason"):
             notes.append(ex["reason"])
-        if ex.get("killed"):
-            out["killed"] = ex["killed"]
-        if ex.get("leftovers_killed"):
-            out["leftovers_killed"] = ex["leftovers_killed"]
-    elif entry:
-        # Exited this instant — its watcher hasn't written exit.json yet.
+        for k in ("killed", "leftovers_killed", "left_running"):
+            if ex.get(k):
+                out[k] = ex[k]
+        if "ok" in ex:
+            out["ok"] = bool(ex["ok"])
+    elif gave_up:
+        # No exit record will come: the exit code from the process itself,
+        # and no report (none is made without an exit record).
+        p = tree.proc if tree is not None else proc
         out["state"] = "exited"
-        out["exit_code"] = entry["tree"].proc.poll()
+        out["exit_code"] = p.poll() if p is not None else None
+        notes.append("Its exit record wasn't written, so only its exit code is known.")
+    elif entry:
+        # Still no exit record: it is ending now. Never a report (or an ok)
+        # from half the facts.
+        out["state"] = "exiting"
+        out["exit_code"] = None
+        notes.append("It is ending this instant; read_job again for how it ended.")
     else:
         out["state"] = "exited"
         out["exit_code"] = None
@@ -10072,48 +14270,422 @@ def _job_status(jid: str) -> dict:
         out["still_running"] = rest
         notes.append(f"The program exited but left {len(rest)} process(es) running "
                      f"(still_running); stop_job ends them.")
+    # brief (the listing, a stop's state): no run fields at all. A finished
+    # report is made only from a complete exit record (ex): without one the
+    # exit code is unknown, and a report made then would be cached as not ok.
+    if brief:
+        pass
+    elif kind == "automation":
+        _automation_fields(out, d, meta, ex, main_running, brief, notes)
+    elif kind == "test_run":
+        if main_running:
+            st = _status_line(d / "status.txt")
+            if st:
+                out["status"] = st
+        elif ex:
+            _finished_report(out, d, meta, ex, _background_test_report)
+    elif kind == "snippet" and not main_running and ex:
+        _finished_report(out, d, meta, ex, _background_snippet_report)
     if notes:
         out["note"] = " ".join(notes)
     return out
 
 
+def _automation_fields(out: dict, d: Path, meta: dict, ex: dict | None, running: bool,
+                       brief: bool, notes: list) -> None:
+    """What an automation record adds: VkResult values, its status line and
+    alerts, a dialog it waits on (while running), a workflow's own record."""
+    vals, total = _read_json_lines(d / "result.txt", RESULT_CAP_RECORDS)
+    if vals:
+        out["result"] = vals
+        if total > len(vals):
+            out["result_truncated"] = f"{total} values in all — the first {len(vals)} are shown."
+    is_wf = bool(meta.get("is_workflow"))
+    if running and not brief:
+        pid = _as_int(meta.get("pid"))
+        pids = [p["pid"] for p in _tree_of(pid)] or [pid]
+        _run_live_fields(out, d, pids, is_wf)
+        dl = out.get("dialog") or (out.get("dialogs") or [None])[0]
+        if dl:
+            notes.append(_run_dialog_note(dl, out["job_id"]))
+    else:
+        # A waited run's status.txt is gone (its reply carried it): the
+        # exit record keeps the line.
+        st = _status_line(d / "status.txt")
+        kept = (ex or {}).get("status")
+        if not st and isinstance(kept, dict) and kept.get("text"):
+            st = {"text": _cap_text(str(kept["text"]), ALERT_TEXT_CAP),
+                  "when": str(kept.get("when", ""))}
+            age = _age_seconds(st["when"])
+            if age is not None:
+                st["age_seconds"] = age
+        if st:
+            out["status"] = st
+        _read_alerts(d, out)
+    if is_wf and meta.get("base") and not brief:
+        run = _run_report(str(meta["base"]), str(meta.get("since", "")))
+        if run:
+            out["run"] = run
+            if run.get("outcome") != "running":
+                out["ok"] = run["outcome"] == "ok"
+        if (ex or {}).get("state") == "stopped" and (not run or run.get("outcome") == "running"):
+            notes.append("Ended by stop_job before the engine recorded an outcome.")
+
+
+def _finished_report(out: dict, d: Path, meta: dict, ex: dict | None, make) -> None:
+    """A finished background test run's or snippet's report, made ONCE from
+    its files (report.json), which then go: the report holds what they said."""
+    rep = _read_json(d / "report.json")
+    if rep is None:
+        try:
+            rep = make(d, meta, ex or {})
+        except Exception as e:      # noqa: BLE001 — the state still reads
+            out["note"] = f"Its report couldn't be read: {e}"
+            return
+        try:
+            _write_json(d / "report.json", rep)
+            for f in _RUN_FILES + ("snippet-out.txt", "snippet-err.txt", "snippet.ahk"):
+                (d / f).unlink(missing_ok=True)
+        except OSError:
+            pass
+    for k, v in rep.items():
+        if k not in ("job_id", "pid", "started", "state"):
+            out[k] = v
+
+
+_LISTING_KEYS = ("job_id", "kind", "name", "exe", "mode", "state", "started", "pid")
+
+
 def read_job(job_id: str | None = None, tail_lines: int = 50) -> dict:
-    """A background job's state and the tail of its output — or, with no id,
-    every job this PC has (newest first)."""
+    """A background job's or run record's state and the tail of its output —
+    or, with no id, every job and run record this PC has (newest first)."""
+    _enforce_orphan_lifetimes()
     if not str(job_id or "").strip():
         _prune_jobs()
+        # Brief, newest first: what each one is and its state. Its values,
+        # status line, alerts and output are in its own read_job, masked
+        # there — a listing of up to 150 records must not carry them all
+        # (one long status line made a listing 300,000 characters, and the
+        # listing's text went out unmasked: review 2026-12-23).
         jobs = []
         for jid in _job_ids():
-            st = _job_status(jid)
-            st.pop("note", None)
-            jobs.append(st)
-        return {"jobs": jobs, "folder": str(_jobs_dir()),
-                "note": ("No background jobs." if not jobs else
-                         "read_job('<id>') shows one job's output tail; stop_job ends one.")}
+            st = _job_status(jid, brief=True)
+            jobs.append({k: st[k] for k in _LISTING_KEYS if k in st})
+        return ({"count": len(jobs), "jobs": jobs} if jobs else
+                {"count": 0, "jobs": [], "note": "No background jobs."})
     jid = _require_job(job_id)
     n = max(1, min(_as_int(tail_lines, 50), 500))
     st = _job_status(jid)
     d = _jobs_dir() / jid
-    for stream in ("stdout", "stderr"):
-        text, size, more = _tail_lines(d / f"{stream}.txt", n)
+    process = _job_kind(_job_meta(jid)) == "process"
+    streams = ["stdout", "stderr"]
+    if not process and (d / "snippet-out.txt").exists():
+        streams.insert(0, "output")         # running, or ended with no report made yet
+    for stream in streams:
+        f = d / ("snippet-out.txt" if stream == "output" else f"{stream}.txt")
+        text, size, more = _tail_lines(f, n)
+        if not process and not text:
+            continue                    # a run's empty or finished stream: nothing to say
         st[f"{stream}_tail"] = text
-        st[f"{stream}_bytes"] = size
+        if process:
+            st[f"{stream}_bytes"] = size
         if more:
             st[f"{stream}_more"] = f"Only the last {n} line(s) are shown (tail_lines)."
     st["folder"] = str(d)
     return st
 
 
+def _ahk_main_windows(pid: int) -> list:
+    """The hidden main window(s) ('AutoHotkey' class) of an AutoHotkey
+    process, visible or not."""
+    out: list = []
+    try:
+        api = _user32()
+        u, ct, wt = api["u"], api["ctypes"], api["wintypes"]
+
+        def on_top(h, _lp):
+            p = wt.DWORD()
+            u.GetWindowThreadProcessId(h, ct.byref(p))
+            if p.value == pid and _win_class(h) == "AutoHotkey":
+                out.append(h)
+            return True
+        u.EnumWindows(api["proto"](on_top), 0)
+    except Exception:               # noqa: BLE001
+        return []
+    return out
+
+
+def _post_close(pid: int) -> bool:
+    """Ask an AutoHotkey script to exit the way closing it would: WM_CLOSE
+    posted (never sent — a hung script must not hang this call) to its main
+    window, which runs its OnExit (ExitReason 'Close'). True if posted."""
+    hwnds = _ahk_main_windows(pid)
+    if not hwnds:
+        return False
+    api = _user32()
+    u, wt = api["u"], api["wintypes"]
+    u.PostMessageW.restype = wt.BOOL
+    u.PostMessageW.argtypes = (wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
+    return any(bool(u.PostMessageW(h, 0x0010, 0, 0)) for h in hwnds)
+
+
+def _descendants(pid: int, created: int, rows: list, stop_at=None) -> list[dict]:
+    """The processes `pid` (identified by its creation time) started, and
+    theirs, from one scan: each child started after its parent, so a reused
+    parent pid is never followed. Works after the root itself has gone.
+    stop_at(row) true: that row is listed but what IT started is not walked."""
+    kids: dict = {}
+    for r in rows:
+        kids.setdefault(r["ppid"], []).append(r)
+    root = {"pid": pid, "started": _filetime_stamp(created) if created else ""}
+    out, todo, seen = [], [root], set()
+    while todo:
+        r = todo.pop(0)
+        if r["pid"] in seen:
+            continue
+        seen.add(r["pid"])
+        if r is not root:
+            out.append(r)
+            if stop_at is not None and stop_at(r):
+                continue
+        todo += [c for c in kids.get(r["pid"], []) if r["started"] and
+                 c["started"] >= r["started"] and c["pid"] != pid]
+    return out
+
+
+# stop_job on a run never ends these, wherever they sit in its tree (review
+# 2026-12-23: Home's Edit opens the Studio as Home's child, and a reload from
+# Home or New Automation starts the master as theirs, so stopping the run
+# that opened Home killed the Studio's unsaved steps, or every hotkey): the
+# Studio, the master, its launcher and watchdog, and VoiceKit's own windows.
+# Told by the script a command line runs, never a window title.
+_STOP_KEEP_SCRIPTS = frozenset(_UNSTOPPABLE_SCRIPTS + ("watchdog.ahk",)) | frozenset(
+    f"{b}.ahk" for b in _DELETE_PROTECTED_LOWER)
+_STOP_KEEP_VK = "VoiceKit's own script: never stopped from here."
+_STOP_KEEP_OTHER = "Another run's script: stop_job on that run ends it."
+_STOP_KEEP_UNKNOWN = ("Its script couldn't be told for certain from its command line, so it "
+                      "isn't known to be this run's.")
+_AHK_ARG_SWITCHES = ("/include", "/ilib")      # AutoHotkey switches that take a value
+
+
+def _long_path(p: str) -> str:
+    """p's long form (8.3 short names resolved); '' when it can't be had."""
+    try:
+        import ctypes
+        buf = ctypes.create_unicode_buffer(1024)
+        n = ctypes.windll.kernel32.GetLongPathNameW(p, buf, 1024)
+        return buf.value if 0 < n < 1024 else ""
+    except Exception:               # noqa: BLE001 — unknown, never a guess
+        return ""
+
+
+def _ahk_script_args(cmd: str) -> list[str]:
+    """[script, its arguments...] from an AutoHotkey command line: after
+    the exe (an unquoted exe path with spaces included) and its switches
+    (/include and /iLib take a value), the script as its full long path.
+    [] when the script can't be told for certain: no exe found, no script,
+    a token ending in .exe, or one that names no existing .ahk file by a
+    full path (a short name that won't resolve included)."""
+    ms = list(re.finditer(r'"([^"]*)"|(\S+)', cmd or ""))
+    toks = [m.group(1) if m.group(1) is not None else m.group(2) for m in ms]
+    i = 0                                # the exe: tokens joined up to the first '.exe'
+    while i < len(toks) and not " ".join(toks[:i + 1]).lower().endswith(".exe"):
+        i += 1
+    if i >= len(toks):
+        return []
+    if i and (any(m.group(1) is not None for m in ms[:i + 1]) or
+              os.path.basename(" ".join(toks[:i + 1])).lower() not in _AHK_IMAGES):
+        return []                        # an unquoted exe path that isn't plainly AutoHotkey's
+    i += 1
+    while i < len(toks) and toks[i].startswith("/"):
+        i += 2 if toks[i].lower() in _AHK_ARG_SWITCHES else 1
+    if i >= len(toks):
+        return []
+    script = toks[i].replace("/", "\\")
+    if (not script.lower().endswith(".ahk") or not re.match(r"^(?:[A-Za-z]:\\|\\\\)", script)
+            or not os.path.isfile(script)):
+        return []
+    long = _long_path(script)            # an 8.3 short name read as the file's own name
+    if not long:
+        return []
+    return [long] + toks[i + 1:]
+
+
+def _stop_keep_reason(row: dict, base: str, others: set) -> str:
+    """Why stop_job leaves this AutoHotkey process of a run's tree running,
+    '' when it is the run's own. `others`: (pid, started) of every other
+    run record's process. A line that can't be read is unknown: left."""
+    if (row["pid"], str(row.get("started", ""))[:14]) in others:
+        return _STOP_KEEP_OTHER
+    parts = _ahk_script_args(row.get("cmd") or "")
+    if not parts:
+        return _STOP_KEEP_UNKNOWN
+    script = parts[0].replace("/", "\\").rsplit("\\", 1)[-1].lower()
+    if script in _STOP_KEEP_SCRIPTS:
+        return _STOP_KEEP_VK
+    if script == "looprunner.ahk" and (len(parts) < 2 or not base
+                                       or parts[1].lower() != base.lower()):
+        return _STOP_KEEP_OTHER         # a loop of another workflow
+    return ""
+
+
+def _other_run_roots(jid: str) -> set:
+    """(pid, started stamp) of every run record's process but `jid`'s."""
+    out = set()
+    for j in _job_ids():
+        if j == jid:
+            continue
+        m = _job_meta(j)
+        pid, created = _as_int(m.get("pid")), _as_int(m.get("created"))
+        if _job_kind(m) != "process" and pid and created:
+            out.add((pid, _filetime_stamp(created)))
+    return out
+
+
+def _stop_run(jid: str, d: Path, meta: dict, entry: dict | None, grace_s) -> dict:
+    """stop_job for an automation record: THAT process (pid + creation time —
+    a reused pid is never touched), asked to close first when grace_s > 0,
+    then ended with the AutoHotkey processes it started. Anything else it
+    started (an Excel, a Notepad the user may now be working in) is
+    reported as left_running, never ended."""
+    name = str(meta.get("name") or jid)
+    if Path(str(meta.get("file", ""))).name.lower() in _UNSTOPPABLE_SCRIPTS:
+        raise VoiceKitError(f"'{name}' isn't stopped from here: Workflow Studio may hold unsaved "
+                            f"recorded steps and VoiceKit itself runs every hotkey. Ask the user "
+                            f"to close it.")
+    pid, created = _as_int(meta.get("pid")), _as_int(meta.get("created"))
+    out: dict = {"job_id": jid}
+    alive = bool(pid and created) and _same_process_alive(pid, created)
+    if entry and entry.get("proc") is not None:
+        alive = alive and entry["proc"].poll() is None
+    if not alive:
+        out["stopped"] = False
+        out["state"] = _job_status(jid, brief=True)["state"]
+        out["note"] = ("Nothing to stop — it had already finished (read_job shows how it ended)."
+                       if pid and created else
+                       "Nothing to stop: this record names no process that can be identified.")
+        return out
+    # Who it started first (one bounded scan), while the root still runs.
+    grace, capped = _cap_wait(grace_s, "grace_s", 0, "call stop_job again",
+                              reserve=STOP_SCAN_S + 5)
+    if capped:
+        out["grace_capped"] = capped
+    rows = _cim_processes(timeout_s=STOP_SCAN_S)
+    # Only the run's OWN AutoHotkey scripts are ended: one that runs the
+    # Studio, the master or a VoiceKit window, another run's, or one whose
+    # script can't be told for certain is left running with its reason, and what
+    # it started is not walked (it is that process's, not the run's).
+    keep: dict = {}
+    base = str(meta.get("base") or "")
+    others = _other_run_roots(jid) if not _scan_failed(rows) else set()
+
+    def kept(r):
+        if r["name"].lower() not in _AHK_IMAGES:
+            return False
+        why = _stop_keep_reason(r, base, others)
+        if why:
+            keep[r["pid"]] = why
+        return bool(why)
+    kids = _descendants(pid, created, rows, stop_at=kept) if not _scan_failed(rows) else []
+    lock = entry["lock"] if entry else threading.RLock()
+    with lock:
+        if entry:
+            entry["stopped"] = True       # its watcher writes no 'exited' over this
+        closed = False
+        if grace and _post_close(pid):
+            deadline = time.monotonic() + grace
+            while time.monotonic() < deadline and _same_process_alive(pid, created):
+                time.sleep(0.1)
+            closed = not _same_process_alive(pid, created)
+        image = _image_name(pid)
+        killed, left = [], []
+        if not closed and _end_exact_process(pid, created=created, wait_ms=5000):
+            killed.append({"pid": pid, "image": image})
+        for r in kids:
+            if r["name"].lower() == "conhost.exe":
+                continue
+            if r["pid"] in keep:
+                if _pid_image(r["pid"]) is not None:
+                    left.append({"pid": r["pid"], "image": r["name"], "reason": keep[r["pid"]]})
+            elif r["name"].lower() in _AHK_IMAGES:
+                if _end_exact_process(r["pid"], started=r["started"], wait_ms=500):
+                    killed.append({"pid": r["pid"], "image": r["name"]})
+            elif _pid_image(r["pid"]) is not None:
+                left.append({"pid": r["pid"], "image": r["name"]})
+        # Stopped only if the run's own process is really gone: a record
+        # that said 'stopped' over a live one was read as finished (and
+        # could be pruned) after a restart.
+        ended = closed or bool(killed and killed[0]["pid"] == pid) or \
+            not _same_process_alive(pid, created)
+        if ended:
+            rc = entry["proc"].poll() if entry and entry.get("proc") is not None else None
+            rec = {"state": "stopped", "exit_code": rc, "ended": _now_text(),
+                   "ended_epoch": time.time(), "killed": killed,
+                   "reason": "Stopped by stop_job" + (" (it closed when asked)." if closed
+                                                      else ".")}
+            if left:
+                rec["left_running"] = left
+            try:
+                _write_json(d / "exit.json", rec)
+            except OSError:
+                pass
+        elif entry:
+            entry["stopped"] = False      # its watcher records the end when it comes
+    n_kept = sum(1 for p in left if "reason" in p)
+    n_other = len(left) - n_kept
+    if not ended:
+        log(f"stop run | {name} | {jid} | still running")
+        out["stopped"] = False
+        out["state"] = "running"
+        out["still_running"] = [{"pid": pid, "image": image}]
+        if killed:
+            out["killed"] = killed
+        if left:
+            out["left_running"] = left
+        out["note"] = ("It couldn't be ended (Windows refused, or it didn't exit in time) and is "
+                       "still running" + (f"; {len(killed)} process(es) it started were ended"
+                                          if killed else "") +
+                       f". Try stop_job('{jid}') again, or ask the user to close it.")
+        return out
+    how = "closed" if closed else "ended"
+    log(f"stop run | {name} | {jid} | {how}" + (f" | left {len(left)}" if left else ""))
+    out["stopped"] = True
+    if closed:
+        out["closed"] = True
+    if killed:
+        out["killed"] = killed
+    if left:
+        out["left_running"] = left
+    out["state"] = "stopped"
+    bits = ["Closed when asked (its OnExit ran)." if closed else
+            f"Stopped; {len(killed)} process(es) ended."]
+    if closed and killed:
+        bits.append(f"{len(killed)} AutoHotkey process(es) it started were ended.")
+    if n_kept:
+        bits.append(f"{n_kept} AutoHotkey script(s) it started that aren't the run's own were "
+                    f"left running (left_running says why).")
+    if n_other:
+        bits.append(f"{n_other} other program(s) it started were left running (left_running): "
+                    f"they may be windows the user now works in — end one only if it is the "
+                    f"run's, with run_process('taskkill', ['/PID', '<pid>']).")
+    out["note"] = " ".join(bits)
+    return out
+
+
 def stop_job(job_id: str, grace_s: int = 0) -> dict:
     """End a background job and everything it started; report what was
-    killed. grace_s first waits that long for it to finish on its own."""
+    killed. grace_s first waits that long for it to finish on its own. For
+    an automation run: see _stop_run."""
     jid = _require_job(job_id)
-    grace, capped = _cap_wait(grace_s, "grace_s", 0, "call stop_job again")
+    _enforce_orphan_lifetimes()
     d = _jobs_dir() / jid
     exit_p = d / "exit.json"
-    meta = _read_json(d / "meta.json") or {}
+    meta = _job_meta(jid)
     _recall_tokens(meta.get("tokens"))
     entry = _JOBS.get(jid)
+    if _job_kind(meta) == "automation":
+        return _stop_run(jid, d, meta, entry, grace_s)
+    grace, capped = _cap_wait(grace_s, "grace_s", 0, "call stop_job again")
     out: dict = {"job_id": jid}
     restart_note = ""
     if capped:
@@ -10157,8 +14729,9 @@ def stop_job(job_id: str, grace_s: int = 0) -> dict:
                             "ended with taskkill /T from its pid: processes it started that "
                             "had already outlived their own parent can't be traced.")
     out["stopped"] = bool(was_running or killed)
-    out["killed"] = killed
-    out["state"] = _job_status(jid)["state"]
+    if killed:                                   # only when something was ended
+        out["killed"] = killed
+    out["state"] = _job_status(jid, brief=True)["state"]
     if not out["stopped"]:
         out["note"] = "Nothing to stop — it had already finished (read_job shows how it ended)."
     elif was_running:
@@ -10278,6 +14851,22 @@ def _pyenv_name(env) -> str:
     return name
 
 
+def _pyenv_new_name(env) -> str:
+    """The name ensure_python_env makes an environment under: exactly what
+    was asked for, or a plain refusal — never cleaned into another name, so
+    a typo ('../x') creates nothing. Letters, digits, '_', '-' and '.', not
+    starting with a dot, no '..'. Any name that passes is one _pyenv_name
+    (and so VkPythonExe) leaves unchanged, so the mirrored pair still
+    agrees on every folder this makes."""
+    s = str(env if env is not None else "").strip()
+    if s and (_PYENV_STRIP_RE.search(s) or s.startswith(".") or ".." in s):
+        raise VoiceKitError(
+            f"'{s[:64]}' can't be an env name: use letters, digits, '_', '-' and '.' only, "
+            f"not starting with a dot and without '..' (e.g. 'pdf') — it names the folder "
+            f"tools\\python\\<env>. Nothing was created.")
+    return _pyenv_name(s)
+
+
 def _pyenv_dir(name: str) -> Path:
     return REPO_ROOT / "tools" / "python" / name
 
@@ -10394,14 +14983,11 @@ def ensure_python_env(env: str, packages: list | None = None, upgrade: bool = Fa
     waits for it up to the cap and, if it is still going, returns its
     job_id (read_job / stop_job) instead of killing a half-done install."""
     t0 = time.monotonic()
-    name = _pyenv_name(env)
+    name = _pyenv_new_name(env)
     specs = _pyenv_specs(packages)
     env_dir = _pyenv_dir(name)
     py = env_dir / "Scripts" / "python.exe"
     out: dict = {"env": name, "folder": str(env_dir), "python": str(py)}
-    if name != str(env or "").strip():
-        out["env_note"] = (f"The name was cleaned to '{name}' (letters, digits, '_', '-', '.'); "
-                           f"VkPythonExe cleans it the same way.")
     # One decision at a time: two calls for one environment must not both
     # start a pip (the lock is held through the check and the job's start,
     # never through the wait).
@@ -10529,18 +15115,23 @@ def _pyenv_report(out: dict, name: str, py: Path, specs: list, check: dict,
     missing = [s for s, v in check.get("packages", {}).items() if not v.get("satisfied")]
     out.update(ok=not missing, state="ready" if not missing else "incomplete",
                changed=changed, python_version=check.get("python", ""),
-               installed=_pyenv_installed(check), how_to_use=_pyenv_usage(name, py))
+               installed=_pyenv_installed(check))
+    if changed:
+        # The usage code once, when the environment is made or changed — a
+        # repeat call is a check, and its caller already has it.
+        out["how_to_use"] = _pyenv_usage(name, py)
     if missing:
         out["missing"] = missing
         out["note"] = (f"pip finished, but {', '.join(missing)} still isn't satisfied — "
                        f"check the spelling and version, or call again with upgrade=True.")
+    elif changed:
+        out["note"] = (f"Set up: a body runs this environment's python through "
+                       f"VkPythonExe(\"{name}\") (lib\\_Common.ahk; \"\" when it is missing) — "
+                       f"see how_to_use. To try a script from here: run_process(exe='{py}', "
+                       f"args=[...]).")
     else:
-        out["note"] = ((f"Set up: " if changed else "Already in place (nothing was run but a "
-                        "check): ")
-                       + f"a body runs this environment's python through "
-                         f"VkPythonExe(\"{name}\") (lib\\_Common.ahk; \"\" when it is missing) — "
-                         f"see how_to_use. To try a script from here: run_process(exe='{py}', "
-                         f"args=[...]).")
+        out["note"] = (f"Already in place (nothing was run but a check). A body runs it with "
+                       f"VkPythonExe(\"{name}\"); run_process(exe=python) tries a script.")
     return out
 
 
@@ -10590,26 +15181,34 @@ def _voicekit_tags(rows: list) -> dict:
             tags[pid] = t.label or "bounded run"
     for jid in _job_ids():
         entry = _JOBS.get(jid)
-        if entry and not entry["released"]:
+        if entry and entry.get("tree") is not None and not entry["released"]:
             for pid in entry["tree"].pids():
                 tags[pid] = f"job {jid}"
-        elif not entry:
-            meta = _read_json(_jobs_dir() / jid / "meta.json") or {}
-            if _same_process_alive(meta.get("pid"), meta.get("created")):
-                tags[int(meta["pid"])] = f"job {jid}"
+        elif not entry or entry.get("proc") is not None:
+            meta = _job_meta(jid)
+            if (entry or _job_kind(meta) == "process" or not (_jobs_dir() / jid /
+                                                              "exit.json").exists()) and \
+                    _same_process_alive(meta.get("pid"), meta.get("created")):
+                pid = int(meta["pid"])
+                # An MCP launch of an automation: 'macro <name> (job <id>)'.
+                tags[pid] = (f"{tags[pid]} (job {jid})" if pid in tags and
+                             _job_kind(meta) == "automation" else f"job {jid}")
     for r in rows:
         if r["ppid"] == me and r["pid"] not in tags:
             tags[r["pid"]] = "started by this MCP server"
     return tags
 
 
-def list_processes(name: str | None = None, include_command_line: bool = True,
-                   max_rows: int = 200) -> dict:
-    """Every running process (or those whose image name contains `name`),
-    with pid, parent pid, image, start time, command line, and a `voicekit`
-    field on VoiceKit's own — this server, other server instances, the
+def list_processes(name: str | None = None, include_command_line: bool | None = None,
+                   max_rows: int = 50) -> dict:
+    """VoiceKit's own processes — this server, other server instances, the
     master, module bodies, macros, loops, snippets, run_process runs and
-    background jobs. One process scan (_cim_processes)."""
+    background jobs, tagged in `voicekit` — and, when `name` is given, every
+    other process whose image name contains it. Each row: pid, parent pid,
+    image, start time, and the command line: by default (None) only on
+    VoiceKit's own rows, True on every row, False on none. A full listing of
+    every process ran to about 60K characters, so the others are only
+    counted unless `name` asks for them. One process scan (_cim_processes)."""
     rows = _cim_processes()
     if not rows:
         raise VoiceKitError("Couldn't list processes (the PowerShell process query failed).")
@@ -10619,33 +15218,45 @@ def list_processes(name: str | None = None, include_command_line: bool = True,
     # the answer masks those names (over-masking an unrelated row is safe).
     with _LIVE_LOCK:
         known = [t.tokens for t in _LIVE.values()] + list(_LAUNCH_TOKENS.values())
-    known += [e["tree"].tokens for e in list(_JOBS.values())]
+    known += [e["tree"].tokens for e in list(_JOBS.values()) if e.get("tree") is not None]
     for jid in _job_ids():
         known.append((_read_json(_jobs_dir() / jid / "meta.json") or {}).get("tokens") or ())
     for toks in known:
         _recall_tokens(toks)
     needle = (name or "").strip().lower()
-    hits = [r for r in rows if not needle or needle in r["name"].lower()]
+    if needle:
+        hits = [r for r in rows if needle in r["name"].lower()]
+    else:
+        hits = [r for r in rows if r["pid"] in tags]
+    others = 0 if needle else len(rows) - len(hits)
     hits.sort(key=lambda r: (0 if r["pid"] in tags else 1, r["name"].lower(), r["pid"]))
-    cap = max(1, min(_as_int(max_rows, 200), 2000))
+    cap = max(1, min(_as_int(max_rows, 50), 2000))
     procs = []
     for r in hits[:cap]:
         e = {"pid": r["pid"], "ppid": r["ppid"], "image": r["name"],
              "started": _stamp_text(r["started"])}
-        if include_command_line:
+        if include_command_line or (include_command_line is None and r["pid"] in tags):
             c = r["cmd"]
             e["command_line"] = c if len(c) <= 2000 else c[:2000] + " ..."
         if r["pid"] in tags:
             e["voicekit"] = tags[r["pid"]]
         procs.append(e)
     out = {"processes": procs, "matched": len(hits), "shown": len(procs),
-           "this_server_pid": os.getpid(),
-           "note": ("VoiceKit's own processes come first, tagged in 'voicekit'. 'python.exe' "
-                    "includes this MCP server itself — to know whether YOUR program still "
-                    "runs, check its pid or read_job, never a bare image-name match like "
-                    "ProcessExist('python.exe').")}
+           "this_server_pid": os.getpid()}
+    notes = []
     if len(hits) > cap:
-        out["truncated"] = f"{len(hits) - cap} more not shown (max_rows, or narrow with name=)."
+        notes.append(f"{len(hits) - cap} more not shown (raise max_rows, or narrow with name=).")
+    if others:
+        out["others_not_listed"] = others
+        notes.append(f"Only VoiceKit's own processes are listed; {others} other(s) are not — "
+                     f"pass name= (part of an image name, e.g. 'excel') to list those.")
+    if any(p["image"].lower().startswith("python") for p in procs):
+        # The trap behind this tool: a ProcessExist("python.exe") check
+        # matched VoiceKit's own server.
+        notes.append("python.exe includes this MCP server: track your program by its pid or "
+                     "read_job, never a bare image-name match like ProcessExist('python.exe').")
+    if notes:
+        out["note"] = " ".join(notes)
     return out
 
 
@@ -11257,6 +15868,46 @@ def _snip_helper(p: Path, ctx: dict, depth: int = 1) -> Path:
     return copy
 
 
+_NOT_INCLUDABLE = {
+    "workflow_stub": "a workflow's generated stub, which defines nothing (its steps file is the "
+                     "workflow: read_workflow)",
+    "ai_action": "an AI action's generated script (its behaviour is its prompt: read_ai_prompt)",
+    "opens": "a no-code launch macro that only opens something and defines no functions",
+}
+
+
+def _snippet_include_target(name: str) -> tuple[Path, bool, dict]:
+    """(source file, isolated, report fields) of what include_module names:
+    a hotkey module first, exactly as before — its draft when it has one
+    (C1, report draft: true), its body, or an in-process module's file —
+    else a macro in macros\\ (E10, 2026-12-23: a session built argument
+    hooks into a macro to test its pure functions), whose own script is the
+    macro itself, so A_ScriptDir is macros\\ (report kind: 'macro'). A
+    workflow stub, an AI action and a no-code opener are refused: nothing
+    of theirs is code to try."""
+    try:
+        _phrase, base, module = _require_module(name, "included", changing=False)
+    except VoiceKitError as e:
+        mbase = _lookup_name(name, lambda b: _macro_file(b).exists(), changing=False)[1]
+        macro, _txt, kind = _macro_info(mbase)
+        if not kind:
+            msg = str(e)
+            if msg.startswith("No hotkey module "):
+                msg = "No hotkey module or macro " + msg[len("No hotkey module "):]
+            raise VoiceKitError(msg) from None
+        if kind in _NOT_INCLUDABLE:
+            raise VoiceKitError(f"'{space_out(mbase)}' is {_NOT_INCLUDABLE[kind]}, so there is "
+                                f"nothing of it to include.")
+        return macro, True, {"kind": "macro"}
+    body = REPO_ROOT / _body_rel(base)
+    if body.exists():
+        draft = _draft_file(base)
+        if draft.exists():
+            return draft, True, {"draft": True}
+        return body, True, {}
+    return module, False, {}
+
+
 def _snippet_module_copy(name: str, dest: Path) -> tuple[Path, Path, dict, list]:
     """(copy, real file, report, [(helper copy, real helper)]) for
     run_ahk_snippet's include_module: the
@@ -11274,10 +15925,7 @@ def _snippet_module_copy(name: str, dest: Path) -> tuple[Path, Path, dict, list]
     / A_ScriptName / A_LineFile in the kept code get the REAL script's values
     (_ahk_subst_script_vars), and an included helper that names the script is
     included as a rewritten copy (_snip_helper)."""
-    phrase, base, module = _require_module(name, "included")
-    body = REPO_ROOT / _body_rel(base)
-    isolated = body.exists()
-    src = body if isolated else module
+    src, isolated, extra = _snippet_include_target(name)
     # The name as it is on disk: 'IncProbeZz' typed as one word comes back
     # from clean_phrase as 'Incprobezz', and NTFS opens it either way — but
     # an error report should name the file the way the user sees it.
@@ -11346,13 +15994,21 @@ def _snippet_module_copy(name: str, dest: Path) -> tuple[Path, Path, dict, list]
     fns = [nm for nm, _ in parsed["functions"]]
     cls = [nm for nm, _ in parsed["classes"]]
     unset = parsed["assigned"]
-    rep = {"name": phrase, "base": base, "file": str(src), "isolated": isolated,
-           "functions": fns[:_SNIP_MAX_NAMES], "classes": cls[:_SNIP_MAX_NAMES],
-           "top_level_lines_dropped": parsed["dropped"],
-           "unset_globals": unset[:_SNIP_MAX_NAMES]}
-    for key, full in (("functions", fns), ("classes", cls), ("unset_globals", unset)):
-        if len(full) > _SNIP_MAX_NAMES:
-            rep[f"{key}_more"] = len(full) - _SNIP_MAX_NAMES
+    # Compact (2026-12-23): counts, not the name lists (part='outline' of
+    # read_hotkey_module gives them), and only the warnings this module
+    # earns — the fixed rules (startup code blanked, A_ScriptDir & co. the
+    # real body's, A_WorkingDir a temp folder) are the modules guide's, said
+    # once there instead of on every call.
+    rep = {"file": str(src), **extra, "functions": len(fns),
+           "top_level_lines_dropped": parsed["dropped"]}
+    if cls:
+        rep["classes"] = len(cls)
+    if not isolated:
+        rep["isolated"] = False
+    if unset:
+        rep["unset_globals"] = unset[:_SNIP_MAX_NAMES]
+        if len(unset) > _SNIP_MAX_NAMES:
+            rep["unset_globals_more"] = len(unset) - _SNIP_MAX_NAMES
     if already:
         rep["includes_already_in_snippet"] = already
     if kept:
@@ -11361,54 +16017,28 @@ def _snippet_module_copy(name: str, dest: Path) -> tuple[Path, Path, dict, list]
         rep["includes_dropped"] = unresolved
     if ctx["rewritten"]:
         rep["includes_rewritten"] = ctx["rewritten"]
-    replaced = mod_replaced + ctx["replaced"]
     not_replaced = mod_not + ctx["not_replaced"]
-    for key, full in (("script_vars_replaced", replaced),
-                      ("script_vars_not_replaced", not_replaced)):
-        if full:
-            rep[key] = full[:50]
-            if len(full) > 50:
-                rep[f"{key}_more"] = len(full) - 50
+    if not_replaced:
+        rep["script_vars_not_replaced"] = not_replaced[:50]
+        if len(not_replaced) > 50:
+            rep["script_vars_not_replaced_more"] = len(not_replaced) - 50
     if statics:
         rep["static_initializers"] = [f"{c} line {ln}" for c, ln in statics][:50]
-    note = (f"Only the definitions of {src.name} were included ({len(fns)} function(s), "
-            f"{len(cls)} class(es)): its {parsed['dropped']} line(s) of top-level code — "
-            f"startup statements, hotkeys/hotstrings and their blocks, labels, directives — "
-            f"became blank lines, so error line numbers are the real file's and its startup "
-            f"statements didn't run.")
-    if statics:
-        note += (" Class static initializers DO run when the script loads "
-                 "(static_initializers) — they belong to the class.")
-    if unset:
-        note += (" Globals its top-level code assigns are UNSET here (unset_globals): "
-                 "assign the ones a function reads at the top of your snippet first.")
-    if kept:
-        note += (" Files it #Includes (includes) are included whole — their own "
-                 "top-level code runs.")
-    if replaced:
-        note += (f" A_ScriptDir / A_ScriptFullPath / A_ScriptName / A_LineFile in its code "
-                 f"(script_vars_replaced) were given the real {'body' if isolated else 'script (VoiceKit.ahk)'}'s "
-                 f"values, so a path built from them points where the real one does — a "
-                 f"function that writes beside the body writes THERE, and an error's quoted "
-                 f"line shows the path in place of the name.")
-    if ctx["rewritten"]:
-        note += (" Included files that use those variables were copied with the real "
-                 "values written in (includes_rewritten); errors still name the real files.")
-    if not_replaced:
-        note += (" Where they couldn't be replaced (script_vars_not_replaced: a "
-                 "continuation section, a hotkey line, a property or object key) they name "
-                 "the snippet's temp copy.")
-    note += (" A_WorkingDir is the snippet's temp folder, and VoiceKit's own library "
-             "functions see the snippet, not the body, as the running script.")
-    if unresolved:
-        note += (" Some #Include lines couldn't be resolved and were left out "
-                 "(includes_dropped).")
+    notes = []
     if not isolated:
-        note += (" It runs inside VoiceKit (isolate=False): names it uses from "
-                 "lib\\Theme.ahk or other modules aren't here.")
+        notes.append("It runs inside VoiceKit (isolate=False): names it uses from "
+                     "lib\\Theme.ahk or other modules aren't here.")
     if not fns and not cls:
-        note += " It defines no functions or classes, so nothing of it is callable."
-    rep["note"] = note
+        notes.append("It defines no functions or classes, so nothing of it is callable.")
+    if unresolved:
+        notes.append("Some #Include lines couldn't be resolved and were left out "
+                     "(includes_dropped).")
+    if not_replaced:
+        notes.append("A_ScriptDir & co. couldn't be replaced where script_vars_not_replaced "
+                     "says (a continuation section, a hotkey line, a property or object "
+                     "key): there they name the snippet's temp copy.")
+    if notes:
+        rep["note"] = " ".join(notes)
     return copy, src, rep, ctx["copies"]
 
 
@@ -11427,6 +16057,13 @@ def _snippet_module_copy(name: str, dest: Path) -> tuple[Path, Path, dict, list]
 # minutes binary-searching its own code with Out() markers. OnError turns that
 # into an immediate exit 3 carrying the message, the failing line (numbered in
 # the SNIPPET's own lines), and everything Out() wrote before it.
+#
+# _SnipErrText (E14, 2026-12-23): the one sentence for an Error, shared by
+# the uncaught path and Out(err) — a CAUGHT error printed through Out used to
+# go through the generic object branch and came out as '@635', its place
+# lost. Out(err) now prints that sentence and up to 8 lines of err.Stack
+# (measured 2026-12-23 on 2.0.26: '<file> (<line>) : [<function>] <code>'
+# per frame, then '> Auto-execute'), the snippet's frames as 'snippet line N'.
 _SNIPPET_PRELUDE = (
     "#Requires AutoHotkey v2.0\n"
     # v2's load-time warnings (VarUnset, Unreachable) are MODAL MsgBoxes shown
@@ -11438,9 +16075,38 @@ _SNIPPET_PRELUDE = (
     '#Include "__COMMON__"\n'
     '#Include "__BROWSER__"\n'    # Browser.ahk includes UIA.ahk itself
     '#Include "__EXPLORERSEL__"\n'   # ExplorerSelectedFiles — self-contained
+    "_SnipErrText(err) {\n"
+    "    msg := Type(err)\n"
+    '    try msg .= ": " err.Message\n'
+    "    try {\n"
+    '        if (err.Extra != "")\n'
+    '            msg .= " (" err.Extra ")"\n'
+    "    }\n"
+    '    try msg .= (err.File = A_ScriptFullPath && err.Line > __PRELUDE_LINES__) ? " — snippet line " (err.Line - __PRELUDE_LINES__) : " — " err.File " line " err.Line\n'
+    "    try {\n"
+    '        if (err.What != "")\n'
+    '            msg .= " [in " err.What "]"\n'
+    "    }\n"
+    "    return msg\n"
+    "}\n"
     "_SnipFmt(v, depth := 0) {\n"
     "    if !IsObject(v)\n"
     "        return String(v)\n"
+    "    if (v is Error) {\n"
+    "        s := _SnipErrText(v), kept := 0, own := A_ScriptFullPath \" (\"\n"
+    "        try {\n"
+    '            for ln in StrSplit(v.Stack, "`n", "`r") {\n'
+    '                if (ln = "" || ln = ">")\n'
+    "                    continue\n"
+    "                if (SubStr(ln, 1, StrLen(own)) = own && RegExMatch(SubStr(ln, StrLen(own) + 1), \"^(\\d+)\\)(.*)$\", &m) && m[1] > __PRELUDE_LINES__)\n"
+    '                    ln := "snippet line " (m[1] - __PRELUDE_LINES__) m[2]\n'
+    '                s .= "`n  " ln\n'
+    "                if (++kept >= 8)\n"
+    "                    break\n"
+    "            }\n"
+    "        }\n"
+    "        return s\n"
+    "    }\n"
     "    if (depth >= 2)\n"
     "        return Type(v)\n"
     '    parts := ""\n'
@@ -11480,19 +16146,24 @@ _SNIPPET_PRELUDE = (
     '    try FileAppend(_SnipFmt(text) "`n", "__OUT__", "UTF-8")\n'
     "}\n"
     "_SnipUncaught(err, mode) {\n"
-    '    msg := "UNCAUGHT " Type(err)\n'
     "    if (err is Error) {\n"
-    '        try msg .= ": " err.Message\n'
+    '        msg := "UNCAUGHT " _SnipErrText(err)\n'
+    # Raised in an included module or a library: also the snippet line that
+    # called it, the first of the stack's frames in the snippet (review
+    # 2026-12-23: only the module's file and line were named).
     "        try {\n"
-    '            if (err.Extra != "")\n'
-    '                msg .= " (" err.Extra ")"\n'
-    "        }\n"
-    '        try msg .= (err.File = A_ScriptFullPath && err.Line > __PRELUDE_LINES__) ? " — snippet line " (err.Line - __PRELUDE_LINES__) : " — " err.File " line " err.Line\n'
-    "        try {\n"
-    '            if (err.What != "")\n'
-    '                msg .= " [in " err.What "]"\n'
+    "            if !(err.File = A_ScriptFullPath && err.Line > __PRELUDE_LINES__) {\n"
+    '                own := A_ScriptFullPath " ("\n'
+    '                for ln in StrSplit(err.Stack, "`n", "`r") {\n'
+    "                    if (SubStr(ln, 1, StrLen(own)) = own && RegExMatch(SubStr(ln, StrLen(own) + 1), \"^(\\d+)\\)\", &m) && m[1] > __PRELUDE_LINES__) {\n"
+    '                        msg .= ", called from snippet line " (m[1] - __PRELUDE_LINES__)\n'
+    "                        break\n"
+    "                    }\n"
+    "                }\n"
+    "            }\n"
     "        }\n"
     "    } else {\n"
+    '        msg := "UNCAUGHT " Type(err)\n'
     '        try msg .= ": " _SnipFmt(err)\n'
     "    }\n"
     '    try FileAppend(msg "`n", "__OUT__", "UTF-8")\n'
@@ -11508,7 +16179,8 @@ _SNIPPET_PRELUDE = (
 )
 
 
-def run_ahk_snippet(code: str, timeout_s: int = 15, include_module: str | None = None) -> dict:
+def run_ahk_snippet(code: str, timeout_s: int = 15, include_module: str | None = None,
+                    background: bool = False) -> dict:
     """Run a one-off AutoHotkey v2 snippet in its own throwaway process.
 
     The Tab Probe case from the scrape feedback: a 25-second diagnostic
@@ -11550,128 +16222,228 @@ def run_ahk_snippet(code: str, timeout_s: int = 15, include_module: str | None =
     The reply's `included_module` says what came in, which globals are unset
     and which class static initializers still ran; A_ScriptDir & co. in the
     module's code are the real body's; an error inside the module names the
-    REAL file and line."""
+    REAL file and line.
+
+    background=True (2026-12-23 feedback: the 50 s cap split one fixture
+    suite into six calls): the same script as a background JOB in its own
+    folder, ended at timeout_s (0 = BACKGROUND_SNIPPET_LIFETIME_S); read_job
+    shows Out()'s lines while it runs and this same report once it ends."""
     if not (code or "").strip():
         raise VoiceKitError("No code to run.")
     tokens = _input_tokens(code)          # list_processes masks them later too
     code = privacy.expand_ahk_code(code, REPO_ROOT)
-    timeout_s, capped = _cap_timeout(timeout_s, 15, "use run_process(background=True) for a "
-                                     "long-running program and poll read_job")
+    if background:
+        return _snippet_background(code, timeout_s, include_module, tokens)
+    timeout_s, capped = _cap_timeout(timeout_s, 15, "use background=True and poll read_job")
     # ignore_cleanup_errors: a child the snippet Run() on purpose may still
     # have the folder as its working directory.
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
-        out_file = Path(d) / "snippet-out.txt"
-        err_file = Path(d) / "snippet-err.txt"
-        script = Path(d) / "snippet.ahk"
-        template = _SNIPPET_PRELUDE
-        mod_copy = mod_src = None
-        mod_report: dict = {}
-        copies: list = []
-        if (include_module or "").strip():
-            mod_copy, mod_src, mod_report, copies = _snippet_module_copy(include_module,
-                                                                         Path(d))
-            copies = [(mod_copy, mod_src)] + copies
-            # Part of the prelude: the snippet's own line numbers stay its own.
-            template += f'#Include "{mod_copy}"\n'
-        n_prelude = template.count("\n")
-        prelude = (template
-                   .replace("__COMMON__", str(REPO_ROOT / "lib" / "_Common.ahk"))
-                   .replace("__BROWSER__", str(REPO_ROOT / "lib" / "Browser.ahk"))
-                   .replace("__EXPLORERSEL__", str(REPO_ROOT / "lib" / "ExplorerSel.ahk"))
-                   .replace("__OUT__", str(out_file))
-                   .replace("__ERR__", str(err_file))
-                   .replace("__PRELUDE_LINES__", str(n_prelude)))
-        script.write_text(prelude + f"{code}\n" + "ExitApp(0)\n",
-                          encoding="utf-8-sig", newline="")
+    # The vk-snippet- prefix makes the folder and the files below readable
+    # (privacy._TEMP_READABLE): 'snippet' was masked in prose otherwise.
+    with tempfile.TemporaryDirectory(prefix="vk-snippet-", ignore_cleanup_errors=True) as d:
+        ctx = _snippet_files(code, Path(d), include_module)
         # In a job object (_run_bounded): a timeout or a cancelled request
         # ends the snippet AND whatever it started — subprocess.run(timeout=)
         # used to kill only AutoHotkey and orphan its cmd/python children.
         # Anything still running after a normal exit is left alone (a snippet
         # may Run() an app on purpose) and reported in left_running.
         std_out, std_err = Path(d) / "ahk-stdout.txt", Path(d) / "ahk-stderr.txt"
-        r = _run_bounded([AHK_EXE, "/ErrorStdOut=UTF-8", str(script)], timeout_s, cwd=d,
+        r = _run_bounded([AHK_EXE, "/ErrorStdOut=UTF-8", str(ctx["script"])], timeout_s, cwd=d,
                          out_path=std_out, err_path=std_err, label="snippet",
                          leftovers="keep", tokens=tokens)
-        timed_out = r["timed_out"]
-        exit_code = r["exit_code"]
-        errors = ""
-        if exit_code is not None:
-            errors = (std_out.read_bytes().decode("utf-8", "replace").strip()
-                      or std_err.read_bytes().decode("utf-8", "replace").strip())
-        # A load error names the line in the GENERATED file — "line 67" of a
-        # two-line snippet. Re-number past the prelude so it points at the
-        # snippet's own line. Anchored to the script filename so a "(42)"
-        # inside the quoted code excerpt is never touched.
-        if errors:
-            errors = re.sub(
-                re.escape(script.name) + r" \((\d+)\)",
-                lambda m: (f"{script.name} (snippet line {int(m.group(1)) - n_prelude})"
-                           if int(m.group(1)) > n_prelude else m.group(0)),
-                errors)
-        # Runtime errors report through a FILE like Out() does — the pipe is
-        # only trustworthy for load errors, which are written before the GUI
-        # subsystem matters.
-        if err_file.exists():
-            runtime_err = _read_text_any(err_file).strip()
-            if runtime_err:
-                errors = f"{errors}\n{runtime_err}".strip() if errors else runtime_err
-        output = ""
-        if out_file.exists():
-            output = _read_text_any(out_file).rstrip("\n")
-        if errors:
-            # Name clashes / v1 quotes get a plain-English hint (WP1) — load
-            # errors (exit 2) and runtime ones (exit 3) alike. Explained while
-            # the script is still on disk: its #Include chain is the index.
-            errors = _explain_ahk_error(errors, code=code, script=script,
-                                        prelude_lines=n_prelude)
-            # The throwaway file's full temp path is noise (it is gone when
-            # this returns) and carries the Windows user name.
-            errors = errors.replace(str(script), script.name)
-        for c_path, c_real in copies:
-            # A copy has the real file's line numbers: an error in it is
-            # reported against the REAL file, which is the one to edit.
-            errors = errors.replace(str(c_path), str(c_real))
-            output = output.replace(str(c_path), str(c_real))
-        result = {"exit_code": exit_code, "output": output, "errors": errors,
-                  "timed_out": timed_out}
-        if mod_report:
-            result["included_module"] = mod_report
-        if r["killed"]:
-            result["killed"] = r["killed"]
-        if r["left_running"]:
-            result["left_running"] = r["left_running"]
+        return _snippet_report(ctx, r, timeout_s, capped, std_out, std_err)
+
+
+BACKGROUND_SNIPPET_LIFETIME_S = 600   # a background snippet's lifetime when timeout_s is 0
+
+
+def _snippet_files(code: str, d: Path, include_module: str | None) -> dict:
+    """Write the snippet's script (the prelude, the module copy, the code)
+    into folder `d`; what _snippet_report needs to read the run back."""
+    out_file = d / "snippet-out.txt"
+    err_file = d / "snippet-err.txt"
+    script = d / "snippet.ahk"
+    template = _SNIPPET_PRELUDE
+    mod_report: dict = {}
+    copies: list = []
+    if (include_module or "").strip():
+        mod_copy, mod_src, mod_report, copies = _snippet_module_copy(include_module, d)
+        copies = [(mod_copy, mod_src)] + copies
+        # Part of the prelude: the snippet's own line numbers stay its own.
+        template += f'#Include "{mod_copy}"\n'
+    n_prelude = template.count("\n")
+    prelude = (template
+               .replace("__COMMON__", str(REPO_ROOT / "lib" / "_Common.ahk"))
+               .replace("__BROWSER__", str(REPO_ROOT / "lib" / "Browser.ahk"))
+               .replace("__EXPLORERSEL__", str(REPO_ROOT / "lib" / "ExplorerSel.ahk"))
+               .replace("__OUT__", str(out_file))
+               .replace("__ERR__", str(err_file))
+               .replace("__PRELUDE_LINES__", str(n_prelude)))
+    script.write_text(prelude + f"{code}\n" + "ExitApp(0)\n", encoding="utf-8-sig", newline="")
+    return {"script": script, "out_file": out_file, "err_file": err_file,
+            "n_prelude": n_prelude, "copies": copies, "mod_report": mod_report, "code": code,
+            "code_start": len(prelude)}
+
+
+def _snippet_report(ctx: dict, r: dict, timeout_s: int, capped: str, std_out: Path,
+                    std_err: Path, bg: bool = False, ended_by: str = "") -> dict:
+    """The snippet's reply from its files and _run_bounded's answer `r` (bg:
+    a background snippet read after it ended; ended_by: what ended it)."""
+    script, out_file, err_file = ctx["script"], ctx["out_file"], ctx["err_file"]
+    n_prelude, copies, mod_report, code = (ctx["n_prelude"], ctx["copies"], ctx["mod_report"],
+                                           ctx["code"])
+    timed_out = r["timed_out"]
+    exit_code = r["exit_code"]
+    errors = ""
+    if exit_code is not None:
+        errors = (_bytes_of(std_out).decode("utf-8", "replace").strip()
+                  or _bytes_of(std_err).decode("utf-8", "replace").strip())
+    # A load error names the line in the GENERATED file — "line 67" of a
+    # two-line snippet. Re-number past the prelude so it points at the
+    # snippet's own line. Anchored to the script filename so a "(42)"
+    # inside the quoted code excerpt is never touched.
+    if errors:
+        errors = re.sub(
+            re.escape(script.name) + r" \((\d+)\)",
+            lambda m: (f"{script.name} (snippet line {int(m.group(1)) - n_prelude})"
+                       if int(m.group(1)) > n_prelude else m.group(0)),
+            errors)
+        # The script ends with the server's own "ExitApp(0)" line; an
+        # unclosed bracket on the snippet's last line makes AutoHotkey
+        # join it on, and the excerpt showed it as the caller's code.
+        errors = re.sub(r"(?m)^(\s*Specifically:.*?)\s*\bExitApp\(0\)[ \t]*$", r"\1",
+                        errors)
+    # Runtime errors report through a FILE like Out() does — the pipe is
+    # only trustworthy for load errors, which are written before the GUI
+    # subsystem matters.
+    if err_file.exists():
+        runtime_err = _read_text_any(err_file).strip()
+        if runtime_err:
+            errors = f"{errors}\n{runtime_err}".strip() if errors else runtime_err
+    output = ""
+    if out_file.exists():
+        output = _read_text_any(out_file).rstrip("\n")
+    if errors:
+        # Name clashes / v1 quotes get a plain-English hint (WP1) — load
+        # errors (exit 2) and runtime ones (exit 3) alike. Explained while
+        # the script is still on disk: its #Include chain is the index.
+        errors = _explain_ahk_error(errors, code=code, script=script,
+                                    prelude_lines=n_prelude)
+        # The throwaway file's full temp path is noise (it is gone when
+        # this returns) and carries the Windows user name.
+        errors = errors.replace(str(script), script.name)
+    for c_path, c_real in copies:
+        # A copy has the real file's line numbers: an error in it is
+        # reported against the REAL file, which is the one to edit.
+        errors = errors.replace(str(c_path), str(c_real))
+        output = output.replace(str(c_path), str(c_real))
+    result = {"exit_code": exit_code, "output": output,
+              **({"errors": errors} if errors else {}), "timed_out": timed_out}
+    if mod_report:
+        result["included_module"] = mod_report
+    if r["killed"]:
+        result["killed"] = r["killed"]
+    if r["left_running"]:
+        result["left_running"] = r["left_running"]
+    if r["possibly_left_running"]:
+        result["possibly_left_running"] = r["possibly_left_running"]
+    if capped:
+        result["timeout_capped"] = capped
+    if ended_by:
+        result["note"] = ended_by
+    elif r["cancelled"]:
+        result["cancelled"] = True
+        result["note"] = ("The request was cancelled, so the snippet and everything it "
+                          "started were ended.")
+    elif timed_out and bg:
+        result["note"] = (f"Its lifetime ({timeout_s} s) ran out, so it was ended with "
+                          f"everything it had started ('killed' lists them); 'output' holds "
+                          f"what Out() wrote before that.")
+    elif timed_out:
+        result["note"] = (f"Killed after {timeout_s} s, together with everything it had "
+                          f"started ('killed' lists them). 'output' holds what "
+                          f"Out() wrote before that — for a wedged probe the "
+                          f"partial log is the diagnostic. An uncaught error "
+                          f"can't be the cause (those exit immediately with "
+                          f"code 3), so the code was still busy or blocked — "
+                          f"an endless loop, a wait that never returned, or "
+                          f"a dialog it opened itself. To run a program for "
+                          f"longer, use run_process(background=True).")
         if r["possibly_left_running"]:
-            result["possibly_left_running"] = r["possibly_left_running"]
-        if capped:
-            result["timeout_capped"] = capped
-        if r["cancelled"]:
-            result["cancelled"] = True
-            result["note"] = ("The request was cancelled, so the snippet and everything it "
-                              "started were ended.")
-        elif timed_out:
-            result["note"] = (f"Killed after {timeout_s} s, together with everything it had "
-                              f"started ('killed' lists them). 'output' holds what "
-                              f"Out() wrote before that — for a wedged probe the "
-                              f"partial log is the diagnostic. An uncaught error "
-                              f"can't be the cause (those exit immediately with "
-                              f"code 3), so the code was still busy or blocked — "
-                              f"an endless loop, a wait that never returned, or "
-                              f"a dialog it opened itself. To run a program for "
-                              f"longer, use run_process(background=True).")
-            if r["possibly_left_running"]:
-                result["note"] += " " + COM_STRAY_NOTE
-        elif r["left_running"]:
-            result["note"] = (f"The snippet finished but left {len(r['left_running'])} "
-                              f"process(es) it started running (left_running) — on purpose "
-                              f"if it Run() an app; otherwise end them, or start the program "
-                              f"with run_process, which owns and reports its whole tree.")
-        elif exit_code == 3 and errors:
-            result["note"] = ("The snippet hit an uncaught AHK error — the "
-                              "UNCAUGHT line in 'output'/'errors' names it and "
-                              "the failing snippet line.")
-        elif exit_code and errors:
-            result["note"] = "The snippet failed to load or run — see 'errors'."
-        return result
+            result["note"] += " " + COM_STRAY_NOTE
+    elif r["left_running"]:
+        result["note"] = (f"The snippet finished but left {len(r['left_running'])} "
+                          f"process(es) it started running (left_running) — on purpose "
+                          f"if it Run() an app; otherwise end them, or start the program "
+                          f"with run_process, which owns and reports its whole tree.")
+    elif exit_code == 3 and errors:
+        result["note"] = ("The snippet hit an uncaught AHK error — the "
+                          "UNCAUGHT line in 'output'/'errors' names it and "
+                          "the failing snippet line.")
+    elif exit_code and errors:
+        result["note"] = "The snippet failed to load or run — see 'errors'."
+    return result
+
+
+def _bytes_of(p: Path) -> bytes:
+    try:
+        return p.read_bytes()
+    except OSError:
+        return b""
+
+
+def _snippet_background(code: str, timeout_s, include_module: str | None,
+                        tokens: tuple) -> dict:
+    """run_ahk_snippet(background=True): the script in a job folder, run as
+    a background job (a _ProcTree, so a lifetime or stop_job ends what it
+    started); timeout_s is its lifetime, 0 = BACKGROUND_SNIPPET_LIFETIME_S."""
+    n = _as_int(timeout_s, 0)
+    lifetime = min(n if n > 0 else BACKGROUND_SNIPPET_LIFETIME_S, JOB_MAX_LIFETIME_S)
+    jid, d = _new_job_dir("snippet")
+    try:
+        ctx = _snippet_files(code, d, include_module)
+    except BaseException:
+        shutil.rmtree(d, ignore_errors=True)
+        raise
+    meta = {"kind": "snippet", "name": "snippet", "n_prelude": ctx["n_prelude"],
+            "code_start": ctx["code_start"],
+            "copies": [[str(a), str(b)] for a, b in ctx["copies"]],
+            "included_module": ctx["mod_report"]}
+    try:
+        job = _start_job(AHK_EXE, ["/ErrorStdOut=UTF-8", str(ctx["script"])], str(d),
+                         _run_env(), None, lifetime, tokens, meta_extra=meta, job=(jid, d))
+    except OSError as e:
+        raise VoiceKitError(f"Couldn't start AutoHotkey for the snippet: {e}") from None
+    log(f"mcp run | snippet | background | {jid}")
+    out = {"job_id": jid, "pid": job["pid"], "started": job["started"], "lifetime_s": lifetime}
+    if ctx["mod_report"]:
+        out["included_module"] = ctx["mod_report"]
+    out["note"] = (f"Running in the background: read_job('{jid}') shows what Out() wrote so "
+                   f"far (output_tail) and this tool's report once it has ended; "
+                   f"stop_job('{jid}') ends it. Ended after {lifetime} s at the latest. "
+                   + _AWAKE_NOTE)
+    return out
+
+
+def _background_snippet_report(d: Path, meta: dict, ex: dict) -> dict:
+    """_finished_report's maker for a background snippet."""
+    script = d / "snippet.ahk"
+    text = script.read_text(encoding="utf-8-sig")
+    code = text[_as_int(meta.get("code_start")):]
+    if code.endswith("ExitApp(0)\n"):
+        code = code[:-len("ExitApp(0)\n")]
+    ctx = {"script": script, "out_file": d / "snippet-out.txt", "err_file": d / "snippet-err.txt",
+           "n_prelude": _as_int(meta.get("n_prelude")),
+           # The same included_module block a foreground run returns.
+           "mod_report": meta.get("included_module") or {},
+           "copies": [(Path(a), Path(b)) for a, b in meta.get("copies") or []],
+           "code": code.rstrip("\n")}
+    state = ex.get("state", "")
+    r = {"exit_code": ex.get("exit_code"), "timed_out": state == "killed", "cancelled": False,
+         "killed": ex.get("killed") or [], "left_running": [], "possibly_left_running": []}
+    return _snippet_report(ctx, r, _as_int(meta.get("lifetime_s")), "", d / "stdout.txt",
+                           d / "stderr.txt", bg=True,
+                           ended_by="Stopped by stop_job; 'output' holds what Out() wrote "
+                                    "before that." if state == "stopped" else "")
 
 
 def _run_inline_ahk(script: str, timeout: int = 15) -> None:
@@ -11685,12 +16457,18 @@ def resolve_bridge(name_or_key: str) -> dict:
     """Find a bridge-map entry by voice phrase, module name, or bare key
     (e.g. 'Toggle Timer', 'ToggleTimer', or 'A'). Raises if there's no match.
 
-    Matches in PRECEDENCE order — exact phrase, then module base, then bare key
-    letter — across all entries, so a coincidental single-letter key match never
-    beats an entry whose actual phrase/name equals the input."""
+    Matches in PRECEDENCE order — module base (its own name, or a companion's
+    automation), then exact phrase, then bare key letter — across all
+    entries, so an automation whose OWN name is the input wins over another
+    module that merely has it as its Voice Access phrase (read_hotkey_module
+    and run_automation read a name the same way), and a coincidental
+    single-letter key match never beats an entry whose actual phrase/name
+    equals the input."""
     entries = get_bridge_map()["entries"]
     want = name_or_key.strip()
-    want_base = to_base(clean_phrase(want))
+    # A file spelled as given wins over its cleaned twin ('Zq!' is
+    # hotkeys\Zq!.ahk, never Zq's key), as every other lookup reads it.
+    want_base = _literal_stem(want) or to_base(clean_phrase(want))
 
     def rows():
         for e in entries:
@@ -11702,8 +16480,8 @@ def resolve_bridge(name_or_key: str) -> dict:
             yield e, key, mod_base
 
     for match in (
-        lambda e, key, mb: want.lower() == e["phrase"].lower(),
         lambda e, key, mb: want_base and want_base.lower() == mb.lower(),
+        lambda e, key, mb: want.lower() == e["phrase"].lower(),
         lambda e, key, mb: len(want) == 1 and want.upper() == key.upper(),
     ):
         for e, key, mb in rows():
@@ -11718,7 +16496,29 @@ def press_hotkey(name_or_key: str) -> dict:
     combo (SendLevel 1, so VoiceKit's hook hotkeys hear it — the same way the
     home window's Run button does it). Only combos registered in bridge-map.txt
     can be pressed. Requires the resident VoiceKit master to be running."""
-    hit = resolve_bridge(name_or_key)
+    fell_back = ""
+    try:
+        hit = resolve_bridge(name_or_key)
+    except VoiceKitError as first:
+        # The voice-phrase form list_automations shows ('open Toggle Timer'):
+        # tried only after the name as given matched nothing, and never as a
+        # bare key letter ('open A' must not press A).
+        # Nor when the name as given is some other automation
+        # (_exists_as_anything): 'Open X' must never press X.
+        rest = _prefix_rest(_given(name_or_key), "open")
+        if len(rest) <= 1:
+            raise
+        if _exists_as_anything(_given(name_or_key)):
+            try:
+                what = _near_miss(_require_name(_given(name_or_key))[1])
+            except VoiceKitError:
+                what = ""
+            raise VoiceKitError(f"{first}{what}") from None
+        try:
+            hit = resolve_bridge(rest)
+        except VoiceKitError:
+            raise first from None
+        fell_back = rest
     # The key comes from bridge-map.txt (rsplit on '+'). Even though the file is
     # ours, constrain it to ONE character of the bridge pool (letters, digits
     # and the measured-safe punctuation) before it enters an executed Send
@@ -11746,7 +16546,14 @@ def press_hotkey(name_or_key: str) -> dict:
         raise VoiceKitError(
             f"VoiceKit is restarting (a reload is in progress), so {hit['combo']} isn't "
             f"registered yet — try again in a few seconds.")
-    if restarted is None and not voicekit_running():
+    running = voicekit_running() if restarted is None else True
+    if running is None:
+        # Unknown: the keys would go to whatever app has the focus if VoiceKit
+        # isn't there to catch them, so refuse rather than guess.
+        raise VoiceKitError(
+            f"Couldn't tell whether VoiceKit is running (the process check didn't answer), so "
+            f"{hit['combo']} wasn't pressed — try again in a moment.")
+    if not running:
         raise VoiceKitError(
             "VoiceKit isn't running, so its hotkeys aren't registered — pressing "
             f"{hit['combo']} would do nothing. Start it first (VoiceKitLauncher.ahk).")
@@ -11756,10 +16563,13 @@ def press_hotkey(name_or_key: str) -> dict:
         f'Send "^!+{hit["key"].lower()}"\n'
         "Sleep 150\n"
         "ExitApp\n")
-    return {"pressed": hit["combo"], "phrase": hit["phrase"], "module": hit["module"],
-            "note": ("The combo was sent to the resident VoiceKit. An isolated module's "
-                     "steps run in their own process — list_running / read_module_status "
-                     "show it.")}
+    out = {"pressed": hit["combo"], "phrase": hit["phrase"], "module": hit["module"],
+           "note": ("The combo was sent to the resident VoiceKit. An isolated module's "
+                    "steps run in their own process — list_running / read_module_status "
+                    "show it.")}
+    if fell_back:
+        out["name_note"] = _fallback_note(name_or_key, fell_back)
+    return out
 
 
 def _remove_matching_lines(path: Path, predicate) -> int:
@@ -11776,7 +16586,7 @@ def _remove_matching_lines(path: Path, predicate) -> int:
         return 0
     # Universal newlines, since the rewrite is LF: a CRLF file (saved by an
     # older Notepad) would otherwise keep a \r on every surviving line.
-    text = _lf(_read_text_any(path))
+    text = _lf(_read_text_strict(path))           # rewritten below
     kept, removed = [], 0
     for line in text.split("\n"):
         if predicate(line):
@@ -11832,7 +16642,14 @@ def _resolve_existing_base(name: str, type: str) -> str:
     canonical to_base(clean_phrase(name)) when nothing matches (so a new name
     still gets CleanPhrase). Compared caselessly against the stems of the
     files that type owns — and, for a hotkey module, against the registry
-    lines too, so a module whose file is already gone still resolves."""
+    lines too, so a module whose file is already gone still resolves. A
+    file whose stem is the literal name (only whitespace removed) wins over
+    its cleaned twin, whatever kind it is (_literal_stem: 'Web-Scrape' is
+    never macros\\WebScrape.ahk while macros\\Web-Scrape.ahk exists); when
+    only the cleaned twin exists, the name still resolves to it."""
+    lit = _literal_stem(name)
+    if lit:
+        return lit
     stems: list[str] = []
     if type == "hotkey_module":
         hk = REPO_ROOT / "hotkeys"
@@ -11863,32 +16680,620 @@ def _resolve_existing_base(name: str, type: str) -> str:
     return to_base(clean_phrase(name))
 
 
-def _remove_companion_hotkey(base: str, result: dict) -> None:
+def _remove_companion_hotkey(base: str, result: dict, ops: "_DeleteOps") -> None:
     """The home window's Hotkey button can give any automation a companion
     Ctrl+Alt+Shift key: hotkeys\\<Base>.hotkey.ahk, registered in _index.ahk and
     bridge-map.txt. Deleting the automation must retire all three (mirroring the
     GUI's delete parity), or a live key keeps pointing at a ghost and its bridge
-    key stays allocated forever."""
+    key stays allocated forever. The file goes into the delete's kept copy."""
     module = REPO_ROOT / _companion_rel(base)
     existed = module.exists()
     if existed:
-        module.unlink()
-        result["removed"].append(str(module))
+        ops.code(module)
     rel = _companion_rel(base)
-    n = _remove_matching_lines(_hotkeys_index(), lambda ln: _include_targets(ln, rel))
-    n += _remove_matching_lines(_bridge_map_file(), lambda ln: _map_line_targets(ln, rel))
+    n = ops.lines(_hotkeys_index(), lambda ln: _include_targets(ln, rel))
+    n += ops.lines(_bridge_map_file(), lambda ln: _map_line_targets(ln, rel))
     if existed or n:
         # So the companion key stops working now.
-        result.update(_reload_outcome("the companion hotkey's removal"))
+        result.update(ops.reload("the companion hotkey's removal"))
+        ops.paired = True
+
+
+# ---- The kept copy of a delete (C3, 2026-12-23) ----------------------------
+# delete_automation removed everything at once, the saved versions included,
+# so a delete made in auto mode could not be taken back. Now the CODE files
+# it removes (module, body, draft, macro, steps file, prompt, companion
+# hotkey, the saved versions) are moved into logs\deleted\<yyyyMMdd-HHmmss>-
+# <Base>\ under their paths relative to the VoiceKit folder, with
+# restore.json listing them, the registry and snippet lines removed and the
+# Start Menu entries deleted. Data files (a workflow's inputs and results
+# sheets, loop journals) and status / stop / last-run files are deleted as
+# before: the user asked for them gone, and they hold client data. Kept
+# copies older than DELETED_KEEP_DAYS go on the next delete. Like the saved
+# versions, the copy lives under logs\ only and is never shipped. Home's own
+# delete (lib\_Common.ahk DeleteHotkeyModuleArtifacts / DeleteMacroArtifacts)
+# keeps no copy (backlog).
+DELETED_KEEP_DAYS = 30
+_DELETED_DIR_RE = re.compile(r"(\d{8}-\d{6})-.+")
+_CONFIRM_NOTE = ("ConfirmDeletes is on in VoiceKit's settings: nothing was changed. Ask the "
+                 "user, then call again with confirm=True.")
+
+
+def _deleted_root() -> Path:
+    return REPO_ROOT / "logs" / "deleted"
+
+
+def _confirm_from(raw: bytes) -> tuple[bool, bool]:
+    """(ConfirmDeletes is on, the read is whole) of one settings.ini read.
+    Never weaker than any reading of the file (CLAUDE.md, the privacy
+    settings' rule, through privacy.parse_ini's every=): on when ANY value
+    written in any [MCP] section says yes, the Win32 call's reading
+    included, so a second [MCP] section, a repeated key or a BOM that hides
+    the first section never turns it off. A trailing ' ; comment' is not
+    part of the value (the Win32 call keeps it; a user writing one meant the
+    value before it). Not whole: bytes that aren't text after a BOM, a
+    ConfirmDeletes= with nothing after it, or a last line with no line end
+    that may be a cut one: the start of the key in [MCP], or the start of an
+    '[MCP]' header (a file caught mid-save)."""
+    text, hidden, suspect = privacy._ini_text(raw)
+    every: dict = {}
+    sections, _skipped = privacy.parse_ini(text, first_line_hidden=hidden, every=every)
+    vals = list((every.get("mcp") or {}).get("confirmdeletes", []))
+    seen = (sections.get("mcp") or {}).get("confirmdeletes")
+    if seen is not None:
+        vals.append(seen)
+    clean = [privacy.unquote(re.split(r"\s;", v, maxsplit=1)[0]).lower() for v in vals]
+    on = any(v in privacy._YES for v in clean)
+    whole = not suspect and all(clean)
+    if whole and text and not text.endswith("\n"):
+        cur = None
+        lines = text.splitlines()
+        for line in lines[:-1]:
+            s = line.strip().lstrip("\ufeff")
+            if s.startswith("["):
+                end = s.find("]")
+                cur = (s[1:end] if end >= 0 else s[1:]).strip().lower()
+        tail = re.sub(r"\s+", "", lines[-1].lstrip("\ufeff")).lower() if lines else ""
+        cut_key = cur == "mcp" and "=" not in tail and "confirmdeletes".startswith(tail)
+        cut_head = tail.startswith("[") and "[mcp]".startswith(tail)
+        whole = not (tail and (cut_key or cut_head))
+    return on, whole
+
+
+_CONFIRM_LAST_GOOD: dict = {}        # str(ini) -> the last clean read's answer
+_CONFIRM_HELD: dict = {}             # str(ini) -> (stamp, raw, monotonic) of a weaker read
+
+
+def confirm_deletes() -> bool:
+    """[MCP] ConfirmDeletes=1 in logs\\settings.ini: delete_automation then
+    only previews (would_remove) until called with confirm=True. Off by
+    default (no file, no key). Only the file sets it: no tool changes it.
+
+    Read like the privacy settings (privacy.settings): never weaker than the
+    file says (_confirm_from). A file that is there but can't be read (a
+    sharing violation, retried), or reads damaged or cut short, counts as
+    ON and is never cached. A clean read that turns it off after a clean
+    read had it on may be a rewrite cut at a line end: it counts as on until
+    a call after privacy._SUSPECT_HOLD_S reads the same bytes again. Only a
+    clean read is cached (against the file's stamp)."""
+    ini = REPO_ROOT / "logs" / "settings.ini"
+    key = str(ini)
+    try:
+        st = ini.stat()
+        stamp = (key, st.st_mtime_ns, st.st_size)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    hit = _MCP_SETTINGS_CACHE.get("confirm_deletes")
+    if hit and hit[0] == stamp:
+        return hit[1]
+    raw = None
+    for attempt in range(privacy._READ_TRIES):
+        if attempt:
+            time.sleep(privacy._READ_RETRY_S)
+        try:
+            raw = ini.read_bytes()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            raw = None
+            continue
+        on, whole = _confirm_from(raw)
+        if whole:
+            break
+    if raw is None:
+        return True
+    on, whole = _confirm_from(raw)
+    if not whole:
+        return True
+    if not on and _CONFIRM_LAST_GOOD.get(key):
+        held = _CONFIRM_HELD.get(key)
+        if not (held and held[0] == stamp and held[1] == raw
+                and time.monotonic() - held[2] >= privacy._SUSPECT_HOLD_S):
+            if not (held and held[0] == stamp and held[1] == raw):
+                _CONFIRM_HELD[key] = (stamp, raw, time.monotonic())
+            return True
+    _CONFIRM_HELD.pop(key, None)
+    _CONFIRM_LAST_GOOD[key] = on
+    _MCP_SETTINGS_CACHE["confirm_deletes"] = (stamp, on)
+    return on
+
+
+def _prune_deleted(now: datetime | None = None) -> None:
+    """Remove kept delete copies older than DELETED_KEEP_DAYS, by the stamp
+    in their name; only folders named like one, directly in logs\\deleted\\."""
+    root = _deleted_root()
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return
+    cut = (now or datetime.now()) - timedelta(days=DELETED_KEEP_DAYS)
+    for nm in names:
+        m = _DELETED_DIR_RE.fullmatch(nm)
+        p = root / nm
+        if not m or not p.is_dir():
+            continue
+        try:
+            if datetime.strptime(m.group(1), "%Y%m%d-%H%M%S") < cut:
+                shutil.rmtree(p, ignore_errors=True)
+        except ValueError:
+            continue
+
+
+def _move_retrying(src: Path, dst: Path) -> None:
+    """os.replace, retried briefly while something holds the file (an editor,
+    an AV scan) — RobustMove's rule: never a copy then a delete."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + _SWAP_RETRY_S
+    while True:
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.1)
+
+
+class _DeleteOps:
+    """Every change delete_automation makes goes through here, so ONE code
+    path both does a delete (moving code into the kept copy) and previews it
+    (ConfirmDeletes on, confirm not given: nothing is touched, `removed`
+    collects what would go)."""
+
+    # All or nothing (review 2026-12-23: a body held open by an editor left
+    # the module file moved, no restore.json and the registry still listing
+    # it). Until the reload, every change can be undone: code and data files
+    # are MOVED (data into a staging folder inside the kept copy, deleted for
+    # good in finish), registry files are snapshotted before their lines go,
+    # and Start Menu entries are removed only in finish. A failure before the
+    # reload puts everything back (undo) and says nothing was deleted.
+    _STAGE = ".removing"
+
+    def __init__(self, base: str, type_: str, result: dict, preview: bool,
+                 made: list | None = None):
+        self.base, self.type, self.result, self.preview = base, type_, result, preview
+        self.dir: Path | None = None
+        self.kept: list[str] = []
+        self.lines_removed: dict = {}
+        self.lnks: list[str] = []
+        self.lnk_files: list[Path] = []
+        self.moved: list[tuple[Path, Path]] = []       # (from, to), in order
+        self.snaps: list[_FileSnapshot] = []
+        self.reloaded = False
+        self.paired = False
+        if made is not None:
+            made.append(self)
+
+    def _copy_dir(self) -> Path:
+        if self.dir is None:
+            if not _store_base_ok(self.base):
+                raise VoiceKitError("That name can't be kept as a deleted copy.")
+            _prune_deleted()
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            d = _deleted_root() / f"{stamp}-{self.base}"
+            n = 2
+            while d.exists():
+                d = _deleted_root() / f"{stamp}-{self.base}-{n}"
+                n += 1
+            d.mkdir(parents=True)
+            self.dir = d
+        return self.dir
+
+    def code(self, path: Path) -> None:
+        """A file or folder of code: moved into the kept copy."""
+        self.result["removed"].append(str(path))
+        if self.preview:
+            return
+        rel = path.relative_to(REPO_ROOT)
+        dst = self._copy_dir() / rel
+        _move_retrying(path, dst)
+        self.moved.append((path, dst))
+        self.kept.append(str(rel))
+
+    def data(self, path: Path, quiet: bool = False) -> None:
+        """A data or state file: deleted (quiet: a failure is skipped) — moved
+        into the staging folder now, gone for good in finish."""
+        if self.preview:
+            if path.exists():
+                self.result["removed"].append(str(path))
+            return
+        if not path.exists():
+            return
+        try:
+            dst = self._copy_dir() / self._STAGE / path.relative_to(REPO_ROOT)
+            _move_retrying(path, dst)
+        except FileNotFoundError:
+            return
+        except OSError:
+            if not quiet:
+                raise
+            return
+        self.moved.append((path, dst))
+        self.result["removed"].append(str(path))
+
+    def undo(self) -> list[str]:
+        """Put back everything this delete changed (before its reload): the
+        moved files in reverse order, the registry files' bytes, and the
+        kept copy's folder when nothing is left in it. Returns the relative
+        names of files that could not be moved back (they stay in the kept
+        copy, with a restore.json naming them)."""
+        stuck: list[str] = []
+        for src, dst in reversed(self.moved):
+            try:
+                src.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(dst, src)
+            except OSError:
+                stuck.append(str(src.relative_to(REPO_ROOT)))
+        self.moved.clear()
+        for snap in reversed(self.snaps):
+            snap.restore()
+        self.snaps.clear()
+        if self.dir is not None:
+            if stuck:
+                try:
+                    with open(self.dir / "restore.json", "w", encoding="utf-8", newline="") as f:
+                        json.dump({"deleted": "not deleted (a failed delete)", "base": self.base,
+                                   "files": stuck,
+                                   "note": "Move each file back to the same place under the "
+                                           "VoiceKit folder."}, f, ensure_ascii=False, indent=1)
+                except OSError:
+                    pass
+            else:
+                shutil.rmtree(self.dir, ignore_errors=True)
+        return stuck
+
+    def versions(self, kind: str) -> None:
+        """The base's saved versions and the old one-step backup. The folder
+        is named after the base, so a base that isn't a plain file name never
+        names one (_store_base_ok: an empty base would be the whole store)."""
+        paths = [_backup_file(kind, self.base)]
+        if _store_base_ok(self.base):
+            paths.append(_versions_dir(kind, self.base))
+        for p in paths:
+            if p.exists():
+                self.code(p)
+
+    def lines(self, path: Path, predicate) -> int:
+        """Registry lines: recorded for restore.json, then removed."""
+        if not path.exists():
+            return 0
+        hit = [ln for ln in _lf(_read_text_any(path)).split("\n") if predicate(ln)]
+        if hit:
+            self.lines_removed.setdefault(_rel_path(str(path)), []).extend(hit)
+        if self.preview:
+            return len(hit)
+        if hit:
+            self.snaps.append(_FileSnapshot(path))
+        return _remove_matching_lines(path, predicate)
+
+    def lnk(self, display_name: str) -> None:
+        """A Start Menu entry: removed in finish (it can't be put back)."""
+        lnk = VOICE_MACROS / f"{display_name}.lnk"
+        if lnk.exists():
+            self.result["removed"].append(str(lnk))
+            self.lnks.append(lnk.name)
+            if not self.preview:
+                self.lnk_files.append(lnk)
+
+    def reload(self, what: str) -> dict:
+        if self.preview:
+            return {}
+        self.reloaded = True           # from here on nothing is undone
+        return _reload_reply(_reload_outcome(what))
+
+    def log(self, text: str) -> None:
+        if self.preview:
+            return
+        try:
+            log(text)
+        except OSError:
+            if not self.reloaded:
+                raise                      # before the reload: undone, nothing deleted
+            # Past the reload the delete is done: a missing activity line
+            # is said, never a failed call (or an error naming the log).
+            self.result["note"] = ((self.result.get("note", "") + " ").lstrip()
+                                   + "Its line in logs\\created.log couldn't be written.")
+
+    def finish(self, name: str) -> dict:
+        """The reply: a preview's would_remove, or the delete's own with
+        kept_copy (and restore.json written beside the moved files)."""
+        res = self.result
+        if self.preview:
+            out = {"type": res["type"], "would_remove": list(res["removed"]),
+                   "note": _CONFIRM_NOTE}
+            return out
+        self.reloaded = True               # past undo: the files go for good now
+        if self.dir is not None:
+            shutil.rmtree(self.dir / self._STAGE, ignore_errors=True)
+        left = []
+        for lnk in self.lnk_files:
+            try:
+                lnk.unlink(missing_ok=True)
+            except OSError:
+                left.append(lnk)
+        for lnk in left:
+            res["removed"].remove(_rel_path(str(lnk)))
+            self.lnks.remove(lnk.name)
+            res["note"] = ((res.get("note", "") + " ").lstrip()
+                           + f"Its Start Menu entry '{lnk.stem}' couldn't be removed "
+                             f"(in use): delete it by hand.")
+        if self.dir is not None and not (self.kept or self.lines_removed):
+            shutil.rmtree(self.dir, ignore_errors=True)
+        if self.kept or self.lines_removed:
+            d = self._copy_dir()
+            info = {"deleted": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "type": self.type, "name": name, "base": self.base,
+                    "files": self.kept,
+                    "note": ("To restore: move each file back to the same place under the "
+                             "VoiceKit folder, put the lines back in their files, then "
+                             "reload VoiceKit. Removed Start Menu entries are made again by "
+                             "saving the automation (or New Automation).")}
+            if self.lines_removed:
+                info["lines"] = self.lines_removed
+            if self.lnks:
+                info["start_menu"] = self.lnks
+            try:
+                with open(d / "restore.json", "w", encoding="utf-8", newline="") as f:
+                    json.dump(info, f, ensure_ascii=False, indent=1)
+                where = "(restore.json says where each file was)"
+            except OSError:                # done already: said, never raised with its path
+                where = ("(its restore.json couldn't be written: each file sits under the "
+                         "same folders it came from)")
+            res["kept_copy"] = _rel_path(str(d))
+            res["note"] = ((res.get("note", "") + " ").lstrip()
+                           + f"Its code is kept for {DELETED_KEEP_DAYS} days in kept_copy "
+                             f"{where}.")
+        if self.paired:
+            res["voice_pairing"] = ("Remove its Voice Access shortcut by hand (say \"show "
+                                    "voice shortcuts\"): no tool can.")
+        return res
+
+
+class _Removed(list):
+    """delete_automation's 'removed' list: each file as a short name a caller
+    can read ('macros\\X.ahk', 'Start Menu: X.lnk' — _rel_path), never the full
+    path; other entries ('snippet /sig') as they are."""
+
+    def append(self, item):
+        super().append(_rel_path(item) if isinstance(item, str) and os.path.isabs(item)
+                       else item)
+
+
+_DELETE_TYPES =("launch_macro", "workflow", "hotkey_module", "snippet", "ai_action")
+
+
+def _delete_kind_hit(name: str, t: str) -> bool:
+    """Whether an automation of type `t` exists under `name` exactly (no
+    prefix handling) — what delete_automation would find to remove. Read
+    only. Snippets.ahk is read where it is, never seeded, and VoiceKit's own
+    hotkeys\\ files never count as a module."""
+    n = _given(name)
+    if t == "snippet":
+        abbrev = re.sub(r"\s", "", n)
+        snip = REPO_ROOT / "hotkeys" / "Snippets.ahk"
+        if not abbrev or not snip.exists():
+            return False
+        return bool(re.search(rf"^[ \t]*:[^:\n]*:{re.escape(abbrev)}::", _read_text_any(snip),
+                              re.MULTILINE | re.IGNORECASE))
+    if _twin_only(n):
+        return False            # 'Zq!' with no file spelled so: Zq is another automation
+    try:
+        base = _resolve_existing_base(n, t)
+    except VoiceKitError:
+        return False
+    if not base:
+        return False
+    if t == "hotkey_module":
+        # A module whose file is gone still answers to its own name while
+        # its registry lines remain (what the delete removes).
+        return base.lower() not in RESERVED_MODULE_BASES and (
+            _module_file(base).exists() or _module_registered(base))
+    kind = _macro_info(base)[2]
+    if t == "workflow":
+        return _steps_file(base).exists() or kind == "workflow_stub"
+    if t == "ai_action":
+        return kind == "ai_action" or (not kind and _prompt_file(base).exists())
+    return kind in ("opens", "raw_script", "tool")          # launch_macro
+
+
+def _modules_by_phrase(name: str) -> list[str]:
+    """Stems of the hotkey modules whose Voice Access phrase in
+    bridge-map.txt is `name` (caseless, runs of spaces as one) but whose
+    own name isn't — the module a run of that phrase would start. A
+    companion (Foo.hotkey) or a nested path is never one."""
+    want = re.sub(r"\s+", " ", _given(name)).lower()
+    if not want:
+        return []
+    try:
+        own = _resolve_existing_base(name, "hotkey_module").lower()
+    except VoiceKitError:
+        own = ""
+    out: list[str] = []
+    for e in get_bridge_map()["entries"]:
+        st = re.sub(r"(?i)^hotkeys\\|\.ahk$", "", e.get("file", ""))
+        if (re.sub(r"\s+", " ", str(e.get("phrase", ""))).strip().lower() == want
+                and st and "." not in st and "\\" not in st and not st.startswith("_")
+                and st.lower() != own and st.lower() not in [o.lower() for o in out]):
+            out.append(st)
+    return out
+
+
+def _delete_target(name: str, type: str | None) -> tuple[str, str]:
+    """(name, type) delete_automation acts on.
+
+    Only the name AS GIVEN is ever deleted — never the name without a
+    leading 'open ': a retried, stale or mistaken 'Open X' must not land on
+    X once 'Open X' is gone. When nothing answers to the name as given but
+    the name without 'open ' (or 'open loop ') exists, the call is refused
+    saying what to pass (_phrase_refusal), also when that one is another
+    type (the type to pass is named).
+
+    With a type: the name as given (a name that is another kind is refused
+    by the type's branch, saying what it is). Without one (None / ""): the
+    candidates are the automations whose own name is the name as given, of
+    any kind, plus a hotkey module whose Voice Access PHRASE (bridge-map.txt)
+    is that name; exactly one own-name candidate is deleted. Several, or a
+    phrase match, are refused listing each with the name and type= to pass,
+    and nothing is deleted. Nothing at all: the not-found sentence with
+    close names. Never a guess: what is deleted is always an automation the
+    caller named, and what is protected is unchanged."""
+    given = _given(name)
+    t = str(type).strip() if type is not None else ""
+    if t != "snippet":
+        spacing = _spacing_refusal(given, "delete")
+        if spacing:
+            raise VoiceKitError(spacing)
+    if t:
+        if t in _DELETE_TYPES and t != "snippet":
+            # 'Zq!' with no file spelled so: its cleaned twin is another one.
+            twin = _twin_refusal(given, "delete", [t])
+            if twin:
+                raise VoiceKitError(twin)
+        if t in _DELETE_TYPES and not _delete_kind_hit(given, t):
+            if not _exists_as_anything(given):
+                rest = _stripped_existing(given)
+                if rest:
+                    raise VoiceKitError(_phrase_refusal(given, rest, "delete", t,
+                                                        module_tool=t == "hotkey_module"))
+            # A module's Voice Access phrase: that module is named (by its own
+            # name), also when the phrase is another kind's name — never a
+            # leftover body of this name, which the delete removes.
+            lit = re.sub(r"\s", "", given).lower()
+            note = (_phrase_module_note(given, "delete")
+                    if t == "hotkey_module"
+                    and not any(s.lower() == lit for s in _body_stems()) else "")
+            if note:
+                kinds = _kinds_of(given)
+                if kinds:
+                    disp = _existing_display(given, kinds)
+                    raise VoiceKitError(
+                        f"No hotkey module named '{given}' to delete. '{disp}' exists "
+                        f"({_kind_phrase(disp, kinds)}), not a hotkey module. {note} "
+                        f"Nothing was changed.")
+                raise VoiceKitError(f"Nothing named '{given}' to delete. {note} "
+                                    f"Nothing was changed.")
+        return name, t
+    found = [(given, k) for k in _DELETE_TYPES if _delete_kind_hit(given, k)]
+    by_phrase = _modules_by_phrase(given)
+    if not found and not by_phrase:
+        twin = _twin_refusal(given, "delete", "any")
+        if twin:
+            raise VoiceKitError(twin)
+        # A module body left behind after its module went answers to its
+        # own name: deleting it removes that leftover, never another module.
+        try:
+            left_base = _require_name(given)[1]
+        except VoiceKitError:
+            left_base = ""
+        lit = re.sub(r"\s", "", given).lower()
+        if any(s.lower() in (lit, left_base.lower()) for s in _body_stems()) \
+                and not _twin_only(given):
+            return given, "hotkey_module"
+    if len(found) == 1 and not by_phrase:
+        return found[0]
+    if found or by_phrase:
+        def shown(nm: str, k: str) -> str:      # a snippet by its abbreviation
+            return re.sub(r"\s", "", nm) if k == "snippet" else nm
+
+        listed = [f"{_KIND_WORDS[k]} named '{shown(nm, k)}' — delete_automation('{nm}', "
+                  f"type='{k}')" for nm, k in found]
+        listed += [f"a hotkey module '{space_out(st)}' whose Voice Access phrase is "
+                   f"'{given}' — delete_automation('{space_out(st)}', type='hotkey_module')"
+                   for st in by_phrase]
+        rest = _stripped_existing(given)
+        if rest and not found:
+            listed += [f"{_KIND_WORDS[k]} named '{rest}' — delete_automation('{rest}', "
+                       f"type='{k}')" for k in _kinds_of(rest)]
+        if len(listed) == 1:
+            raise VoiceKitError(
+                f"'{given}' isn't the name of an automation: it is {listed[0]}. "
+                f"Nothing was deleted.")
+        raise VoiceKitError(
+            f"'{given}' matches more than one automation: {'; '.join(listed)}. Nothing was "
+            f"deleted — call it again with the name and type of the one to remove.")
+    rest = _stripped_existing(given)
+    if rest:
+        raise VoiceKitError(_phrase_refusal(given, rest, "delete"))
+    try:
+        base = _require_name(given)[1]
+    except VoiceKitError:
+        base = ""
+    raise VoiceKitError(f"Nothing named '{given}' to delete — list_automations shows what "
+                        f"exists.{_close_matches(base, 'any') if base else ''}")
 
 
 @_serialized
-def delete_automation(name: str, type: str) -> dict:
+def delete_automation(name: str, type: str | None = None, confirm: bool = False) -> dict:
     """Remove an automation and its artifacts (including a companion hotkey
     assigned in the home window). `type` is one of
-    launch_macro | workflow | hotkey_module | snippet | ai_action."""
-    result = {"type": type, "removed": []}
+    launch_macro | workflow | hotkey_module | snippet | ai_action, or None /
+    "" when the name matches exactly one kind (_delete_target).
 
+    Its code is moved into a kept copy (_DeleteOps: logs\\deleted\\, 30 days,
+    kept_copy in the reply); data and state files are deleted. With [MCP]
+    ConfirmDeletes=1 (confirm_deletes) a call without confirm=True only says
+    what would go (would_remove) and changes nothing."""
+    name, type = _delete_target(name, type)
+    result = {"type": type, "removed": _Removed()}
+    preview = confirm is not True and confirm_deletes()
+    made: list = []
+    try:
+        return _delete_run(name, type, result, preview, made)
+    except BaseException as e:
+        # All or nothing (_DeleteOps): before its reload, a delete that fails
+        # puts back what it moved and says nothing was deleted — no path in
+        # the text (the files are named in the reply's own fields only).
+        # Every op not yet past its reload is undone — also one whose first
+        # move failed, so its empty kept-copy folder goes too.
+        ops = [o for o in made if not o.preview and not o.reloaded]
+        stuck = [s for o in ops for s in o.undo()]
+        why = (e.strerror if isinstance(e, OSError) and e.strerror else
+               str(e) if isinstance(e, VoiceKitError) else _exc_name(e))
+        if stuck:
+            raise VoiceKitError(
+                f"The delete failed partway ({why}) and {len(stuck)} file(s) couldn't be "
+                f"put back; they are in logs\\deleted\\ with a restore.json saying where each "
+                f"belongs. Nothing else was deleted.") from None
+        if isinstance(e, VoiceKitError) or not (ops or isinstance(e, Exception)):
+            raise
+        if any(not o.preview and o.reloaded for o in made):
+            raise VoiceKitError(
+                f"It was deleted, but a step after that failed ({why}); its code is in "
+                f"logs\\deleted\\ for {DELETED_KEEP_DAYS} days.") from None
+        raise VoiceKitError(
+            f"Nothing was deleted: one of its files couldn't be moved ({why} — another "
+            f"program may have it open). Close it and try again.") from None
+
+
+def _exc_name(e: BaseException) -> str:
+    return type(e).__name__
+
+
+def _delete_run(name: str, type: str, result: dict, preview: bool, made: list) -> dict:
+    """delete_automation's work, every change through a _DeleteOps listed in
+    `made` (so a failure can be undone)."""
     if type == "snippet":
         abbrev = re.sub(r"\s", "", name.strip())
         snip = _snippets_file()
@@ -11906,20 +17311,23 @@ def delete_automation(name: str, type: str) -> dict:
                 f"'{abbrev}' is a code-block (dynamic) snippet — deleting its line would break "
                 f"Snippets.ahk and every hotkey with it. Edit hotkeys\\Snippets.ahk by hand "
                 f"and remove the whole block instead.")
+        ops = _DeleteOps(re.sub(r"[^\w\-]", "", abbrev, flags=re.A) or "snippet", type,
+                         result, preview, made)
         snap = _FileSnapshot(snip)              # roll back — never reload a broken file
         try:
-            _remove_matching_lines(snip, lambda ln: pat.match(ln.strip()) is not None)
-            ok, err = validate_ahk(str(snip))
-            if not ok:
-                raise VoiceKitError(f"Removing '{abbrev}' would break Snippets.ahk, so it "
-                                    f"was rolled back:\n{err}")
+            ops.lines(snip, lambda ln: pat.match(ln.strip()) is not None)
+            if not preview:
+                ok, err = validate_ahk(str(snip))
+                if not ok:
+                    raise VoiceKitError(f"Removing '{abbrev}' would break Snippets.ahk, so it "
+                                        f"was rolled back:\n{err}")
         except BaseException:
             snap.restore()
             raise
         result["removed"].append(f"snippet {abbrev}")
-        result.update(_reload_outcome("the removal"))
-        log(f"deleted snippet | {abbrev}")
-        return result
+        result.update(ops.reload("the removal"))
+        ops.log(f"deleted snippet | {abbrev}")
+        return ops.finish(abbrev)
 
     # The real on-disk stem, not clean_phrase's: 'WebScrapeDemo' must stay
     # 'WebScrapeDemo' (not 'Webscrapedemo') for .lnk names and line matches.
@@ -11932,6 +17340,7 @@ def delete_automation(name: str, type: str) -> dict:
         raise VoiceKitError(f"'{base}' is part of VoiceKit itself and can't be deleted"
                             + (" (it can still be changed with update_macro / edit_macro)."
                                if base.lower() not in _BUILTINS_LOWER else "."))
+    ops = _DeleteOps(base, type, result, preview, made)
 
     if type == "hotkey_module":
         # Checked before anything is touched: hotkeys\Snippets.ahk holds every
@@ -11943,35 +17352,58 @@ def delete_automation(name: str, type: str) -> dict:
                 f"a single snippet with type='snippet'.")
         module = _module_file(base)
         existed = module.exists()
-        if existed:
-            module.unlink()
-            result["removed"].append(str(module))
-        body = REPO_ROOT / _body_rel(base)      # isolated modules keep their steps here
-        if body.exists():
-            body.unlink()
-            result["removed"].append(str(body))
-        backup = _module_backup_file(base)      # the replace-undo snapshot
-        if backup.exists():
-            backup.unlink()
-            result["removed"].append(str(backup))
-        # Its last status line and any pending stop flag too (the AHK side,
-        # DeleteHotkeyModuleArtifacts, does the same): a module later given
-        # this name must not show the deleted one's progress as its own.
-        for leftover in (_body_status_file(base), _body_stop_file(base)):
-            try:
-                if leftover.exists():
-                    leftover.unlink()
-                    result["removed"].append(str(leftover))
-            except OSError:
-                pass
         rel = f"hotkeys\\{base}.ahk"
-        n = _remove_matching_lines(_hotkeys_index(), lambda ln: _include_targets(ln, rel))
-        n += _remove_matching_lines(_bridge_map_file(), lambda ln: _map_line_targets(ln, rel))
+        # Refused before anything is touched (its body, backup, status): a
+        # name that is no module — no file and no registry line — never
+        # loses a same-named body file to a mistyped `type`.
+        body = REPO_ROOT / _body_rel(base)
+        draft = REPO_ROOT / _draft_rel(base)
+        # Its last status line, any pending stop flag and its last-run record
+        # too (the AHK side, DeleteHotkeyModuleArtifacts, does the same): a
+        # module later given this name must not show the deleted one's
+        # progress as its own.
+        state = (_body_status_file(base), _body_stop_file(base), _body_lastrun_file(base))
+        if not existed and not any(
+                any(match(ln, rel) for ln in _read_text_any(f).splitlines())
+                for f, match in ((_hotkeys_index(), _include_targets),
+                                 (_bridge_map_file(), _map_line_targets)) if f.exists()):
+            if not body.exists() or _macro_info(base)[2] or _steps_file(base).exists():
+                # Another kind by this name keeps a stray body file: a
+                # mistyped `type` removes nothing of it.
+                raise VoiceKitError(f"No hotkey module '{base}' found — nothing was deleted."
+                                    f"{_near_miss(base, 'hotkey_module')}")
+            # Only the body of a module that is gone is left: it goes (with
+            # its draft, versions, status and stop files), and nothing else
+            # is touched.
+            ops.code(body)
+            if draft.exists():
+                ops.code(draft)
+            ops.versions(_MODULE_BACKUPS)
+            for leftover in state:
+                ops.data(leftover, quiet=True)
+            result["note"] = ("Only a leftover body was there: the module file and its "
+                              "registry lines were already gone.")
+            ops.log(f"deleted hotkey body leftover | {base}")
+            return ops.finish(name)
+        if existed:
+            ops.code(module)
+        for code_file in (body, draft):      # isolated modules keep their steps here
+            if code_file.exists():
+                ops.code(code_file)
+        ops.versions(_MODULE_BACKUPS)        # the saved versions (and the old backup)
+        for leftover in state:
+            ops.data(leftover, quiet=True)
+        n = ops.lines(_hotkeys_index(), lambda ln: _include_targets(ln, rel))
+        n += ops.lines(_bridge_map_file(), lambda ln: _map_line_targets(ln, rel))
         if not existed and n == 0:
             raise VoiceKitError(f"No hotkey module '{base}' found — nothing was deleted.")
-        result.update(_reload_outcome("the removal"))
-        log(f"deleted hotkey | {base}")
-        return result
+        if n:
+            result["removed"].append(f"{n} registry line(s) for {rel} "
+                                     f"(hotkeys\\_index.ahk, bridge-map.txt)")
+        ops.paired = True
+        result.update(ops.reload("the removal"))
+        ops.log(f"deleted hotkey | {base}")
+        return ops.finish(name)
 
     if type == "workflow":
         steps_file = _steps_file(base)
@@ -11983,93 +17415,95 @@ def delete_automation(name: str, type: str) -> dict:
             hint = "ai_action" if kind == "ai_action" else "launch_macro"
             raise VoiceKitError(f"'{base}' isn't a workflow — delete it with type='{hint}'.")
         if not steps_file.exists() and (tool or not is_stub):
-            raise VoiceKitError(f"No workflow named '{base}' found — nothing was deleted.")
+            raise VoiceKitError(f"No workflow named '{base}' found — nothing was deleted."
+                                f"{_near_miss(base, 'workflow')}")
         if steps_file.exists():
-            steps_file.unlink()
-            result["removed"].append(str(steps_file))
+            ops.code(steps_file)
         for data in (f"{base}.inputs.csv", f"{base}.results.csv"):   # sheet + results overflow
-            p = REPO_ROOT / "workflows" / data
-            if p.exists():
-                p.unlink()
-                result["removed"].append(str(p))
+            ops.data(REPO_ROOT / "workflows" / data)
         # Unsaved loop results (lib\WorkflowLoop.ahk's journal): left behind they
         # would be merged into the sheet of the NEXT workflow given this name.
         jdir = REPO_ROOT / "logs" / "loop-journal"
         if jdir.is_dir():
             for p in jdir.glob(f"{base}.*.jnl"):
                 if re.fullmatch(re.escape(base) + r"\.\d{14}-\d+\.jnl", p.name, re.I):
-                    try:                          # a live loop may be appending right now;
-                        p.unlink()                # never let that abort the delete midway
-                        result["removed"].append(str(p))
-                    except OSError:
-                        pass
+                    # a live loop may be appending right now; never let that
+                    # abort the delete midway
+                    ops.data(p, quiet=True)
         # A tool's name (lib\_Common.ahk DeleteWorkflowArtifacts' rule) keeps
         # the tool's script, its Start Menu entry and its companion hotkey;
         # only the workflow's own files and its loop entry go.
         if is_stub and not tool:
-            macro.unlink()
-            result["removed"].append(str(macro))
+            ops.code(macro)
         disp = space_out(base)
         if not tool:
-            _delete_lnk(disp, result)
-        _delete_lnk(f"loop {disp}", result)      # companion loop entry
+            ops.lnk(disp)
+        ops.lnk(f"loop {disp}")                  # companion loop entry
         if not tool:
-            _remove_companion_hotkey(base, result)   # companion hotkey, if assigned
-        log(f"deleted workflow | {disp}")
-        return result
+            _remove_companion_hotkey(base, result, ops)   # companion hotkey, if assigned
+        ops.log(f"deleted workflow | {disp}")
+        return ops.finish(name)
 
     if type == "ai_action":
         macro = _macro_file(base)
         prompt_file = _prompt_file(base)
         if not macro.exists() and not prompt_file.exists():
-            raise VoiceKitError(f"No AI action '{base}' found.")
-        if macro.exists():
-            macro.unlink()
-            result["removed"].append(str(macro))
-        if prompt_file.exists():
-            prompt_file.unlink()
-            result["removed"].append(str(prompt_file))
-        _remove_macro_backup(base, result)
-        for nm in {clean_phrase(name), space_out(base)}:
-            _delete_lnk(nm, result)
-        _remove_companion_hotkey(base, result)
-        log(f"deleted ai-action | {base}")
-        return result
+            raise VoiceKitError(f"No AI action '{base}' found.{_near_miss(base, 'ai_action')}")
+        kind = _macro_info(base)[2] if macro.exists() else ""
+        # Cross-guard, as the workflow and launch_macro branches have: a
+        # same-named macro that ISN'T an AI action is never deleted as one.
+        if kind and kind != "ai_action":
+            hint = "workflow" if kind == "workflow_stub" else "launch_macro"
+            what = "a workflow" if kind == "workflow_stub" else "a launch macro"
+            if not prompt_file.exists():
+                raise VoiceKitError(f"'{base}' is {what}, not an AI action — delete it with "
+                                    f"type='{hint}'.")
+            # Only a stray prompt file by its name: that goes, the macro stays.
+            ops.code(prompt_file)
+            result["note"] = (f"Only the prompt file went: macros\\{base}.ahk is {what}, "
+                              f"not an AI action, and was kept (type='{hint}' deletes it).")
+            ops.log(f"deleted ai-action prompt | {base}")
+            return ops.finish(name)
+        for code_file in (macro, prompt_file):
+            if code_file.exists():
+                ops.code(code_file)
+        ops.versions(_MACRO_BACKUPS)
+        for nm in _lnk_names(name, base):
+            ops.lnk(nm)
+        _remove_companion_hotkey(base, result, ops)
+        ops.log(f"deleted ai-action | {base}")
+        return ops.finish(name)
 
     if type == "launch_macro":
         macro, _txt, kind = _macro_info(base)
         if not kind:
-            raise VoiceKitError(f"No launch macro '{base}' found.")
+            raise VoiceKitError(f"No launch macro '{base}' found."
+                                f"{_near_miss(base, 'macro')}")
         if kind == "workflow_stub":
             raise VoiceKitError(f"'{base}' is a workflow, not a launch macro — "
                                 f"delete it with type='workflow'.")
         if kind == "ai_action":
             raise VoiceKitError(f"'{base}' is an AI action — delete it with "
                                 f"type='ai_action' so its prompt file goes too.")
-        macro.unlink()
-        result["removed"].append(str(macro))
-        _remove_macro_backup(base, result)   # the update_macro undo snapshot
+        ops.code(macro)
+        ops.versions(_MACRO_BACKUPS)          # the saved versions (and the old backup)
         # Launch shortcut may be named by phrase or SpaceOut(base); try both.
-        for nm in {clean_phrase(name), space_out(base)}:
-            _delete_lnk(nm, result)
-        _remove_companion_hotkey(base, result)
-        log(f"deleted launch | {base}")
-        return result
+        for nm in _lnk_names(name, base):
+            ops.lnk(nm)
+        _remove_companion_hotkey(base, result, ops)
+        ops.log(f"deleted macro | {base}")
+        return ops.finish(name)
 
     raise VoiceKitError(f"Unknown automation type '{type}'.")
 
 
-def _delete_lnk(display_name: str, result: dict) -> None:
-    lnk = VOICE_MACROS / f"{display_name}.lnk"
-    if lnk.exists():
-        lnk.unlink()
-        result["removed"].append(str(lnk))
-
-
-def _remove_macro_backup(base: str, result: dict) -> None:
-    """Deleting a macro retires its update_macro undo snapshot too — the same
-    parity rule the module delete keeps for logs\\module-backups\\."""
-    backup = _macro_backup_file(base)
-    if backup.exists():
-        backup.unlink()
-        result["removed"].append(str(backup))
+def _lnk_names(name: str, base: str) -> set:
+    """The Start Menu entry names a deleted macro `base` may have: its
+    SpaceOut name, and the cleaned phrase of the name given — only when that
+    phrase IS this macro's (a literal 'Zq!' deleting macros\\Zq!.ahk must
+    not take Zq.lnk, which belongs to macros\\Zq.ahk)."""
+    names = {space_out(base)}
+    phrase = clean_phrase(name)
+    if to_base(phrase).lower() == base.lower():
+        names.add(phrase)
+    return names
